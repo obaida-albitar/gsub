@@ -16,6 +16,8 @@ from gsub.resources import template_resource_path  # noqa: E402
 from gsub.parsers.ass_validator import CompatIssue, CompatSeverity  # noqa: E402
 
 
+PAGE_SIZE = 200
+
 _SEVERITY_ICONS = {
     CompatSeverity.ERROR: "dialog-error-symbolic",
     CompatSeverity.WARNING: "dialog-warning-symbolic",
@@ -29,6 +31,8 @@ class CompatibilityPanel(Gtk.Box):
 
     __gtype_name__ = 'CompatibilityPanel'
 
+    PAGE_SIZE = PAGE_SIZE
+
     issues_box = Gtk.Template.Child()
     empty_label = Gtk.Template.Child()
     scrolled = Gtk.Template.Child()
@@ -38,16 +42,24 @@ class CompatibilityPanel(Gtk.Box):
         super().__init__()
 
         self.on_fix = None
+        self._all_issues: list = []
+        self._rendered_count: int = 0
+        self._show_more_button = None
 
     def set_issues(self, issues: list):
         """Replace the displayed issues.
 
-        Shows the empty placeholder when there are no issues.
+        Shows the empty placeholder when there are no issues. For large issue
+        lists, rows are rendered in pages of ``PAGE_SIZE`` with a "Show more"
+        button so GTK never constructs tens of thousands of widgets upfront.
         """
-        for child in list(self.issues_box):
+        while (child := self.issues_box.get_first_child()) is not None:
             self.issues_box.remove(child)
+        self._show_more_button = None
+        self._all_issues = list(issues) if issues else []
+        self._rendered_count = 0
 
-        if not issues:
+        if not self._all_issues:
             self.count_label.set_text("No compatibility issues found")
             self.empty_label.set_visible(True)
             self.scrolled.set_visible(False)
@@ -55,7 +67,7 @@ class CompatibilityPanel(Gtk.Box):
 
         counts = {CompatSeverity.ERROR: 0, CompatSeverity.WARNING: 0,
                   CompatSeverity.INFO: 0}
-        for issue in issues:
+        for issue in self._all_issues:
             counts[issue.severity] += 1
         parts = []
         if counts[CompatSeverity.ERROR]:
@@ -64,12 +76,40 @@ class CompatibilityPanel(Gtk.Box):
             parts.append(f"{counts[CompatSeverity.WARNING]} warning")
         if counts[CompatSeverity.INFO]:
             parts.append(f"{counts[CompatSeverity.INFO]} info")
-        self.count_label.set_text(f"{len(issues)} issue(s): " + ", ".join(parts))
+        self.count_label.set_text(
+            f"{len(self._all_issues)} issue(s): " + ", ".join(parts)
+        )
 
         self.empty_label.set_visible(False)
         self.scrolled.set_visible(True)
-        for issue in issues:
+        self._append_next_page()
+
+    def _append_next_page(self):
+        """Render up to ``PAGE_SIZE`` more issue rows and update the pager button."""
+        if self._show_more_button is not None:
+            self.issues_box.remove(self._show_more_button)
+            self._show_more_button = None
+
+        total = len(self._all_issues)
+        end = min(self._rendered_count + self.PAGE_SIZE, total)
+        for issue in self._all_issues[self._rendered_count:end]:
             self.issues_box.append(self._build_row(issue))
+        self._rendered_count = end
+
+        remaining = total - self._rendered_count
+        if remaining > 0:
+            button = Gtk.Button(label=f"Show more ({remaining} remaining)")
+            button.set_margin_top(8)
+            button.set_margin_bottom(8)
+            button.set_margin_start(8)
+            button.set_margin_end(8)
+            button.set_halign(Gtk.Align.CENTER)
+            button.connect("clicked", self._on_show_more_clicked)
+            self._show_more_button = button
+            self.issues_box.append(button)
+
+    def _on_show_more_clicked(self, _button):
+        self._append_next_page()
 
     def clear(self):
         """Clear all displayed issues."""

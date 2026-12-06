@@ -29,8 +29,7 @@ template $GsubEditorPanel : Gtk.Box {
           description: _("Edit the text content of the selected subtitle");
 
           Adw.ComboRow style_row {
-            title: _("Style");
-            subtitle: _("Apply a predefined style to this subtitle");
+            title: _("Cue Style");
             visible: false;
 
             [prefix]
@@ -118,23 +117,63 @@ template $GsubEditorPanel : Gtk.Box {
               icon-name: "media-playback-start-symbolic";
             }
 
-            Adw.ActionRow start_input_row {
+            ListBoxRow {
               activatable: false;
+              selectable: false;
+              focusable: false;
 
-              [suffix]
-              Box start_box {
-                valign: center;
-                spacing: 4;
+              child: Grid {
+                margin-start: 14;
+                margin-end: 14;
+                margin-top: 6;
+                margin-bottom: 6;
+                column-spacing: 6;
+                row-spacing: 6;
 
-                Label { label: "H:"; }
-                SpinButton start_hour { valign: center; }
-                Label { label: "M:"; }
-                SpinButton start_minute { valign: center; }
-                Label { label: "S:"; }
-                SpinButton start_second { valign: center; }
-                Label { label: "ms:"; }
-                SpinButton start_milli { valign: center; }
-              }
+                Label {
+                  label: "h";
+                  xalign: 1;
+                  layout { row: 0; column: 0; }
+                }
+                SpinButton start_hour {
+                  hexpand: true;
+                  accessibility { label: _("Start time in hours"); }
+                  layout { row: 0; column: 1; }
+                }
+
+                Label {
+                  label: "min";
+                  xalign: 1;
+                  layout { row: 0; column: 2; }
+                }
+                SpinButton start_minute {
+                  hexpand: true;
+                  accessibility { label: _("Start time in minutes"); }
+                  layout { row: 0; column: 3; }
+                }
+
+                Label {
+                  label: "s";
+                  xalign: 1;
+                  layout { row: 1; column: 0; }
+                }
+                SpinButton start_second {
+                  hexpand: true;
+                  accessibility { label: _("Start time in seconds"); }
+                  layout { row: 1; column: 1; }
+                }
+
+                Label {
+                  label: "ms";
+                  xalign: 1;
+                  layout { row: 1; column: 2; }
+                }
+                SpinButton start_milli {
+                  hexpand: true;
+                  accessibility { label: _("Start time in milliseconds"); }
+                  layout { row: 1; column: 3; }
+                }
+              };
             }
           }
 
@@ -148,23 +187,63 @@ template $GsubEditorPanel : Gtk.Box {
               icon-name: "media-playback-stop-symbolic";
             }
 
-            Adw.ActionRow end_input_row {
+            ListBoxRow {
               activatable: false;
+              selectable: false;
+              focusable: false;
 
-              [suffix]
-              Box end_box {
-                valign: center;
-                spacing: 4;
+              child: Grid {
+                margin-start: 14;
+                margin-end: 14;
+                margin-top: 6;
+                margin-bottom: 6;
+                column-spacing: 6;
+                row-spacing: 6;
 
-                Label { label: "H:"; }
-                SpinButton end_hour { valign: center; }
-                Label { label: "M:"; }
-                SpinButton end_minute { valign: center; }
-                Label { label: "S:"; }
-                SpinButton end_second { valign: center; }
-                Label { label: "ms:"; }
-                SpinButton end_milli { valign: center; }
-              }
+                Label {
+                  label: "h";
+                  xalign: 1;
+                  layout { row: 0; column: 0; }
+                }
+                SpinButton end_hour {
+                  hexpand: true;
+                  accessibility { label: _("End time in hours"); }
+                  layout { row: 0; column: 1; }
+                }
+
+                Label {
+                  label: "min";
+                  xalign: 1;
+                  layout { row: 0; column: 2; }
+                }
+                SpinButton end_minute {
+                  hexpand: true;
+                  accessibility { label: _("End time in minutes"); }
+                  layout { row: 0; column: 3; }
+                }
+
+                Label {
+                  label: "s";
+                  xalign: 1;
+                  layout { row: 1; column: 0; }
+                }
+                SpinButton end_second {
+                  hexpand: true;
+                  accessibility { label: _("End time in seconds"); }
+                  layout { row: 1; column: 1; }
+                }
+
+                Label {
+                  label: "ms";
+                  xalign: 1;
+                  layout { row: 1; column: 2; }
+                }
+                SpinButton end_milli {
+                  hexpand: true;
+                  accessibility { label: _("End time in milliseconds"); }
+                  layout { row: 1; column: 3; }
+                }
+              };
             }
           }
 

@@ -41,6 +41,15 @@ _KNOWN_TAG_RE = re.compile(
 # than the single name "fs12".
 _TAG_PATTERN = re.compile(r'^([1-4]?[a-zA-Z]+)(?:\((.*)\))?(.*)$')
 
+# First-character prefix dispatch table for _KNOWN_TAG_NAMES (longest first),
+# avoiding the 51-branch regex alternation on every tag segment.
+_KNOWN_BY_FIRST: dict[str, Tuple[str, ...]] = {}
+for _tag_name in sorted(_KNOWN_TAG_NAMES, key=lambda n: (-len(n), n)):
+    _first = _tag_name[0]
+    _KNOWN_BY_FIRST[_first] = _KNOWN_BY_FIRST.get(_first, ()) + (_tag_name,)
+
+_PAREN_RE = re.compile(r'[()]')
+
 
 @dataclass
 class OverrideTag:
@@ -48,6 +57,15 @@ class OverrideTag:
     args: List[str]
     raw: str
     block_index: int
+
+
+def _parse_paren_args(arg_str: str) -> List[str]:
+    """Split a parenthesized argument string on commas and strip each item."""
+    if not arg_str or not arg_str.strip():
+        return []
+    if ',' not in arg_str:
+        return [arg_str.strip()]
+    return [a.strip() for a in arg_str.split(',')]
 
 
 def parse_tag_segment(segment: str, block_index: int = 0) -> Optional[OverrideTag]:
@@ -59,21 +77,99 @@ def parse_tag_segment(segment: str, block_index: int = 0) -> Optional[OverrideTa
     """
     if not segment:
         return None
-    match = _KNOWN_TAG_RE.match(segment) or _TAG_PATTERN.match(segment)
+
+    # Newlines inside a segment interact subtly with regex '.' / '$'; delegate
+    # that vanishingly rare case to the original regexes for exact parity.
+    if '\n' in segment:
+        match = _KNOWN_TAG_RE.match(segment) or _TAG_PATTERN.match(segment)
+        if not match:
+            return None
+        raw_name = match.group(1)
+        name = raw_name.lower()
+        if not name:
+            return None
+        arg_str = match.group(2)
+        if arg_str is not None:
+            args = _parse_paren_args(arg_str)
+            raw = '\\' + raw_name + '(' + arg_str + ')'
+        else:
+            trailing = match.group(3) or ''
+            args = [trailing] if trailing else []
+            raw = '\\' + raw_name + trailing
+        return OverrideTag(name=name, args=args, raw=raw, block_index=block_index)
+
+    # Fast path: longest-first prefix lookup among known ASS tag names.
+    prefixes = _KNOWN_BY_FIRST.get(segment[0])
+    if prefixes is not None:
+        for prefix in prefixes:
+            if segment.startswith(prefix):
+                rest = segment[len(prefix):]
+                if rest and rest[0] == '(':
+                    close = rest.rfind(')')
+                    if close != -1:
+                        arg_str = rest[1:close]
+                        args = _parse_paren_args(arg_str)
+                        raw = (
+                            '\\' + segment
+                            if close == len(rest) - 1
+                            else '\\' + prefix + '(' + arg_str + ')'
+                        )
+                        return OverrideTag(
+                            name=prefix.lower(),
+                            args=args,
+                            raw=raw,
+                            block_index=block_index,
+                        )
+                args = [rest] if rest else []
+                return OverrideTag(
+                    name=prefix.lower(),
+                    args=args,
+                    raw='\\' + segment,
+                    block_index=block_index,
+                )
+
+    # Generic fallback for unknown or differently-cased tags (e.g. \fad, \FS12).
+    match = _TAG_PATTERN.match(segment)
     if not match:
         return None
-    name = match.group(1).lower()
-    if not name:
-        return None
+    raw_name = match.group(1)
     arg_str = match.group(2)
     if arg_str is not None:
-        args = [a.strip() for a in arg_str.split(',')] if arg_str.strip() else []
-        raw = '\\' + match.group(1) + '(' + arg_str + ')'
+        args = _parse_paren_args(arg_str)
+        raw = '\\' + raw_name + '(' + arg_str + ')'
     else:
         trailing = match.group(3) or ''
         args = [trailing] if trailing else []
-        raw = '\\' + match.group(1) + trailing
-    return OverrideTag(name=name, args=args, raw=raw, block_index=block_index)
+        raw = '\\' + raw_name + trailing
+    return OverrideTag(name=raw_name.lower(), args=args, raw=raw, block_index=block_index)
+
+
+def _advance_paren_depth(part: str, depth: int) -> int:
+    """Update parenthesis nesting depth across a backslash-free chunk."""
+    open_idx = part.find('(')
+    close_idx = part.find(')')
+    if open_idx == -1:
+        if close_idx != -1 and depth > 0:
+            if part.find(')', close_idx + 1) == -1:
+                return depth - 1
+            depth -= part.count(')')
+            return depth if depth > 0 else 0
+        return depth
+    if close_idx == -1:
+        if part.find('(', open_idx + 1) == -1:
+            return depth + 1
+        return depth + part.count('(')
+    # Both '(' and ')' appear in this chunk.
+    if part.find('(', open_idx + 1) == -1 and part.find(')', close_idx + 1) == -1:
+        if close_idx < open_idx:
+            return (depth - 1 if depth > 0 else 0) + 1
+        return depth
+    for m in _PAREN_RE.finditer(part):
+        if m.group() == '(':
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+    return depth
 
 
 def _split_segments(body: str) -> List[str]:
@@ -83,20 +179,25 @@ def _split_segments(body: str) -> List[str]:
     a plain ``split('\\\\')`` would tear it apart. Joining the result with
     ``'\\\\'`` always reproduces ``body`` exactly.
     """
+    if '(' not in body:
+        return body.split('\\')
+    parts = body.split('\\')
     segments: List[str] = []
-    current: List[str] = []
+    append = segments.append
     depth = 0
-    for ch in body:
-        if ch == '\\' and depth == 0:
-            segments.append(''.join(current))
-            current = []
-            continue
-        if ch == '(':
-            depth += 1
-        elif ch == ')':
-            depth = max(0, depth - 1)
-        current.append(ch)
-    segments.append(''.join(current))
+    merge_start = -1
+    for i, part in enumerate(parts):
+        depth = _advance_paren_depth(part, depth)
+        if merge_start == -1:
+            if depth == 0:
+                append(part)
+            else:
+                merge_start = i
+        elif depth == 0:
+            append('\\'.join(parts[merge_start:i + 1]))
+            merge_start = -1
+    if merge_start != -1:
+        append('\\'.join(parts[merge_start:]))
     return segments
 
 
@@ -137,6 +238,20 @@ def _parse_block(body: str, block_index: int) -> List[OverrideTag]:
     return pieces
 
 
+def _append_block_tags(body: str, block_index: int, out: List[OverrideTag]) -> None:
+    """Append only valid (non-opaque) tags from ``body`` to ``out``."""
+    if '\\' not in body:
+        return
+    segments = _split_segments(body)
+    append = out.append
+    for segment in segments[1:]:
+        if not segment:
+            continue
+        tag = parse_tag_segment(segment, block_index)
+        if tag is not None:
+            append(tag)
+
+
 def parse_override_block(body: str) -> List[OverrideTag]:
     """Parse a block body keeping every piece (round-trip safe).
 
@@ -160,17 +275,20 @@ def serialize_override_tags(tags: List[OverrideTag]) -> str:
 
 def extract_override_tags(text: str) -> List[OverrideTag]:
     """Return all override tags found in ``{...}`` blocks within ``text``."""
+    if '{' not in text:
+        return []
     tags: List[OverrideTag] = []
     block_index = 0
     for match in BLOCK_PATTERN.finditer(text):
-        tags.extend(p for p in _parse_block(match.group(1), block_index) if p.name)
+        _append_block_tags(match.group(1), block_index, tags)
         block_index += 1
 
-    if not tags and '{' in text:
+    if not tags:
         remainder = text[text.index('{') + 1:]
-        if '}' in remainder:
-            remainder = remainder[:remainder.index('}')]
-        tags.extend(p for p in _parse_block(remainder, 0) if p.name)
+        close = remainder.find('}')
+        if close != -1:
+            remainder = remainder[:close]
+        _append_block_tags(remainder, 0, tags)
     return tags
 
 
@@ -180,6 +298,8 @@ def strip_override_blocks(text: str) -> str:
     Only complete blocks are removed; stray/unbalanced braces are ordinary
     text and are left alone.
     """
+    if '{' not in text:
+        return text
     return BLOCK_PATTERN.sub('', text)
 
 
@@ -189,6 +309,8 @@ def split_leading_block(text: str) -> Tuple[Optional[str], str]:
     Only a block starting at position 0 counts; ``(None, text)`` is returned
     otherwise (including when the braces are unbalanced).
     """
+    if not text or text[0] != '{':
+        return None, text
     match = BLOCK_PATTERN.match(text)
     if not match:
         return None, text
@@ -209,6 +331,8 @@ def split_override_blocks(text: str) -> Tuple[str, List[Tuple[int, str]]]:
     As with :func:`strip_override_blocks`, only complete blocks are split
     out; stray/unbalanced braces are ordinary text and stay in ``clean``.
     """
+    if '{' not in text:
+        return text, []
     clean_parts: List[str] = []
     anchors: List[Tuple[int, str]] = []
     clean_len = 0
@@ -226,15 +350,29 @@ def split_override_blocks(text: str) -> Tuple[str, List[Tuple[int, str]]]:
 
 def has_unbalanced_braces(text: str) -> bool:
     """Return True if braces are unbalanced or a ``}`` precedes its ``{``."""
-    depth = 0
-    for ch in text:
-        if ch == '{':
+    find = text.find
+    o = find('{')
+    c = find('}')
+    if o == -1:
+        return c != -1
+    if c == -1 or c < o:
+        return True
+    # Common fast-path: a single '{...}' block in the line.
+    o = find('{', o + 1)
+    if o == -1:
+        return find('}', c + 1) != -1
+    depth = 1
+    while True:
+        if o != -1 and (c == -1 or o < c):
             depth += 1
-        elif ch == '}':
+            o = find('{', o + 1)
+        elif c != -1:
             depth -= 1
             if depth < 0:
                 return True
-    return depth != 0
+            c = find('}', c + 1)
+        else:
+            return depth != 0
 
 
 def get_positioning(text: str) -> Optional[dict]:

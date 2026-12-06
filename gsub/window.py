@@ -18,6 +18,7 @@ import copy
 import json
 import os
 import re
+import threading
 
 from gsub.batch_logic import (
     common_resolution,
@@ -55,6 +56,7 @@ from gsub.parsers.ass_validator import (
     validate_document,
     COLOR_FIELD_ATTR,
     CompatIssue,
+    CompatSeverity,
     clamp_blur,
     strip_fsp,
     fix_color,
@@ -111,6 +113,10 @@ def _window_key_lookup(table, keyval, state):
 # lookups (microseconds).
 _HIGHLIGHT_INTERVAL_US = 300_000
 
+# Documents above this entry count run compatibility checks asynchronously
+# (and debounced on edits) so opening and editing large files stays smooth.
+_HEAVY_DOC_THRESHOLD = 5000
+
 
 @Gtk.Template(resource_path=template_resource_path('window'))
 class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
@@ -149,6 +155,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.current_view = "home"  # "home", "editor", or "batch"
         self.batch_format = None  # SubtitleFormat of batch files (all same format)
         self.compat_issues = []
+        self._compat_generation = 0
+        self._compat_timeout_id = None
+        self._compat_panel_dirty = False
 
         # Load saved config
         config = self._load_config()
@@ -178,6 +187,12 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._update_document_actions()
         self._update_undo_redo_buttons()
         self._init_save_workflow()
+
+    def destroy(self):
+        """Cancel timers and in-flight background work before tearing down."""
+        self._cancel_compat_refresh()
+        self._stop_recovery_timer()
+        super().destroy()
 
     @staticmethod
     def _build_history_group(undo_tooltip, redo_tooltip):
@@ -214,7 +229,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         open_button = Gtk.Button()
         open_button.set_icon_name("document-open-symbolic")
-        open_button.set_tooltip_text("Open File (Ctrl+O)")
+        open_button.set_tooltip_text("Open Subtitle (Ctrl+O)")
         open_button.set_action_name("win.open")
         file_box.append(open_button)
 
@@ -264,6 +279,15 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.compat_btn.set_child(compat_overlay)
         editor_header.append(self.compat_btn)
         self._update_compat_button()
+
+        style_menu = Gio.Menu()
+        style_menu.append("Edit Styles…", "win.ass-styles")
+        style_menu.append("Edit Style Properties in Bulk…", "win.batch-style-props")
+        style_menu.append("Script Info…", "win.ass-info")
+        self.styles_button = Gtk.MenuButton(label="Styles", menu_model=style_menu,
+                                           tooltip_text="ASS/SSA Styles and Script Info",
+                                           margin_start=6, visible=False)
+        editor_header.append(self.styles_button)
 
         quality_button = Gtk.Button(icon_name="document-properties-symbolic")
         quality_button.set_tooltip_text("Subtitle Quality Check (Ctrl+Shift+Q)")
@@ -329,9 +353,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         list_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         list_container.add_css_class("background")
 
-        # Header above the list: title/count plus the entry actions. Keeping
-        # them inside the list pane ties the buttons to the rows they act on;
-        # the window footer is left for document-level status.
+        # Header above the list: title/count, entry actions and list tools.
         self.list_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.list_header.set_margin_start(12)
         self.list_header.set_margin_end(6)
@@ -373,6 +395,26 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         list_actions.append(remove_button)
 
         self.list_header.append(list_actions)
+
+        find_button = Gtk.Button(icon_name="edit-find-symbolic", action_name="win.find",
+                                 tooltip_text="Find in Subtitles (Ctrl+F)")
+        find_button.update_property([Gtk.AccessibleProperty.LABEL], ["Find in Subtitles"])
+        self.list_header.append(find_button)
+
+        list_tools = Gio.Menu()
+        cue_tools = Gio.Menu()
+        cue_tools.append("Split Subtitle at Cursor", "win.split-entry")
+        cue_tools.append("Merge Selected Subtitles", "win.merge-entries")
+        cue_tools.append("Rebalance Text", "win.rebalance-text")
+        list_tools.append_section(None, cue_tools)
+        timing_tools = Gio.Menu()
+        timing_tools.append("Shift Subtitle Times…", "win.time-shift")
+        timing_tools.append("Sort by Start Time", "win.sort-by-time")
+        list_tools.append_section(None, timing_tools)
+        tools_button = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=list_tools,
+                                      tooltip_text="Subtitle Tools")
+        tools_button.update_property([Gtk.AccessibleProperty.LABEL], ["Subtitle Tools"])
+        self.list_header.append(tools_button)
         list_container.append(self.list_header)
 
         self.list_stack = Gtk.Stack()
@@ -467,32 +509,27 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.batch_operations.connect('operations-changed', self._on_batch_ops_changed)
         batch_ops_container.append(self.batch_operations)
 
-        # Batch action buttons live inside the operations panel, under the
-        # Resolution section (see batch-operations-panel.blp action_box).
-        batch_button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        batch_button_box.set_hexpand(True)
-        batch_button_box.set_homogeneous(True)
-
-        batch_apply_btn = Gtk.Button(label="Apply Operations")
+        # Keep the actions within reach while scrolling through settings.
+        batch_button_box = self.batch_operations.action_box
+        batch_apply_btn = Gtk.Button(label="Apply…", tooltip_text="Apply operations to selected files")
         batch_apply_btn.add_css_class("suggested-action")
         batch_apply_btn.connect('clicked', lambda b: self._on_batch_apply())
         self.batch_apply_btn = batch_apply_btn
         self.batch_apply_btn.set_sensitive(False)
         batch_button_box.append(batch_apply_btn)
 
-        batch_save_btn = Gtk.Button(label="Save All")
+        batch_save_btn = Gtk.Button(label="Save Selected")
         batch_save_btn.connect('clicked', lambda b: self._on_batch_save_all())
         self.batch_save_btn = batch_save_btn
         self.batch_save_btn.set_sensitive(False)
         batch_button_box.append(batch_save_btn)
 
-        batch_save_as_btn = Gtk.Button(label="Save All As…")
+        batch_save_as_btn = Gtk.Button(label="Save Selected As…")
         batch_save_as_btn.connect('clicked', lambda b: self._on_batch_save_all_as())
         self.batch_save_as_btn = batch_save_as_btn
         self.batch_save_as_btn.set_sensitive(False)
         batch_button_box.append(batch_save_as_btn)
 
-        self.batch_operations.action_box.append(batch_button_box)
         self.batch_paned.set_end_child(batch_ops_container)
 
         # Start disabled: no files are loaded yet.
@@ -501,8 +538,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         # --- Switcher views (Editor + Batch Operations) ---
         editor_page = self.view_stack.add_titled(main_box, "editor", "Editor")
         editor_page.set_icon_name("document-edit-symbolic")
-        batch_page = self.view_stack.add_titled(
-            batch_box, "batch", "Batch Operations")
+        batch_page = self.view_stack.add_titled(batch_box, "batch", "Batch")
         batch_page.set_icon_name("gsub-documents-symbolic")
         self.view_stack.set_visible_child_name("editor")
         self.view_switcher.set_stack(self.view_stack)
@@ -562,66 +598,36 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Create the primary menu for the editor view."""
         menu = Gio.Menu()
 
-        # Undo/redo section (accel labels come from the registered accels)
-        undo_redo_section = Gio.Menu()
-        undo_redo_section.append("Undo", "win.undo")
-        undo_redo_section.append("Redo", "win.redo")
-        menu.append_section(None, undo_redo_section)
-
-        # File section
         file_section = Gio.Menu()
-        file_section.append("New", "win.new")
-        file_section.append("Open…", "win.open")
+        file_section.append("New Subtitle", "win.new")
+        file_section.append("Open Subtitle…", "win.open")
         file_section.append("Save As…", "win.save-as")
-        
-        # Conversion submenu
         convert_menu = Gio.Menu()
         convert_menu.append("Convert to SRT", "win.convert-to-srt")
         convert_menu.append("Convert to ASS", "win.convert-to-ass")
         file_section.append_submenu("Convert Format", convert_menu)
-        
         menu.append_section(None, file_section)
 
-        # Batch section
-        batch_section = Gio.Menu()
-        batch_section.append("Batch Operations…", "win.batch")
-        menu.append_section(None, batch_section)
-        
-        # Video section
         video_section = Gio.Menu()
         video_section.append("Open Video…", "win.open-video")
-        video_section.append("Go to Timestamp…", "win.go-to-time")
-        video_section.append("Toggle Video Player", "win.toggle-video")
-        video_section.append("Select Audio/Subtitle Tracks…", "win.select-tracks")
-        video_section.append("Set Subtitle Start Here", "win.set-start-here")
-        video_section.append("Set Subtitle End Here", "win.set-end-here")
-        video_section.append("Play Selected Cue", "win.play-cue")
-        video_section.append("Loop Selected Cue / Stop Loop", "win.loop-cue")
         menu.append_section(None, video_section)
-        
-        # Edit section
+
         edit_section = Gio.Menu()
-        edit_section.append("Find…", "win.find")
         edit_section.append("Find and Replace…", "win.replace")
-        edit_section.append("Split Subtitle at Cursor", "win.split-entry")
-        edit_section.append("Merge Selected Subtitles", "win.merge-entries")
-        edit_section.append("Rebalance Text", "win.rebalance-text")
-        edit_section.append("Subtitle Quality Check…", "win.quality-check")
-        edit_section.append("Time Shift…", "win.time-shift")
-        edit_section.append("ASS/SSA Info…", "win.ass-info")
-        edit_section.append("ASS/SSA Styles…", "win.ass-styles")
-        edit_section.append("Batch Edit Styles…", "win.batch-style-props")
-        edit_section.append("Sort by Time", "win.sort-by-time")
+        edit_section.append("Quality Check…", "win.quality-check")
         menu.append_section(None, edit_section)
-        
-        # App section
+
+        navigation = Gio.Menu()
+        navigation.append("Batch", "win.batch")
+        menu.append_section(None, navigation)
+
         app_section = Gio.Menu()
         app_section.append("Keyboard Shortcuts", "win.show-help-overlay")
         app_section.append("About Gsub", "win.about")
         menu.append_section(None, app_section)
-        
+
         return menu
-    
+
     def _setup_actions(self):
         """Set up window actions. Accels come from gsub.shortcuts."""
         # File actions
@@ -806,8 +812,13 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Refresh everything that depends on document content after a
         mutation (command executed, undone or redone): undo/redo buttons and
         the compatibility issues, so the panel never shows stale results."""
+        self._mark_recovery_dirty()
         self._update_undo_redo_buttons()
-        self._refresh_compat()
+        if (self._is_heavy_document()
+                and self.document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)):
+            self._schedule_compat_refresh(delay_ms=400)
+        else:
+            self._refresh_compat()
         if self._quality_dialog is not None:
             self._quality_dialog.refresh()
         if self._replace_dialog is not None:
@@ -818,6 +829,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Enable/disable ASS-only actions based on current document format."""
         fmt = self.document.format if self.document else None
         is_ass = fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+        self.styles_button.set_visible(is_ass)
 
         for name in ("ass-info", "ass-styles", "bulk-apply-style", "batch-style-props"):
             action = getattr(self, '_actions', {}).get(name)
@@ -1011,6 +1023,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self.content_stack.set_visible_child_name("compatibility")
             # Recompute on entering the page so it can never show stale
             # results, whatever path changed the document.
+            self._cancel_compat_refresh()
             self._refresh_compat()
         self._update_compat_button()
         self._update_title_area()
@@ -1096,6 +1109,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 return False
 
             self._close_document_dialogs()
+            self._cancel_compat_refresh()
             self.document = document
             
             self.document.file_path = file_path
@@ -1127,10 +1141,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._show_toast(f"Opened {os.path.basename(file_path)}")
             self._navigate_to_editor()
 
-            self._refresh_compat()
-            if self.compat_issues:
-                self._show_toast(
-                    f"{len(self.compat_issues)} compatibility issue(s) found — see Compatibility view")
+            self._mark_recovery_dirty()
+            self._refresh_compat_for_load(notify=True)
             self._snapshot_recovery()
             return True
 
@@ -1177,6 +1189,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._update_title()
             self._save_last_directory(os.path.dirname(file_path))
             self._show_toast(f"Saved {os.path.basename(file_path)}")
+            self._mark_recovery_dirty()
             self._snapshot_recovery()
             return True
             
@@ -1205,6 +1218,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Actually create a new document (called after save prompt check)."""
         self.editor_panel.flush_pending_changes()
         self._close_document_dialogs()
+        self._cancel_compat_refresh()
         self.document = SubtitleDocument(format=SubtitleFormat.SRT)
         self.current_file = None
         self.command_manager.clear()
@@ -1223,6 +1237,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._update_document_actions()
         self._hide_banner()
         self._navigate_to_editor()
+        self._mark_recovery_dirty()
         self._refresh_compat()
         self._snapshot_recovery()
 
@@ -1480,6 +1495,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.review_stack.set_visible_child_name("subtitles")
 
     def _close_document_dialogs(self):
+        self._cancel_compat_refresh()
         for attr in ("_quality_dialog", "_replace_dialog"):
             dialog = getattr(self, attr, None)
             if dialog is not None:
@@ -1520,8 +1536,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 on_close=self._show_subtitle_list,
                 on_before_action=self.editor_panel.flush_pending_changes)
             self.quality_container.append(self._quality_dialog)
+        else:
+            self._quality_dialog.present()
         self.review_stack.set_visible_child_name("quality")
-        self._quality_dialog.present()
 
     def _on_replace(self, action, param):
         if self.document is None:
@@ -1734,6 +1751,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._show_toast("This is only available for ASS/SSA files")
             return
 
+        self.editor_panel.flush_pending_changes()
         dialog = ASSInfoDialog(self)
         dialog.present()
 
@@ -1745,6 +1763,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._show_toast("This is only available for ASS/SSA files")
             return
 
+        self.editor_panel.flush_pending_changes()
         dialog = ASSStylesDialog(self)
         dialog.present()
 
@@ -1758,6 +1777,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if not self.document.entries:
             return
 
+        self.editor_panel.flush_pending_changes()
         dialog = BulkApplyStyleDialog(self)
         dialog.present()
 
@@ -1771,6 +1791,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if not self.document.styles:
             return
 
+        self.editor_panel.flush_pending_changes()
         dialog = BatchStylePropsDialog(self)
         dialog.present()
     
@@ -1801,10 +1822,12 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         # a new history boundary so undo cannot mutate an invisible document.
         if self._batch_saved_content.keys() - current:
             self.batch_command_manager.clear()
-        self._batch_saved_content = {
-            id(item): self._batch_saved_content.get(id(item), self._batch_content(item.document))
-            for item in files
-        }
+        saved = self._batch_saved_content
+        self._batch_saved_content = {}
+        for item in files:
+            key = id(item)
+            self._batch_saved_content[key] = (
+                saved[key] if key in saved else self._batch_content(item.document))
         if self.batch_file_list.file_count == 0:
             # An emptied batch is a fresh batch: drop the established format
             # so the next added file can be of any format again.
@@ -1813,6 +1836,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._update_batch_action_buttons()
         self._update_batch_status()
         self._update_undo_redo_buttons()
+        self._mark_recovery_dirty()
         self._snapshot_recovery()
 
     @staticmethod
@@ -1832,6 +1856,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if self.current_view == "batch":
             self._update_batch_status()
         self._update_undo_redo_buttons()
+        self._mark_recovery_dirty()
         self._queue_recovery()
 
     def _refresh_batch_context(self):
@@ -1847,6 +1872,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             item.document for item in self.batch_file_list.get_all_files()
             if item.document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
         ]
+        self.batch_operations.set_ass_tools_visible(self.batch_format != SubtitleFormat.SRT)
 
         shared_names = set(compute_shared_styles(ass_docs))
         base_styles = (
@@ -2103,6 +2129,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 if saved > 0:
                     self._show_toast(f"Saved {saved} file{'s' if saved != 1 else ''} to {output_dir}")
                 self._update_batch_status()
+                self._mark_recovery_dirty()
                 self._snapshot_recovery()
 
             rename.connect('closed', on_rename_closed)
@@ -2255,10 +2282,16 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             # highlight too.
             self.video_player.set_selected_position(-1)
     
-    def _on_entry_activated(self, widget, position):
-        """Handle subtitle entry activation (double-click)."""
-        # Focus the text editor
-        self.editor_panel.focus_text()
+    def _on_entry_activated(self, _widget, position):
+        """Focus the text after Gtk.ListView finishes handling activation."""
+        document = self.document
+
+        def focus_text():
+            if (self.document is document and self.editor_panel.current_position == position
+                    and self.editor_panel.get_mapped()):
+                self.editor_panel.focus_text()
+
+        GLib.idle_add(focus_text)
     
     def _on_text_changed(self, widget, position, new_text):
         """Handle text change in editor panel."""
@@ -2351,11 +2384,155 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         issues.extend(collect_glyph_coverage_issues(self.document, installed))
         return issues
 
-    def _refresh_compat(self):
-        """Recompute compatibility issues and push them to the panel."""
-        self.compat_issues = self._collect_compat_issues()
-        self.compat_panel.set_issues(self.compat_issues)
+    def _is_heavy_document(self, doc=None) -> bool:
+        """Return True when the document exceeds the synchronous compat limit."""
+        doc = self.document if doc is None else doc
+        return doc is not None and len(doc.entries) > _HEAVY_DOC_THRESHOLD
+
+    def _cancel_compat_refresh(self):
+        """Cancel any pending timer and invalidate in-flight async validation."""
+        self._compat_generation = getattr(self, "_compat_generation", 0) + 1
+        source = getattr(self, "_compat_timeout_id", None)
+        if source is not None:
+            GLib.source_remove(source)
+            self._compat_timeout_id = None
+
+    @staticmethod
+    def _format_compat_count_text(issues: list) -> str:
+        """Format the CompatibilityPanel header summary without building rows."""
+        if not issues:
+            return "No compatibility issues found"
+        counts = {
+            CompatSeverity.ERROR: 0,
+            CompatSeverity.WARNING: 0,
+            CompatSeverity.INFO: 0,
+        }
+        for issue in issues:
+            counts[issue.severity] += 1
+        parts = []
+        if counts[CompatSeverity.ERROR]:
+            parts.append(f"{counts[CompatSeverity.ERROR]} error")
+        if counts[CompatSeverity.WARNING]:
+            parts.append(f"{counts[CompatSeverity.WARNING]} warning")
+        if counts[CompatSeverity.INFO]:
+            parts.append(f"{counts[CompatSeverity.INFO]} info")
+        return f"{len(issues)} issue(s): " + ", ".join(parts)
+
+    def _apply_compat_issues(
+        self,
+        issues: list,
+        *,
+        force_panel: bool = False,
+        notify: bool = False,
+    ):
+        """Update compatibility state, header badge, and panel (lazily if hidden)."""
+        self.compat_issues = issues
+        panel_visible = (
+            self.content_stack.get_visible_child_name() == "compatibility"
+        )
+        if force_panel or panel_visible:
+            self.compat_panel.set_issues(self.compat_issues)
+            self._compat_panel_dirty = False
+        else:
+            self.compat_panel.count_label.set_text(
+                self._format_compat_count_text(self.compat_issues)
+            )
+            self._compat_panel_dirty = True
         self._update_compat_button()
+        if notify and self.compat_issues:
+            self._show_toast(
+                f"{len(self.compat_issues)} compatibility issue(s) found — see Compatibility view"
+            )
+
+    def _refresh_compat_for_load(self, *, notify: bool = False):
+        """Run compatibility validation after opening or restoring a document.
+
+        Normal documents validate synchronously so callers and UI see results
+        immediately; heavy ASS/SSA documents validate off the main thread so
+        file open stays responsive.
+        """
+        if (self._is_heavy_document()
+                and self.document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)):
+            self._cancel_compat_refresh()
+            self.compat_issues = []
+            self._compat_panel_dirty = True
+            self.compat_panel.count_label.set_text("Checking compatibility…")
+            self._update_compat_button()
+            self._schedule_compat_refresh(delay_ms=0, notify=notify)
+        else:
+            self._refresh_compat()
+            if notify and self.compat_issues:
+                self._show_toast(
+                    f"{len(self.compat_issues)} compatibility issue(s) found — see Compatibility view"
+                )
+
+    def _schedule_compat_refresh(self, delay_ms: int = 400, *, notify: bool = False):
+        """Debounce and dispatch heavy-document compatibility validation."""
+        self._cancel_compat_refresh()
+        gen = self._compat_generation
+        doc = self.document
+        if doc is None or doc.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+            self._apply_compat_issues([], force_panel=False, notify=False)
+            return
+        if delay_ms <= 0:
+            self._run_compat_async(doc, gen, notify=notify)
+            return
+
+        def _fire():
+            self._compat_timeout_id = None
+            if gen != self._compat_generation or self.document is not doc:
+                return GLib.SOURCE_REMOVE
+            self._run_compat_async(doc, gen, notify=notify)
+            return GLib.SOURCE_REMOVE
+
+        self._compat_timeout_id = GLib.timeout_add(delay_ms, _fire)
+
+    def _run_compat_async(
+        self,
+        doc: SubtitleDocument,
+        gen: int,
+        *,
+        notify: bool = False,
+    ):
+        """Run pure-Python validation on a daemon thread and finish on idle."""
+        # Pango FontMap is not thread-safe; capture installed fonts on the
+        # main thread and copy the document's mutable containers so main-thread
+        # edits cannot race with iteration in the worker.
+        installed = list(self._installed_font_names())
+        snapshot = SubtitleDocument(
+            format=doc.format,
+            entries=list(doc.entries),
+            styles=list(doc.styles),
+            metadata=dict(doc.metadata),
+        )
+
+        def _deliver(issues):
+            if gen != self._compat_generation or self.document is not doc:
+                return GLib.SOURCE_REMOVE
+            # PangoCairo glyph coverage must run on the GTK main thread (~1 ms).
+            issues.extend(collect_glyph_coverage_issues(doc, installed))
+            self._apply_compat_issues(issues, force_panel=False, notify=notify)
+            return GLib.SOURCE_REMOVE
+
+        def _worker():
+            try:
+                issues = validate_document(
+                    snapshot, installed_fonts=installed, cache_key=doc
+                )
+            except Exception:
+                logger.exception("Background compatibility validation failed")
+                return
+            GLib.idle_add(_deliver, issues)
+
+        threading.Thread(
+            target=_worker, name="gsub-compat-validate", daemon=True
+        ).start()
+
+    def _refresh_compat(self):
+        """Recompute compatibility issues synchronously and push them to the panel."""
+        self._cancel_compat_refresh()
+        issues = self._collect_compat_issues()
+        self._apply_compat_issues(issues, force_panel=True)
 
     def _apply_compat_fix(self, issue: CompatIssue):
         """Apply an automatic fix for a compatibility issue (undoable).
@@ -2880,6 +3057,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                     self.current_file = self.document.file_path = None
                     self.document.modified = True
                     self._update_title()
+                    self._mark_recovery_dirty()
                     self._snapshot_recovery()
                     self._show_toast(f"Loaded extracted subtitles: {track_name}")
                     try:

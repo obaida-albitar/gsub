@@ -4,7 +4,9 @@ Recovery uses the model rather than subtitle serialization: serialization can
 round ASS timings and omit editor metadata, which must survive a crash.
 """
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
+import gc
+import hashlib
 import json
 import math
 import os
@@ -13,6 +15,19 @@ import stat
 import tempfile
 
 from gsub.models import ASSStyle, SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
+
+_DIGEST_CHUNK_CHARS = 1_048_576
+_GC_PAUSE_ENTRY_THRESHOLD = 1000
+
+
+def _content_digest(content: str) -> bytes:
+    """Compute a compact 64-byte BLAKE2b digest without a large UTF-8 spike."""
+    if len(content) <= _DIGEST_CHUNK_CHARS:
+        return hashlib.blake2b(content.encode("utf-8")).digest()
+    hasher = hashlib.blake2b()
+    for offset in range(0, len(content), _DIGEST_CHUNK_CHARS):
+        hasher.update(content[offset:offset + _DIGEST_CHUNK_CHARS].encode("utf-8"))
+    return hasher.digest()
 
 
 def atomic_write_text(path, content: str) -> None:
@@ -45,9 +60,83 @@ def atomic_write_text(path, content: str) -> None:
 
 
 def document_to_dict(document: SubtitleDocument) -> dict:
-    value = asdict(document)
-    value["format"] = document.format.value
-    return value
+    """Serialize a SubtitleDocument into a plain JSON-ready dict.
+
+    Builds dicts explicitly instead of calling ``dataclasses.asdict`` (which
+    recursively deep-copies every field of every entry and timecode).
+    """
+    pause_gc = len(document.entries) > _GC_PAUSE_ENTRY_THRESHOLD and gc.isenabled()
+    if pause_gc:
+        gc.disable()
+    try:
+        entries = [
+            {
+                "index": entry.index,
+                "start_time": {
+                    "hours": (start := entry.start_time).hours,
+                    "minutes": start.minutes,
+                    "seconds": start.seconds,
+                    "milliseconds": start.milliseconds,
+                },
+                "end_time": {
+                    "hours": (end := entry.end_time).hours,
+                    "minutes": end.minutes,
+                    "seconds": end.seconds,
+                    "milliseconds": end.milliseconds,
+                },
+                "text": entry.text,
+                "style": entry.style,
+                "margin_l": entry.margin_l,
+                "margin_r": entry.margin_r,
+                "margin_v": entry.margin_v,
+                "layer": entry.layer,
+                "actor": entry.actor,
+                "effect": entry.effect,
+            }
+            for entry in document.entries
+        ]
+        styles = [
+            {
+                "name": style.name,
+                "fontname": style.fontname,
+                "fontsize": style.fontsize,
+                "primary_color": style.primary_color,
+                "secondary_color": style.secondary_color,
+                "outline_color": style.outline_color,
+                "back_color": style.back_color,
+                "bold": style.bold,
+                "italic": style.italic,
+                "underline": style.underline,
+                "strikeout": style.strikeout,
+                "scale_x": style.scale_x,
+                "scale_y": style.scale_y,
+                "spacing": style.spacing,
+                "angle": style.angle,
+                "border_style": style.border_style,
+                "outline": style.outline,
+                "shadow": style.shadow,
+                "alignment": style.alignment,
+                "margin_l": style.margin_l,
+                "margin_r": style.margin_r,
+                "margin_v": style.margin_v,
+                "encoding": style.encoding,
+            }
+            for style in document.styles
+        ]
+        return {
+            "format": document.format.value,
+            "entries": entries,
+            "styles": styles,
+            "metadata": dict(document.metadata),
+            "script_info_order": list(document.script_info_order),
+            "script_info_comments": list(document.script_info_comments),
+            "aegisub_project_garbage": dict(document.aegisub_project_garbage),
+            "modified": document.modified,
+            "file_path": document.file_path,
+        }
+    finally:
+        if pause_gc:
+            gc.enable()
 
 
 def document_from_dict(value: dict) -> SubtitleDocument:
@@ -136,26 +225,40 @@ class RecoveryStore:
 
     def __init__(self, directory, filename="recovery.json"):
         self.path = Path(directory) / filename
-        self._last_content = None
+        self._last_digest = None
+        self._last_revision = None
 
-    def save(self, editor=None, batch=()):
+    def save(self, editor=None, batch=(), *, revision=None):
         batch = list(batch)
         if editor is None and not batch:
             self.clear()
             return
-        value = {
-            "version": 1,
-            "editor": document_to_dict(editor) if editor is not None else None,
-            "batch": [{"document": document_to_dict(item.document),
-                       "file_path": item.file_path, "selected": item.selected,
-                       "saved_content": item.saved_content} for item in batch],
-        }
-        content = json.dumps(value, ensure_ascii=False, allow_nan=False)
-        if content == self._last_content and self.path.exists():
+        if (revision is not None
+                and revision == self._last_revision
+                and self.path.exists()):
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(self.path, content)
-        self._last_content = content
+        try:
+            value = {
+                "version": 1,
+                "editor": document_to_dict(editor) if editor is not None else None,
+                "batch": [{"document": document_to_dict(item.document),
+                           "file_path": item.file_path, "selected": item.selected,
+                           "saved_content": item.saved_content} for item in batch],
+            }
+            content = json.dumps(value, ensure_ascii=False, allow_nan=False,
+                                 separators=(",", ":"))
+            del value
+            digest = _content_digest(content)
+            if digest == self._last_digest and self.path.exists():
+                self._last_revision = revision
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(self.path, content)
+        except Exception:
+            self._last_revision = None
+            raise
+        self._last_digest = digest
+        self._last_revision = revision
 
     def load(self):
         if not self.path.exists():
@@ -183,4 +286,5 @@ class RecoveryStore:
 
     def clear(self):
         self.path.unlink(missing_ok=True)
-        self._last_content = None
+        self._last_digest = None
+        self._last_revision = None

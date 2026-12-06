@@ -287,3 +287,105 @@ class TestFixHelpers:
     def test_strip_fsp_handles_bare_form(self):
         assert strip_fsp("hi {\\fsp2} there") == "hi {} there"
         assert strip_fsp("{\\fsp(3)\\b1}{\\fsp4}") == "{\\b1}{}"
+
+
+@pytest.mark.unit
+@pytest.mark.parser
+class TestValidationCacheAndParity:
+    def test_cache_reuses_unchanged_entries_and_invalidates_on_mutations(self, monkeypatch):
+        from gsub.parsers import ass_validator
+
+        doc = make_doc(
+            entries_text=[
+                "{\\fscx120}Entry one",
+                "{\\pos(100,100)}Entry two",
+                "مرحبا",
+            ],
+            styles=[ASSStyle(name="Default", spacing=0)],
+            meta={"PlayResX": "1920", "PlayResY": "1080"},
+        )
+        calls = []
+        real_validate = ass_validator._validate_entry
+
+        def spy(*args, **kwargs):
+            calls.append(args[0])
+            return real_validate(*args, **kwargs)
+
+        monkeypatch.setattr(ass_validator, "_validate_entry", spy)
+
+        # First pass validates all 3 entries.
+        first = validate_document(doc)
+        assert len(calls) == 3
+
+        # Unchanged second pass hits cache for every entry.
+        calls.clear()
+        second = validate_document(doc)
+        assert calls == []
+        assert second == first
+
+        # Shallow snapshot sharing cache_key=doc also hits the warmed cache.
+        snapshot = SubtitleDocument(
+            format=doc.format,
+            entries=list(doc.entries),
+            styles=list(doc.styles),
+            metadata=dict(doc.metadata),
+        )
+        assert validate_document(snapshot, cache_key=doc) == first
+        assert calls == []
+
+        # Mutating one entry re-validates only that entry.
+        doc.entries[1].text = "{\\blur25}Entry two"
+        after_edit = validate_document(doc)
+        assert calls == [2]
+        assert any(i.code == "tags.excessive_blur" for i in after_edit)
+
+        # Changing style spacing invalidates entries using that style.
+        calls.clear()
+        doc.styles[0].spacing = 2
+        after_spacing = validate_document(doc)
+        assert len(calls) == 3
+        assert any(i.code == "text.arabic_spacing" for i in after_spacing)
+
+        # Changing PlayRes invalidates cached position checks.
+        calls.clear()
+        doc.metadata["PlayResX"] = "50"
+        doc.entries[0].text = "{\\pos(100,100)}Entry one"
+        after_res = validate_document(doc)
+        assert len(calls) == 3
+        assert any(i.code == "position.out_of_bounds" for i in after_res)
+
+    def test_single_pass_matches_legacy_checkers(self):
+        from gsub.parsers.ass_validator import (
+            _check_colors,
+            _check_scales,
+            _check_spacing_arabic,
+            _check_emoji,
+            _check_override_tags,
+            _check_position_bounds,
+        )
+
+        doc = make_doc(
+            entries_text=[
+                "plain ascii text",
+                "{\\fscx100\\t(0,100,\\blur25\\fscy50)}anim",
+                "{\\pos(2500,100)\\move(0,0,10,10)}conflict",
+                "{\\an5\\an8\\b1\\b0\\BLUR(15)}mixed",
+                "مرحبا {\\fsp3} 😀",
+                "{unbalanced \\org(10,20)",
+                "{\\p1\\pos(50,50)}m 0 0 l 100 100",
+                "{\\move(0,0,2000,500,0,100)}moved oob",
+            ],
+            styles=[ASSStyle(name="Default", spacing=1.5, scale_x=5, primary_color="#BAD")],
+            meta={"PlayResX": "1920", "PlayResY": "1080"},
+        )
+
+        expected = []
+        for s in doc.styles:
+            expected.extend(_check_colors(s))
+            expected.extend(_check_scales(s))
+        expected.extend(_check_spacing_arabic(doc))
+        expected.extend(_check_emoji(doc))
+        expected.extend(_check_override_tags(doc))
+        expected.extend(_check_position_bounds(doc))
+
+        assert validate_document(doc) == expected

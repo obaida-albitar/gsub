@@ -247,3 +247,26 @@ def test_readonly_panel_does_not_offer_mutating_fix_controls(panel_factory):
     panel.refresh()
     assert not panel.preview_button.get_sensitive()
     assert not panel.apply_preview_button.get_sensitive()
+
+
+def test_pagination_caps_initial_rows_and_loads_more(panel_factory):
+    total = 215
+    entries = [cue(LONG_TEXT, i * 5000, i * 5000 + 4000) for i in range(total)]
+    panel, selected, _, _ = panel_factory(*entries)
+
+    assert len(panel.issues) == total
+    assert panel.status_label.get_text() == f"1 of {total} issues"
+    initial_rows = rows(panel)
+    assert len(initial_rows) == panel.RENDER_LIMIT + 1
+    assert "15 remaining" in initial_rows[-1].get_title()
+
+    # Navigation wraps across the full issue list even before expanding pages.
+    panel.previous_button.emit("clicked")
+    assert selected[-1] == total - 1
+    assert panel.status_label.get_text() == f"{total} of {total} issues"
+
+    # Activating the pager row appends the rest and removes the pager row.
+    initial_rows[-1].emit("activated")
+    expanded_rows = rows(panel)
+    assert len(expanded_rows) == total
+    assert expanded_rows[-1].get_title() == f"Subtitle {total}"

@@ -705,3 +705,88 @@ class TestWaveformPreference:
         VideoPlayerWidget._save_waveform_preference(True)
         assert "subtitle_scale=1.25" in path.read_text()
         assert "waveform_enabled=true" in path.read_text()
+
+
+@pytest.mark.unit
+class TestEditorSubSyncAndDebounce:
+    def test_sync_editor_sub_skips_when_no_video_loaded(self, monkeypatch):
+        from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
+
+        doc = SubtitleDocument(
+            format=SubtitleFormat.ASS,
+            entries=[
+                SubtitleEntry(
+                    1,
+                    TimeCode.from_milliseconds(0),
+                    TimeCode.from_milliseconds(1000),
+                    "hello",
+                )
+            ],
+        )
+        added = []
+        mpv = types.SimpleNamespace(sub_add=lambda *args: added.append(args))
+        player = types.SimpleNamespace(
+            _mpv=mpv,
+            _disposed=False,
+            _video_path=None,
+            _pending_load_path=None,
+            document=doc,
+            _temp_sub_path=None,
+        )
+        VideoPlayerWidget._sync_editor_sub(player)
+        assert player._temp_sub_path is None
+        assert added == []
+
+    def test_sync_editor_sub_skips_while_video_load_deferred(self):
+        from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
+
+        doc = SubtitleDocument(
+            format=SubtitleFormat.SRT,
+            entries=[
+                SubtitleEntry(
+                    1,
+                    TimeCode.from_milliseconds(0),
+                    TimeCode.from_milliseconds(1000),
+                    "hello",
+                )
+            ],
+        )
+        added = []
+        mpv = types.SimpleNamespace(sub_add=lambda *args: added.append(args))
+        player = types.SimpleNamespace(
+            _mpv=mpv,
+            _disposed=False,
+            _video_path="/movie.mkv",
+            _pending_load_path="/movie.mkv",
+            document=doc,
+            _temp_sub_path=None,
+        )
+        VideoPlayerWidget._sync_editor_sub(player)
+        assert player._temp_sub_path is None
+        assert added == []
+
+    def test_queue_subtitle_redraw_uses_longer_debounce_for_heavy_docs(self, monkeypatch):
+        from gsub.widgets import video_player as vp_mod
+
+        scheduled = []
+        monkeypatch.setattr(
+            vp_mod.GLib,
+            "timeout_add",
+            lambda delay, cb: (scheduled.append(delay), len(scheduled))[1],
+        )
+        monkeypatch.setattr(vp_mod.GLib, "source_remove", lambda _src: None)
+
+        player = types.SimpleNamespace(
+            _disposed=False,
+            _redraw_source=None,
+            document=types.SimpleNamespace(entries=[None] * 100),
+            _do_subtitle_redraw=lambda: False,
+        )
+        VideoPlayerWidget.queue_subtitle_redraw(player)
+        assert scheduled[-1] == vp_mod._DEBOUNCE_MS
+
+        player.document = types.SimpleNamespace(
+            entries=[None] * (vp_mod._HEAVY_ENTRY_THRESHOLD + 1)
+        )
+        VideoPlayerWidget.queue_subtitle_redraw(player)
+        assert scheduled[-1] == vp_mod._HEAVY_DEBOUNCE_MS

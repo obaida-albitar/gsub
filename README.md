@@ -62,9 +62,9 @@ subtitles rendered over the video by libmpv, and the editing panel below:
 - **Semantic style inputs** — Alignment as a 3×3 position grid, BorderStyle
   and Encoding as named dropdowns (with a custom-value fallback), in both the
   styles dialog and the batch editor.
-- **Batch operations** — shift timings, resize fonts per style, and bulk-apply
-  styles across one or many files at once. Multi-file Apply Operations has its
-  own undo/redo history, with one step covering all affected files.
+- **Batch operations** — shift timings, change ASS/SSA resolution, and edit
+  style properties across files of the same format. Applying operations has
+  its own undo/redo history, with one step covering all affected files.
 - **Subtitle extraction & conversion** — pull subtitle tracks out of video
   files (via PyAV, with an ffprobe/ffmpeg fallback) and convert between
   formats.
@@ -92,9 +92,10 @@ subtitles rendered over the video by libmpv, and the editing panel below:
 - **Retiming on the timeline** — drag a subtitle's region to move it, or grab
   its edge handles to change its start/end; every drag is one undoable
   command.
-- **Time from the playhead** — Ctrl+Alt+S sets the selected cue's start and
-  Ctrl+Alt+E sets its end, each as one undo step. Invalid durations are rejected
-  and ASS/SSA changes respect centisecond precision.
+- **Time from the playhead** — use **Set Start** or **Set End** below the
+  timeline (Ctrl+Alt+S or Ctrl+Alt+E). Each updates the selected cue as one
+  undo step. Invalid durations are rejected and ASS/SSA changes respect
+  centisecond precision.
 - **Cue playback & looping** — Ctrl+Alt+P plays the selected cue once and
   pauses at its end; Ctrl+Alt+L loops it or stops the loop. The player's cue
   menu provides adjustable lead-in/out and playback speed, remembered across
@@ -230,8 +231,9 @@ quality checks, split/merge/rebalance, replacement, and multi-file undo/redo.
 
 In the batch view, **Ctrl+Z** and **Ctrl+Shift+Z** use the batch history; in
 the editor, they use the editor history. Undo/redo changes documents in memory;
-use **Save All** to write the result. Adding files preserves batch history;
-removing files clears it so history cannot change files no longer in the list.
+use **Save Selected** to write the result for checked files. Adding files
+preserves batch history. Removing files clears it so history cannot change
+files no longer in the list.
 
 ### Saving and recovery
 

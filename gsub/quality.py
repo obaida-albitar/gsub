@@ -8,6 +8,7 @@ line separators/formatting, and count combining marks with their base letter.
 from dataclasses import asdict, dataclass, fields
 import html
 import math
+from operator import attrgetter
 import re
 import unicodedata
 
@@ -57,7 +58,7 @@ class QualitySettings:
             return cls()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TextMetrics:
     visible_text: str
     character_count: int
@@ -73,7 +74,7 @@ class TextMetrics:
         return max(self.line_lengths, default=0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class QualityIssue:
     position: int
     code: str
@@ -84,31 +85,96 @@ class QualityIssue:
 
 _SRT_TAG = re.compile(r"</?(?:b|i|u|s|font)(?:\s+[^>]*?)?\s*>", re.I)
 _SRT_BREAK = re.compile(r"<br\s*/?>", re.I)
+# Pre-filter for override blocks that could contain a top-level \p or \r tag
+# (excluding \pos and \pbo, which never toggle drawing mode).
+_DRAWING_MAYBE_RE = re.compile(r"\\(?:[pP](?!os|bo)|[rR])")
+_PAREN_GROUP_RE = re.compile(r"\([^()]*\)")
+_TOP_DRAWING_TAG_RE = re.compile(r"\\(?:([pP])(?!os|bo)([^\\]*)|([rR])([a-zA-Z]?))")
+_EXCLUDED_CATEGORIES = frozenset(("Cf", "Mn", "Me"))
+_CHAR_WEIGHT: dict[str, int] = {}
+_ISSUE_POSITION = attrgetter("position")
+
+
+def _update_ass_drawing(body: str, drawing: bool, had_drawing: bool) -> tuple[bool, bool]:
+    """Track top-level \\p and \\r tags in an ASS override block body."""
+    if not _DRAWING_MAYBE_RE.search(body):
+        return drawing, had_drawing
+    if "\n" not in body and "\\p(" not in body and "\\P(" not in body:
+        # Collapse non-nested (...) groups (such as \pos(...) and \t(...))
+        # to a non-numeric sentinel so nested backslashes inside parens are
+        # ignored while malformed args like \p1(x) still fail float().
+        collapsed = _PAREN_GROUP_RE.sub("\x00", body) if "(" in body else body
+        if "(" not in collapsed:
+            for match in _TOP_DRAWING_TAG_RE.finditer(collapsed):
+                p_char = match.group(1)
+                if p_char is not None:
+                    arg = match.group(2)
+                    if not arg:
+                        continue
+                    if p_char == "P" and ("a" <= arg[0] <= "z" or "A" <= arg[0] <= "Z"):
+                        continue
+                    try:
+                        drawing = float(arg) > 0
+                        had_drawing |= drawing
+                    except ValueError:
+                        pass
+                else:
+                    if match.group(3) == "r" or not match.group(4):
+                        drawing = False
+            return drawing, had_drawing
+    for tag in parse_override_block(body):
+        if tag.name == "p" and tag.args:
+            try:
+                drawing = float(tag.args[0]) > 0
+                had_drawing |= drawing
+            except ValueError:
+                pass
+        elif tag.name == "r":
+            drawing = False
+    return drawing, had_drawing
 
 
 def _ass_visible(text: str) -> tuple[str, bool]:
     """Ignore override/comment blocks and drawing runs, tracking top-level p/r."""
+    if "{" not in text:
+        if "\\" in text:
+            text = (text.replace(r"\N", "\n").replace(r"\n", "\n")
+                    .replace(r"\h", "\N{NO-BREAK SPACE}"))
+        return text, False
+    # Fast path for the common case: a single leading {...} override block.
+    if text[0] == "{" and text.find("{", 1) == -1:
+        close = text.find("}", 1)
+        if close != -1:
+            drawing, had_drawing = _update_ass_drawing(text[1:close], False, False)
+            if drawing:
+                return "", had_drawing
+            rest = text[close + 1:]
+            if "\\" in rest:
+                rest = (rest.replace(r"\N", "\n").replace(r"\n", "\n")
+                        .replace(r"\h", "\N{NO-BREAK SPACE}"))
+            return rest, had_drawing
+        if "\\" in text:
+            text = (text.replace(r"\N", "\n").replace(r"\n", "\n")
+                    .replace(r"\h", "\N{NO-BREAK SPACE}"))
+        return text, False
     chunks = []
     drawing = False
     had_drawing = False
     offset = 0
     for block in BLOCK_PATTERN.finditer(text):
-        if not drawing:
+        if not drawing and block.start() > offset:
             chunks.append(text[offset:block.start()])
-        for tag in parse_override_block(block.group(1)):
-            if tag.name == "p" and tag.args:
-                try:
-                    drawing = float(tag.args[0]) > 0
-                    had_drawing |= drawing
-                except ValueError:
-                    pass
-            elif tag.name == "r":
-                drawing = False
+        drawing, had_drawing = _update_ass_drawing(block.group(1), drawing, had_drawing)
         offset = block.end()
-    if not drawing:
+    if not drawing and offset < len(text):
         chunks.append(text[offset:])
-    return ("".join(chunks).replace(r"\N", "\n").replace(r"\n", "\n")
-            .replace(r"\h", "\N{NO-BREAK SPACE}")), had_drawing
+    if not chunks:
+        return "", had_drawing
+    result = chunks[0] if len(chunks) == 1 else "".join(chunks)
+    if "\\" in result:
+        result = (result.replace(r"\N", "\n").replace(r"\n", "\n")
+                  .replace(r"\h", "\N{NO-BREAK SPACE}"))
+    return result, had_drawing
 
 
 def visible_text(text: str, fmt: SubtitleFormat = SubtitleFormat.SRT) -> str:
@@ -116,13 +182,34 @@ def visible_text(text: str, fmt: SubtitleFormat = SubtitleFormat.SRT) -> str:
     if fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA):
         text, _ = _ass_visible(text)
     else:
-        text = html.unescape(_SRT_TAG.sub("", _SRT_BREAK.sub("\n", text)))
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+        if "<" in text:
+            text = _SRT_TAG.sub("", _SRT_BREAK.sub("\n", text))
+        if "&" in text:
+            text = html.unescape(text)
+    if "\r" in text:
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
 
 
 def _character_count(text: str) -> int:
-    return sum(not unicodedata.combining(ch)
-               and unicodedata.category(ch) not in ("Cf", "Mn", "Me") for ch in text)
+    if not text:
+        return 0
+    if text.isascii():
+        return len(text)
+    weights = _CHAR_WEIGHT
+    try:
+        return sum(map(weights.__getitem__, text))
+    except KeyError:
+        if len(weights) > 8192:
+            weights.clear()
+        for ch in set(text):
+            if ch not in weights:
+                weights[ch] = (
+                    0 if (unicodedata.combining(ch)
+                          or unicodedata.category(ch) in _EXCLUDED_CATEGORIES)
+                    else 1
+                )
+        return sum(map(weights.__getitem__, text))
 
 
 def text_metrics(text: str, duration_ms: int,
@@ -143,59 +230,101 @@ def check_quality(document: SubtitleDocument,
     only events are excluded; an empty override-only event is still flagged.
     """
     settings = settings or QualitySettings()
-    issues = []
-    groups = {}
-    is_ass = document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+    issues: list[QualityIssue] = []
+    issues_append = issues.append
+    groups: dict = {}
+    fmt = document.format
+    is_ass = fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+    min_duration_ms = settings.min_duration_ms
+    max_duration_ms = settings.max_duration_ms
+    max_cps = settings.max_cps
+    max_chars_per_line = settings.max_chars_per_line
+    max_lines = settings.max_lines
+    min_gap_ms = settings.min_gap_ms
+    check_overlaps = settings.check_overlaps
+
     for position, entry in enumerate(document.entries):
-        metrics = text_metrics(entry.text, entry.duration_ms, document.format)
-        if is_ass and not metrics.visible_text.strip() and _ass_visible(entry.text)[1]:
-            continue
+        if is_ass:
+            clean, had_drawing = _ass_visible(entry.text)
+            if had_drawing and (not clean or not clean.strip()):
+                continue
+            if "\r" in clean:
+                clean = clean.replace("\r\n", "\n").replace("\r", "\n")
+        else:
+            clean = visible_text(entry.text, fmt)
 
-        def add(code, message, severity="warning"):
-            issues.append(QualityIssue(position, code, message, severity))
+        if "\n" not in clean:
+            count = _character_count(clean.strip())
+            longest_line = count
+            line_count = 1
+        else:
+            parts = clean.split("\n")
+            line_count = len(parts)
+            count = 0
+            longest_line = 0
+            for line in parts:
+                line_len = _character_count(line.strip())
+                count += line_len
+                if line_len > longest_line:
+                    longest_line = line_len
 
-        if not metrics.character_count:
-            add("text.empty", "Subtitle has no visible text.")
-        if entry.duration_ms <= 0:
-            add("timing.invalid_duration", "End time must be after start time.", "error")
-        elif entry.duration_ms < settings.min_duration_ms:
-            add("timing.too_short", f"Duration {entry.duration_ms / 1000:.3f} s is below "
-                f"{settings.min_duration_ms / 1000:.3f} s.")
-        elif entry.duration_ms > settings.max_duration_ms:
-            add("timing.too_long", f"Duration {entry.duration_ms / 1000:.3f} s exceeds "
-                f"{settings.max_duration_ms / 1000:.3f} s.")
-        if metrics.cps is not None and metrics.cps > settings.max_cps:
-            add("text.reading_speed", f"Reading speed {metrics.cps:.1f} characters/s "
-                f"exceeds {settings.max_cps:g}.")
-        if metrics.longest_line > settings.max_chars_per_line:
-            add("text.line_length", f"Longest line has {metrics.longest_line} characters "
-                f"(limit {settings.max_chars_per_line}).")
-        if metrics.line_count > settings.max_lines:
-            add("text.line_count", f"Subtitle has {metrics.line_count} lines "
-                f"(limit {settings.max_lines}).")
-        if entry.duration_ms > 0:
+        start_ms = entry.start_time.total_milliseconds
+        end_ms = entry.end_time.total_milliseconds
+        duration_ms = end_ms - start_ms
+
+        if not count:
+            issues_append(QualityIssue(position, "text.empty", "Subtitle has no visible text."))
+        if duration_ms <= 0:
+            issues_append(QualityIssue(position, "timing.invalid_duration",
+                                       "End time must be after start time.", "error"))
+        else:
+            if duration_ms < min_duration_ms:
+                issues_append(QualityIssue(position, "timing.too_short",
+                    f"Duration {duration_ms / 1000:.3f} s is below "
+                    f"{min_duration_ms / 1000:.3f} s."))
+            elif duration_ms > max_duration_ms:
+                issues_append(QualityIssue(position, "timing.too_long",
+                    f"Duration {duration_ms / 1000:.3f} s exceeds "
+                    f"{max_duration_ms / 1000:.3f} s."))
+            cps = count * 1000 / duration_ms
+            if cps > max_cps:
+                issues_append(QualityIssue(position, "text.reading_speed",
+                    f"Reading speed {cps:.1f} characters/s exceeds {max_cps:g}."))
+        if longest_line > max_chars_per_line:
+            issues_append(QualityIssue(position, "text.line_length",
+                f"Longest line has {longest_line} characters "
+                f"(limit {max_chars_per_line})."))
+        if line_count > max_lines:
+            issues_append(QualityIssue(position, "text.line_count",
+                f"Subtitle has {line_count} lines (limit {max_lines})."))
+        if duration_ms > 0:
             group = (entry.style or "Default", entry.layer) if is_ass else None
-            groups.setdefault(group, []).append((entry.start_time.total_milliseconds,
-                                                  entry.end_time.total_milliseconds, position))
+            bucket = groups.get(group)
+            if bucket is None:
+                groups[group] = [(start_ms, end_ms, position)]
+            else:
+                bucket.append((start_ms, end_ms, position))
 
     for entries in groups.values():
         # Furthest end catches containment (a long subtitle spanning many
         # shorter ones), while sorting keeps checks useful for unsorted files.
         furthest = None
-        for start, end, position in sorted(entries):
+        entries.sort()
+        for start, end, position in entries:
             if furthest is not None:
                 previous_end, previous_position = furthest
                 gap = start - previous_end
-                if gap < 0 and settings.check_overlaps:
-                    issues.append(QualityIssue(position, "timing.overlap",
+                if gap < 0 and check_overlaps:
+                    issues_append(QualityIssue(position, "timing.overlap",
                         f"Overlaps subtitle {previous_position + 1} by "
                         f"{(min(end, previous_end) - start) / 1000:.3f} s.",
                         related_position=previous_position))
-                elif 0 < gap < settings.min_gap_ms:
-                    issues.append(QualityIssue(position, "timing.small_gap",
+                elif 0 < gap < min_gap_ms:
+                    issues_append(QualityIssue(position, "timing.small_gap",
                         f"Gap after subtitle {previous_position + 1} is only {gap} ms "
-                        f"(minimum {settings.min_gap_ms} ms).",
+                        f"(minimum {min_gap_ms} ms).",
                         related_position=previous_position))
             if furthest is None or end > furthest[0]:
                 furthest = (end, position)
-    return sorted(issues, key=lambda issue: issue.position)
+    issues.sort(key=_ISSUE_POSITION)
+    return issues

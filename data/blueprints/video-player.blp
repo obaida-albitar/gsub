@@ -16,40 +16,12 @@ template $GsubVideoPlayer : Gtk.Box {
     };
   }
 
-  // Compact control bar (OSD style).
-  Box controls_box {
+  // Give seeking and the waveform the full player width.
+  Box seek_bar {
     styles ["toolbar", "osd"]
     margin-start: 6;
     margin-end: 6;
-    margin-top: 6;
-    margin-bottom: 6;
     spacing: 6;
-
-    // Playback controls (linked). All control children are vertically
-    // centered so they keep their compact height when the timeline slot
-    // grows with the waveform (instead of stretching with the row).
-    Box playback_box {
-      styles ["linked"]
-      valign: center;
-
-      Button skip_back_button {
-        icon-name: "media-seek-backward-symbolic";
-        tooltip-text: _("Skip backward 5 seconds");
-        clicked => $on_skip_back();
-      }
-
-      Button play_button {
-        icon-name: "media-playback-start-symbolic";
-        tooltip-text: _("Play/Pause (Space)");
-        clicked => $on_play_pause();
-      }
-
-      Button skip_forward_button {
-        icon-name: "media-seek-forward-symbolic";
-        tooltip-text: _("Skip forward 5 seconds");
-        clicked => $on_skip_forward();
-      }
-    }
 
     MenuButton time_button {
       valign: center;
@@ -80,46 +52,109 @@ template $GsubVideoPlayer : Gtk.Box {
       label: "0:00";
     }
 
-    MenuButton volume_button {
-      valign: center;
-      icon-name: "audio-volume-high-symbolic";
-      tooltip-text: _("Volume");
-
-      popover: Popover {
-        child: Scale volume_scale {
-          orientation: horizontal;
-          width-request: 120;
-          hexpand: true;
-          draw-value: false;
-          adjustment: Adjustment {
-            lower: 0.0;
-            upper: 1.0;
-            value: 1.0;
-            step-increment: 0.05;
-            page-increment: 0.1;
-          };
-        };
-      };
-    }
-
-    // Waveform strip toggle (state persists via preferences.conf).
-    MenuButton cue_controls_button {
-      valign: center;
-      icon-name: "media-playlist-repeat-symbolic";
-      tooltip-text: _("Cue timing and playback");
-    }
-
     ToggleButton waveform_toggle {
       valign: center;
       icon-name: "audio-x-generic-symbolic";
       tooltip-text: _("Waveform");
     }
+  }
 
-    // Subtitle-size popover button (popover content built from code).
-    MenuButton subtitle_size_button {
+  Box controls_box {
+    styles ["toolbar", "osd"]
+    margin-start: 4;
+    margin-end: 4;
+    margin-bottom: 6;
+    spacing: 4;
+
+    Box playback_box {
+      styles ["linked"]
       valign: center;
-      icon-name: "format-text-bold-symbolic";
-      tooltip-text: _("Subtitle Size (+ / - / 0)");
+
+      Button skip_back_button {
+        icon-name: "media-seek-backward-symbolic";
+        tooltip-text: _("Skip backward 5 seconds");
+        clicked => $on_skip_back();
+      }
+
+      Button play_button {
+        icon-name: "media-playback-start-symbolic";
+        tooltip-text: _("Play/Pause (Space)");
+        clicked => $on_play_pause();
+      }
+
+      Button skip_forward_button {
+        icon-name: "media-seek-forward-symbolic";
+        tooltip-text: _("Skip forward 5 seconds");
+        clicked => $on_skip_forward();
+      }
+    }
+
+    Box {
+      styles ["linked"]
+      valign: center;
+
+      Button {
+        label: _("Set Start");
+        tooltip-text: _("Set subtitle start at the playhead (Ctrl+Alt+S)");
+        action-name: "win.set-start-here";
+      }
+
+      Button {
+        label: _("Set End");
+        tooltip-text: _("Set subtitle end at the playhead (Ctrl+Alt+E)");
+        action-name: "win.set-end-here";
+      }
+    }
+
+    MenuButton cue_controls_button {
+      valign: center;
+      icon-name: "media-playlist-repeat-symbolic";
+      tooltip-text: _("Cue Playback");
+    }
+
+    MenuButton options_button {
+      valign: center;
+      halign: end;
+      hexpand: true;
+      icon-name: "emblem-system-symbolic";
+      tooltip-text: _("Video Options");
+      accessibility { label: _("Video Options"); }
+
+      popover: Popover {
+        child: Box options_box {
+          orientation: vertical;
+          spacing: 6;
+          margin-start: 12;
+          margin-end: 12;
+          margin-top: 12;
+          margin-bottom: 12;
+
+          Button tracks_button {
+            label: _("Select Audio/Subtitle Tracks…");
+            tooltip-text: _("Select Audio/Subtitle Tracks (Ctrl+Shift+T)");
+            action-name: "win.select-tracks";
+          }
+
+          Label {
+            label: _("Volume");
+            xalign: 0;
+            styles ["heading"]
+          }
+
+          Scale volume_scale {
+            orientation: horizontal;
+            draw-value: false;
+            accessibility { label: _("Volume"); }
+            adjustment: Adjustment {
+              lower: 0.0;
+              upper: 1.0;
+              value: 1.0;
+              step-increment: 0.05;
+              page-increment: 0.1;
+            };
+          }
+        };
+      };
     }
   }
 }

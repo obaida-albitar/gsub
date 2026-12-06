@@ -1,28 +1,38 @@
 using Gtk 4.0;
-using Adw 1;
 
 // Row used by the SubtitleListView's SignalListItemFactory.
 // The factory creates one GsubSubtitleListRow per list item and updates its
-// index label / title / subtitle from the bound SubtitleListItem in code.
-// Title and subtitle are clamped to a single line so every row has the same
+// labels from the bound SubtitleListItem in code.
+// Text and timing each use a single line so every row has the same
 // height; uniform heights keep GtkListView's scroll estimation stable, which
 // prevents scrollbar-drag jitter.
-template $GsubSubtitleListRow : Adw.ActionRow {
-  activatable: false;
-  // GtkListView's item wrapper owns keyboard focus. An ActionRow's native
-  // focus implementation assumes a GtkListBox parent, which it lacks here.
-  can-focus: false;
-  title-lines: 1;
-  subtitle-lines: 1;
+template $GsubSubtitleListRow : Gtk.Box {
+  spacing: 12;
+  styles ["subtitle-list-row"]
 
-  [prefix]
-  Box index_box {
+  Label index_label {
     valign: center;
+    width-chars: 4;
+    xalign: 0.5;
+    styles ["numeric", "dim-label"]
+  }
 
-    Label index_label {
-      width-chars: 4;
-      xalign: 0.5;
-      styles ["numeric", "dim-label"]
+  Box {
+    orientation: vertical;
+    valign: center;
+    hexpand: true;
+
+    Label text_label {
+      xalign: 0;
+      ellipsize: end;
+      single-line-mode: true;
+    }
+
+    Label timing_label {
+      xalign: 0;
+      ellipsize: end;
+      single-line-mode: true;
+      styles ["dim-label", "caption"]
     }
   }
 }

@@ -6,7 +6,7 @@ ASS format is more complex than SRT, with sections for metadata, styles, and eve
 
 import logging
 import re
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from gsub.models import (
     SubtitleEntry, SubtitleDocument, SubtitleFormat,
     TimeCode, ASSStyle
@@ -15,13 +15,67 @@ from gsub.parsers.ass_tags import has_unbalanced_braces
 
 logger = logging.getLogger(__name__)
 
+# Fast-path digit lookup tables for standard H:MM:SS.cc ASS timecodes.
+_ONE_DIGIT: Dict[str, int] = {str(i): i for i in range(10)}
+_TWO_DIGITS: Dict[str, int] = {f'{i:02d}': i for i in range(100)}
+_TWO_DIGITS_MS: Dict[str, int] = {f'{i:02d}': i * 10 for i in range(100)}
+
 
 class ASSParser:
     """Parser for ASS/SSA subtitle format."""
-    
+
     # Regex for ASS timecode: H:MM:SS.cc (centiseconds)
     TIMECODE_PATTERN = re.compile(r'(\d+):(\d{2}):(\d{2})\.(\d{2})')
-    
+
+    @staticmethod
+    def _compile_event_format(format_list: List[str]) -> Tuple[int, ...]:
+        """Precompute column indices for an [Events] Format: declaration."""
+        start_idx = -1
+        end_idx = -1
+        text_idx = -1
+        style_idx = -1
+        marginl_idx = -1
+        marginr_idx = -1
+        marginv_idx = -1
+        layer_idx = -1
+        name_idx = -1
+        effect_idx = -1
+        for i, field in enumerate(format_list):
+            field_lower = field.lower()
+            if field_lower == 'start':
+                start_idx = i
+            elif field_lower == 'end':
+                end_idx = i
+            elif field_lower == 'text':
+                text_idx = i
+            elif field_lower == 'style':
+                style_idx = i
+            elif field_lower == 'marginl':
+                marginl_idx = i
+            elif field_lower == 'marginr':
+                marginr_idx = i
+            elif field_lower == 'marginv':
+                marginv_idx = i
+            elif field_lower == 'layer':
+                layer_idx = i
+            elif field_lower == 'name':
+                name_idx = i
+            elif field_lower == 'effect':
+                effect_idx = i
+        return (
+            len(format_list),
+            start_idx,
+            end_idx,
+            text_idx,
+            style_idx,
+            marginl_idx,
+            marginr_idx,
+            marginv_idx,
+            layer_idx,
+            name_idx,
+            effect_idx,
+        )
+
     @classmethod
     def parse(cls, content: str, warnings: Optional[List[str]] = None) -> SubtitleDocument:
         """Parse ASS/SSA content into a SubtitleDocument.
@@ -34,9 +88,12 @@ class ASSParser:
         # '[Script Info]' section header is detected correctly.
         if content and content[0] == '\ufeff':
             content = content[1:]
-        content = content.replace('\r\n', '\n').replace('\r', '\n')
+        if '\r' in content:
+            content = content.replace('\r\n', '\n')
+            if '\r' in content:
+                content = content.replace('\r', '\n')
         lines = content.split('\n')
-        
+
         # Detect format (ASS or SSA)
         format_type = SubtitleFormat.ASS
         for line in lines[:10]:
@@ -44,38 +101,230 @@ class ASSParser:
                 stype = line.split(':', 1)[1].strip()
                 if stype == 'v4.00':
                     format_type = SubtitleFormat.SSA
-        
+
         document = SubtitleDocument(format=format_type)
-        
+        entries = document.entries
+        entries_append = entries.append
+        start_idx = -1
+        end_idx = -1
+        text_idx = -1
+        style_idx = -1
+        marginl_idx = -1
+        marginr_idx = -1
+        marginv_idx = -1
+        layer_idx = -1
+        name_idx = -1
+        effect_idx = -1
+        expected_len = 0
+
+        one_get = _ONE_DIGIT.get
+        two_get = _TWO_DIGITS.get
+        two_ms_get = _TWO_DIGITS_MS.get
+        parse_tc_fallback = cls._parse_timecode
+        entry_cls = SubtitleEntry
+        tc_cls = TimeCode
+        check_braces = has_unbalanced_braces
+        has_warnings = warnings is not None
+
         current_section = None
-        style_format = []
-        event_format = []
-        
-        for line in lines:
-            line = line.strip()
-            
-            # Section headers
-            if line.startswith('['):
-                current_section = line.lower()
-                continue
-            
+        style_format: List[str] = []
+
+        for raw_line in lines:
+            line = raw_line.strip()
             if not line:
-                # Empty line
                 continue
 
-            if line.startswith(';'):
+            first = line[0]
+            # Section headers
+            if first == '[':
+                current_section = line.lower()
+                continue
+
+            if first == ';':
                 # Comment line; preserve [Script Info] comments on re-save.
                 if current_section == '[script info]':
                     document.script_info_comments.append(line)
                 continue
-            
-            # Parse based on current section
-            if current_section == '[script info]':
+
+            # Parse based on current section ([events] checked first as the
+            # hot path for large subtitle files).
+            if current_section == '[events]':
+                if line.startswith('Dialogue:'):
+                    content_str = line[9:].strip()
+                    parts = (
+                        content_str.split(',', expected_len - 1)
+                        if expected_len > 0
+                        else content_str.split(',')
+                    )
+                    if len(parts) < expected_len:
+                        if has_warnings:
+                            warnings.append(
+                                f"Dialogue line has missing/truncated fields (missing commas?): {line[:60]!r}..."
+                            )
+                        parts.extend([''] * (expected_len - len(parts)))
+
+                    if start_idx >= 0:
+                        s_raw = parts[start_idx]
+                        if (
+                            len(s_raw) == 10
+                            and s_raw[1] == ':'
+                            and s_raw[4] == ':'
+                            and s_raw[7] == '.'
+                        ):
+                            h = one_get(s_raw[0])
+                            m = two_get(s_raw[2:4])
+                            s = two_get(s_raw[5:7])
+                            ms = two_ms_get(s_raw[8:10])
+                            if h is not None and m is not None and s is not None and ms is not None:
+                                start_time = tc_cls(h, m, s, ms)
+                            else:
+                                start_time = parse_tc_fallback(s_raw.strip())
+                        else:
+                            start_time = parse_tc_fallback(s_raw.strip())
+                    else:
+                        start_time = None
+
+                    if end_idx >= 0:
+                        e_raw = parts[end_idx]
+                        if (
+                            len(e_raw) == 10
+                            and e_raw[1] == ':'
+                            and e_raw[4] == ':'
+                            and e_raw[7] == '.'
+                        ):
+                            h = one_get(e_raw[0])
+                            m = two_get(e_raw[2:4])
+                            s = two_get(e_raw[5:7])
+                            ms = two_ms_get(e_raw[8:10])
+                            if h is not None and m is not None and s is not None and ms is not None:
+                                end_time = tc_cls(h, m, s, ms)
+                            else:
+                                end_time = parse_tc_fallback(e_raw.strip())
+                        else:
+                            end_time = parse_tc_fallback(e_raw.strip())
+                    else:
+                        end_time = None
+
+                    if text_idx >= 0:
+                        text = parts[text_idx].strip()
+                        if '\\N' in text:
+                            text = text.replace('\\N', '\n')
+                        if '\\n' in text:
+                            text = text.replace('\\n', '\n')
+                    else:
+                        text = ""
+
+                    idx = len(entries) + 1
+                    if has_warnings and check_braces(text):
+                        warnings.append(
+                            f"Dialogue entry {idx}: unbalanced {{ }} in override tags"
+                        )
+
+                    if start_time is None or end_time is None:
+                        if has_warnings:
+                            warnings.append(
+                                f"Dialogue line skipped (unparseable start or end time): {line[:60]!r}..."
+                            )
+                        logger.warning("Skipping ASS dialogue with missing start or end time: %s", line)
+                        continue
+
+                    style_val = parts[style_idx].strip() if style_idx >= 0 else None
+
+                    if marginl_idx >= 0:
+                        val = parts[marginl_idx]
+                        if not val or val == '0':
+                            margin_l = 0
+                        else:
+                            try:
+                                margin_l = int(val)
+                            except ValueError:
+                                margin_l = 0
+                    else:
+                        margin_l = 0
+
+                    if marginr_idx >= 0:
+                        val = parts[marginr_idx]
+                        if not val or val == '0':
+                            margin_r = 0
+                        else:
+                            try:
+                                margin_r = int(val)
+                            except ValueError:
+                                margin_r = 0
+                    else:
+                        margin_r = 0
+
+                    if marginv_idx >= 0:
+                        val = parts[marginv_idx]
+                        if not val or val == '0':
+                            margin_v = 0
+                        else:
+                            try:
+                                margin_v = int(val)
+                            except ValueError:
+                                margin_v = 0
+                    else:
+                        margin_v = 0
+
+                    if layer_idx >= 0:
+                        val = parts[layer_idx]
+                        if not val or val == '0':
+                            layer = 0
+                        else:
+                            try:
+                                layer = int(val)
+                            except ValueError:
+                                layer = 0
+                    else:
+                        layer = 0
+
+                    if name_idx >= 0:
+                        val = parts[name_idx]
+                        actor = val.strip() if val else ""
+                    else:
+                        actor = ""
+
+                    if effect_idx >= 0:
+                        val = parts[effect_idx]
+                        effect = val.strip() if val else ""
+                    else:
+                        effect = ""
+
+                    entries_append(entry_cls(
+                        index=idx,
+                        start_time=start_time,
+                        end_time=end_time,
+                        text=text,
+                        style=style_val,
+                        margin_l=margin_l,
+                        margin_r=margin_r,
+                        margin_v=margin_v,
+                        layer=layer,
+                        actor=actor,
+                        effect=effect,
+                    ))
+                elif line.startswith('Format:'):
+                    event_format = [f.strip() for f in line[7:].split(',')]
+                    (
+                        expected_len,
+                        start_idx,
+                        end_idx,
+                        text_idx,
+                        style_idx,
+                        marginl_idx,
+                        marginr_idx,
+                        marginv_idx,
+                        layer_idx,
+                        name_idx,
+                        effect_idx,
+                    ) = cls._compile_event_format(event_format)
+
+            elif current_section == '[script info]':
                 cls._parse_script_info(line, document)
 
             elif current_section == '[aegisub project garbage]':
                 cls._parse_aegisub_garbage(line, document)
-            
+
             elif current_section == '[v4+ styles]' or current_section == '[v4 styles]':
                 if line.startswith('Format:'):
                     style_format = [f.strip() for f in line[7:].split(',')]
@@ -83,21 +332,13 @@ class ASSParser:
                     style = cls._parse_style(line, style_format, warnings)
                     if style:
                         document.styles.append(style)
-            
-            elif current_section == '[events]':
-                if line.startswith('Format:'):
-                    event_format = [f.strip() for f in line[7:].split(',')]
-                elif line.startswith('Dialogue:'):
-                    entry = cls._parse_dialogue(line, event_format, len(document.entries) + 1, warnings)
-                    if entry:
-                        document.entries.append(entry)
-        
+
         # Ensure at least one default style exists
         if not document.styles:
             document.styles.append(ASSStyle())
 
         # High-level diagnostics: file looks like ASS/SSA but has no subtitles.
-        if not document.entries:
+        if not entries:
             looks_like_ass = any(
                 line.strip().lower() in ('[script info]', '[v4+ styles]', '[v4 styles]')
                 for line in lines
@@ -163,81 +404,119 @@ class ASSParser:
     def _parse_dialogue(cls, line: str, format_list: List[str], index: int,
                         warnings: Optional[List[str]] = None) -> Optional[SubtitleEntry]:
         """Parse a Dialogue line."""
-        # Remove 'Dialogue: ' prefix
+        return cls._parse_dialogue_fast(
+            line, cls._compile_event_format(format_list), index, warnings
+        )
+
+    @classmethod
+    def _parse_dialogue_fast(
+        cls,
+        line: str,
+        compiled_format: Tuple[int, ...],
+        index: int,
+        warnings: Optional[List[str]] = None,
+    ) -> Optional[SubtitleEntry]:
+        """Parse a Dialogue line using precomputed [Events] column indices."""
+        (
+            expected_len,
+            start_idx,
+            end_idx,
+            text_idx,
+            style_idx,
+            marginl_idx,
+            marginr_idx,
+            marginv_idx,
+            layer_idx,
+            name_idx,
+            effect_idx,
+        ) = compiled_format
+
+        # Remove 'Dialogue:' prefix
         content = line[9:].strip()
-        
+
         # Split carefully - text may contain commas
         # Format typically: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
-        parts = content.split(',', len(format_list) - 1)
+        parts = content.split(',', expected_len - 1) if expected_len > 0 else content.split(',')
 
-        if len(parts) < len(format_list):
+        if len(parts) < expected_len:
             if warnings is not None:
                 warnings.append(
                     f"Dialogue line has missing/truncated fields (missing commas?): {line[:60]!r}..."
                 )
             # Pad trailing missing fields with empty strings so processing
             # continues; missing fields become defaults/empty.
-            parts = parts + [''] * (len(format_list) - len(parts))
-        
-        start_time = None
-        end_time = None
-        text = ""
-        style = None
-        margin_l = 0
-        margin_r = 0
-        margin_v = 0
-        layer = 0
-        actor = ""
-        effect = ""
-        
-        for i, field in enumerate(format_list):
-            if i >= len(parts):
-                break
-            
-            value = parts[i].strip()
-            field_lower = field.lower()
-            
-            if field_lower == 'start':
-                start_time = cls._parse_timecode(value)
-            elif field_lower == 'end':
-                end_time = cls._parse_timecode(value)
-            elif field_lower == 'text':
-                text = value
-                # Handle ASS formatting tags in text
-                text = text.replace('\\N', '\n').replace('\\n', '\n')
-            elif field_lower == 'style':
-                style = value
-            elif field_lower == 'marginl':
+            parts.extend([''] * (expected_len - len(parts)))
+
+        start_time = cls._parse_timecode(parts[start_idx].strip()) if start_idx >= 0 else None
+        end_time = cls._parse_timecode(parts[end_idx].strip()) if end_idx >= 0 else None
+
+        if text_idx >= 0:
+            text = parts[text_idx].strip()
+            if '\\N' in text:
+                text = text.replace('\\N', '\n')
+            if '\\n' in text:
+                text = text.replace('\\n', '\n')
+        else:
+            text = ""
+
+        style = parts[style_idx].strip() if style_idx >= 0 else None
+
+        if marginl_idx >= 0:
+            val = parts[marginl_idx].strip()
+            if not val or val == '0':
+                margin_l = 0
+            else:
                 try:
-                    margin_l = int(value)
+                    margin_l = int(val)
                 except ValueError:
                     margin_l = 0
-            elif field_lower == 'marginr':
+        else:
+            margin_l = 0
+
+        if marginr_idx >= 0:
+            val = parts[marginr_idx].strip()
+            if not val or val == '0':
+                margin_r = 0
+            else:
                 try:
-                    margin_r = int(value)
+                    margin_r = int(val)
                 except ValueError:
                     margin_r = 0
-            elif field_lower == 'marginv':
+        else:
+            margin_r = 0
+
+        if marginv_idx >= 0:
+            val = parts[marginv_idx].strip()
+            if not val or val == '0':
+                margin_v = 0
+            else:
                 try:
-                    margin_v = int(value)
+                    margin_v = int(val)
                 except ValueError:
                     margin_v = 0
-            elif field_lower == 'layer':
+        else:
+            margin_v = 0
+
+        if layer_idx >= 0:
+            val = parts[layer_idx].strip()
+            if not val or val == '0':
+                layer = 0
+            else:
                 try:
-                    layer = int(value)
+                    layer = int(val)
                 except ValueError:
                     layer = 0
-            elif field_lower == 'name':
-                actor = value
-            elif field_lower == 'effect':
-                effect = value
+        else:
+            layer = 0
+
+        actor = parts[name_idx].strip() if name_idx >= 0 else ""
+        effect = parts[effect_idx].strip() if effect_idx >= 0 else ""
 
         # Detect malformed override blocks in the dialogue text.
-        if has_unbalanced_braces(text):
-            if warnings is not None:
-                warnings.append(
-                    f"Dialogue entry {index}: unbalanced {{ }} in override tags"
-                )
+        if warnings is not None and has_unbalanced_braces(text):
+            warnings.append(
+                f"Dialogue entry {index}: unbalanced {{ }} in override tags"
+            )
 
         if start_time is None or end_time is None:
             if warnings is not None:
@@ -264,6 +543,20 @@ class ASSParser:
     @classmethod
     def _parse_timecode(cls, timecode_str: str) -> Optional[TimeCode]:
         """Parse an ASS timecode string; return None if it doesn't match."""
+        # Fast path for the common 10-character H:MM:SS.cc format.
+        if (
+            len(timecode_str) == 10
+            and timecode_str[1] == ':'
+            and timecode_str[4] == ':'
+            and timecode_str[7] == '.'
+        ):
+            h = _ONE_DIGIT.get(timecode_str[0])
+            m = _TWO_DIGITS.get(timecode_str[2:4])
+            s = _TWO_DIGITS.get(timecode_str[5:7])
+            ms = _TWO_DIGITS_MS.get(timecode_str[8:10])
+            if h is not None and m is not None and s is not None and ms is not None:
+                return TimeCode(h, m, s, ms)
+
         match = cls.TIMECODE_PATTERN.match(timecode_str)
         if match:
             hours = int(match.group(1))
@@ -316,13 +609,12 @@ class ASSParser:
         lines.append('')
 
         # [Aegisub Project Garbage] section (optional)
-        if getattr(document, 'aegisub_project_garbage', None):
-            if document.aegisub_project_garbage:
-                lines.append('[Aegisub Project Garbage]')
-                # Preserve the original key order (dict keeps insertion order).
-                for key in document.aegisub_project_garbage.keys():
-                    lines.append(f"{key}: {document.aegisub_project_garbage[key]}")
-                lines.append('')
+        if document.aegisub_project_garbage:
+            lines.append('[Aegisub Project Garbage]')
+            # Preserve the original key order (dict keeps insertion order).
+            for key, value in document.aegisub_project_garbage.items():
+                lines.append(f"{key}: {value}")
+            lines.append('')
         
         # [V4+ Styles] section
         lines.append('[V4+ Styles]')
@@ -339,23 +631,21 @@ class ASSParser:
         # [Events] section
         lines.append('[Events]')
         lines.append('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
-        
+
+        append = lines.append
         for entry in document.entries:
-            layer = getattr(entry, 'layer', 0)
-            style = entry.style or 'Default'
-            name = getattr(entry, 'actor', '')
-            # Use per-entry margins if set, otherwise default to 0
-            margin_l = getattr(entry, 'margin_l', 0)
-            margin_r = getattr(entry, 'margin_r', 0)
-            margin_v = getattr(entry, 'margin_v', 0)
-            effect = getattr(entry, 'effect', '')
-            
-            # Convert newlines in text to ASS format
-            text = entry.text.replace('\n', '\\N')
-            
-            dialogue_line = (f'Dialogue: {layer},{entry.start_time.to_ass_format()},'
-                           f'{entry.end_time.to_ass_format()},{style},{name},'
-                           f'{margin_l},{margin_r},{margin_v},{effect},{text}')
-            lines.append(dialogue_line)
-        
-        return '\n'.join(lines) + '\n'
+            text = entry.text
+            if '\n' in text:
+                text = text.replace('\n', '\\N')
+            st = entry.start_time
+            et = entry.end_time
+            append(
+                f'Dialogue: {entry.layer},'
+                f'{st.hours}:{st.minutes:02d}:{st.seconds:02d}.{st.milliseconds // 10:02d},'
+                f'{et.hours}:{et.minutes:02d}:{et.seconds:02d}.{et.milliseconds // 10:02d},'
+                f'{entry.style or "Default"},{entry.actor},'
+                f'{entry.margin_l},{entry.margin_r},{entry.margin_v},{entry.effect},{text}'
+            )
+
+        lines.append('')
+        return '\n'.join(lines)

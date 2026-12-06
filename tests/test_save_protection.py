@@ -537,3 +537,63 @@ def test_saving_empty_document_is_supported(win, tmp_path):
     win.document = SubtitleDocument(SubtitleFormat.SRT, modified=True)
     assert win._save_document(str(tmp_path / "empty.srt"))
     assert (tmp_path / "empty.srt").exists()
+
+
+def test_idle_autosave_skips_redundant_serialization(win, tmp_path, monkeypatch):
+    source = tmp_path / "idle.srt"
+    source.write_text(SRT)
+    win._open_file_now(Gio.File.new_for_path(str(source)))
+    win._on_text_changed(None, 0, "First edit")
+    win._autosave_recovery()
+    assert win._recovery_store.load().editor.entries[0].text == "First edit"
+
+    calls = []
+    real_save = win._recovery_store.save
+    monkeypatch.setattr(win._recovery_store, "save",
+                        lambda *args: (calls.append(args), real_save(*args)))
+    # Idle tick: nothing mutated since the last autosave, recovery.json exists.
+    win._autosave_recovery()
+    assert calls == []
+
+    # A real edit bumps the revision and triggers a fresh autosave write.
+    win._on_text_changed(None, 0, "Second edit")
+    win._autosave_recovery()
+    assert len(calls) == 1
+    assert win._recovery_store.load().editor.entries[0].text == "Second edit"
+
+
+def test_direct_snapshot_recovery_still_captures_untracked_mutation(win, tmp_path):
+    _, document = dirty_editor(win, tmp_path)
+    win._snapshot_recovery()
+    document.entries[0].text = "Direct model mutation"
+    win._snapshot_recovery()
+    assert win._recovery_store.load().editor.entries[0].text == "Direct model mutation"
+
+
+def test_heavy_document_uses_longer_recovery_debounce(win, monkeypatch):
+    from gsub.models import SubtitleEntry, TimeCode
+
+    delays = []
+
+    def fake_timeout_add(interval, callback, *args):
+        delays.append(interval)
+        return 999
+
+    monkeypatch.setattr(save_workflow.GLib, "timeout_add", fake_timeout_add)
+    monkeypatch.setattr(save_workflow.GLib, "source_remove", lambda _id: True)
+
+    # Normal document uses 1000 ms debounce.
+    win._recovery_debounce_id = None
+    win._queue_recovery()
+    assert delays[-1] == save_workflow._RECOVERY_DEBOUNCE_MS
+
+    # Heavy document (>5000 entries) uses 3000 ms debounce.
+    win._recovery_debounce_id = None
+    t0, t1 = TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0)
+    win.document.entries = [
+        SubtitleEntry(i + 1, t0, t1, "line")
+        for i in range(save_workflow._HEAVY_RECOVERY_THRESHOLD + 1)
+    ]
+    win._queue_recovery()
+    assert delays[-1] == save_workflow._HEAVY_RECOVERY_DEBOUNCE_MS
+    win._recovery_debounce_id = None

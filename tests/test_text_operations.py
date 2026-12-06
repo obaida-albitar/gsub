@@ -322,3 +322,53 @@ def test_scrolling_ass_effects_are_rejected(operation):
             SplitEntryCommand(doc, 0, 6)
         else:
             MergeEntriesCommand(doc, [0, 1])
+
+
+def test_localized_commands_preserve_untouched_entries_identity():
+    doc = document(
+        entry("First cue"),
+        entry("Middle cue to split here"),
+        entry("Third cue"),
+        entry("Fourth\ncue"),
+    )
+    untouched_first = doc.entries[0]
+    untouched_third = doc.entries[2]
+    untouched_fourth = doc.entries[3]
+    manager = CommandManager()
+
+    # Split middle cue -> untouched objects remain identical, indices stay contiguous.
+    manager.execute(SplitEntryCommand(doc, 1, 10))
+    assert len(doc.entries) == 5
+    assert doc.entries[0] is untouched_first
+    assert doc.entries[3] is untouched_third
+    assert doc.entries[4] is untouched_fourth
+    assert [e.index for e in doc.entries] == [1, 2, 3, 4, 5]
+
+    manager.undo()
+    assert len(doc.entries) == 4
+    assert doc.entries[0] is untouched_first
+    assert doc.entries[2] is untouched_third
+    assert [e.index for e in doc.entries] == [1, 2, 3, 4]
+
+    # Merge first two cues -> trailing untouched objects keep identity.
+    manager.execute(MergeEntriesCommand(doc, [0, 1]))
+    assert len(doc.entries) == 3
+    assert doc.entries[1] is untouched_third
+    assert doc.entries[2] is untouched_fourth
+    assert [e.index for e in doc.entries] == [1, 2, 3]
+
+    manager.undo()
+    assert len(doc.entries) == 4
+    assert [e.index for e in doc.entries] == [1, 2, 3, 4]
+
+    # RebalanceTextCommand updates only target entries in-place and supports resulting_text.
+    cmd = RebalanceTextCommand(doc, [3])
+    assert cmd.changed is True
+    assert cmd.resulting_text(3) == "Fourth cue"
+    assert cmd.resulting_text(0) == "First cue"
+    assert doc.entries[3].text == "Fourth\ncue"  # non-mutating before execute
+    manager.execute(cmd)
+    assert doc.entries[3] is untouched_fourth
+    assert doc.entries[3].text == "Fourth cue"
+    manager.undo()
+    assert doc.entries[3].text == "Fourth\ncue"

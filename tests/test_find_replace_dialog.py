@@ -148,3 +148,26 @@ def test_noop_and_stale_preview_are_reported_without_mutation(editor):
     assert doc.entries[1].text == "hello world"
     assert dialog.error_label.get_visible()
     assert not manager.can_undo()
+
+
+def test_typing_replacement_rebuilds_preview_without_rescanning(editor, monkeypatch):
+    from gsub.widgets import find_replace_dialog as dialog_mod
+
+    dialog, _doc, _manager, _navigated = editor
+    calls = []
+    real_find = dialog_mod.find_matches
+
+    def spy(*args, **kwargs):
+        calls.append(args[1])
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(dialog_mod, "find_matches", spy)
+
+    dialog.search_entry.set_text("hello")
+    assert calls == ["hello"]
+
+    dialog.replace_entry.set_text("hey")
+    dialog.replace_entry.set_text("salutations")
+    assert calls == ["hello"]
+    row = dialog.preview_list.get_row_at_index(0)
+    assert "After: salutations" in row.get_subtitle()

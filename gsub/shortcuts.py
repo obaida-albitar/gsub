@@ -97,6 +97,7 @@ SHORTCUTS = (
     Shortcut("win.quality-check", ("<Ctrl><Shift>Q",), "Subtitle Quality Check", SECTION_EDITING),
     Shortcut("win.move-up", ("<Ctrl>Up",), "Move Up", SECTION_EDITING),
     Shortcut("win.move-down", ("<Ctrl>Down",), "Move Down", SECTION_EDITING),
+    Shortcut(None, ("Menu", "<Shift>F10"), "Open Subtitle Row Menu", SECTION_EDITING),
     # Batch: handled by the batch file list's key controller, not action
     # accels. win.remove-entry is a window key (never an accel), and the
     # list's own controller consumes Delete first while it has focus.

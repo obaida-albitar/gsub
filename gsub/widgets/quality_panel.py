@@ -38,6 +38,7 @@ class QualityPanel(Gtk.Box):
     """
 
     __gsignals__ = {"closed": (GObject.SignalFlags.RUN_FIRST, None, ())}
+    RENDER_LIMIT = 200
 
     def __init__(self, parent_window, document, on_select, settings=None,
                  on_settings_changed=None, on_apply=None, on_close=None,
@@ -56,6 +57,9 @@ class QualityPanel(Gtk.Box):
         self.preview = None
         self._rows = []
         self._rendered_keys = None
+        self._rendered_limit = self.RENDER_LIMIT
+        self._show_more_row = None
+        self._last_accent_index = None
         self.add_css_class("background")
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
@@ -145,7 +149,7 @@ class QualityPanel(Gtk.Box):
         self.preview_box.append(preview_actions)
         content.append(self.preview_box)
         content.append(self.issues_box)
-        self.refresh()
+        self._render()
 
     def _build_settings(self, content):
         group = Adw.PreferencesGroup()
@@ -200,6 +204,7 @@ class QualityPanel(Gtk.Box):
             return
         self.settings = settings
         self.review.settings = settings
+        self._rendered_limit = self.RENDER_LIMIT
         self._clear_preview()
         if callable(self.on_settings_changed):
             self.on_settings_changed(settings)
@@ -207,6 +212,7 @@ class QualityPanel(Gtk.Box):
 
     def _on_filter_changed(self, *_args):
         selected = self.type_filter.get_selected()
+        self._rendered_limit = self.RENDER_LIMIT
         self.review.set_filter(_FILTERS[selected][0] if selected < len(_FILTERS) else None)
         self._clear_preview()
         self._render()
@@ -221,34 +227,92 @@ class QualityPanel(Gtk.Box):
                 self._show_message(_("The subtitle or quality limits changed. Preview the fix again."))
         self._render()
 
-    def _render(self):
-        keys = tuple(self.review.issue_key(issue) for issue in self.issues)
-        if keys != self._rendered_keys:
-            self._rows.clear()
-            while child := self.issues_box.get_first_child():
-                self.issues_box.remove(child)
-            for issue, key in zip(self.issues, keys):
-                row = Adw.ActionRow(title=_("Subtitle %d") % (issue.position + 1),
-                                    subtitle=issue.message, activatable=True)
+    def _make_issue_row(self, issue, key):
+        row = Adw.ActionRow(title=_("Subtitle %d") % (issue.position + 1),
+                            subtitle=issue.message, activatable=True)
+        row.set_use_markup(False)
+        row.set_subtitle_lines(0)
+        row.add_prefix(Gtk.Image(icon_name="dialog-error-symbolic"
+            if issue.severity == "error" else "dialog-warning-symbolic"))
+        row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+        row.connect("activated", self._on_issue_activated, key)
+        return row
+
+    def _sync_show_more_row(self, remaining):
+        if remaining > 0:
+            title = _("Show more (%d remaining)") % remaining
+            if self._show_more_row is None:
+                row = Adw.ActionRow(title=title, activatable=True)
                 row.set_use_markup(False)
-                row.set_subtitle_lines(0)
-                row.add_prefix(Gtk.Image(icon_name="dialog-error-symbolic"
-                    if issue.severity == "error" else "dialog-warning-symbolic"))
-                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-                row.connect("activated", self._on_issue_activated, key)
+                row.connect("activated", self._on_show_more_activated)
+                self.issues_box.append(row)
+                self._show_more_row = row
+            elif self._show_more_row.get_title() != title:
+                self._show_more_row.set_title(title)
+        elif self._show_more_row is not None:
+            self.issues_box.remove(self._show_more_row)
+            self._show_more_row = None
+
+    def _on_show_more_activated(self, _row):
+        self._rendered_limit += self.RENDER_LIMIT
+        self._render()
+
+    def _render(self):
+        total_count = len(self.issues)
+        visible_count = min(total_count, self._rendered_limit)
+        keys = tuple(self.review.key_at(index) for index in range(visible_count))
+        remaining = total_count - visible_count
+
+        if keys == self._rendered_keys:
+            # Structural edits can change cue numbers without changing keys.
+            for index, row in enumerate(self._rows):
+                issue = self.issues[index]
+                title = _("Subtitle %d") % (issue.position + 1)
+                if row.get_title() != title:
+                    row.set_title(title)
+                if row.get_subtitle() != issue.message:
+                    row.set_subtitle(issue.message)
+            self._sync_show_more_row(remaining)
+        elif (self._rendered_keys is not None
+              and len(keys) > len(self._rendered_keys)
+              and keys[:len(self._rendered_keys)] == self._rendered_keys):
+            old_len = len(self._rendered_keys)
+            if self._show_more_row is not None:
+                self.issues_box.remove(self._show_more_row)
+                self._show_more_row = None
+            for index, row in enumerate(self._rows):
+                issue = self.issues[index]
+                title = _("Subtitle %d") % (issue.position + 1)
+                if row.get_title() != title:
+                    row.set_title(title)
+                if row.get_subtitle() != issue.message:
+                    row.set_subtitle(issue.message)
+            for index in range(old_len, visible_count):
+                row = self._make_issue_row(self.issues[index], keys[index])
                 self.issues_box.append(row)
                 self._rows.append(row)
             self._rendered_keys = keys
+            if self._last_accent_index is not None and self._last_accent_index >= old_len:
+                self._last_accent_index = None
+            self._sync_show_more_row(remaining)
         else:
-            # Structural edits can change cue numbers without changing keys.
-            for row, issue in zip(self._rows, self.issues):
-                row.set_title(_("Subtitle %d") % (issue.position + 1))
-                row.set_subtitle(issue.message)
-        self.issues_box.set_visible(bool(self.issues))
-        count, ignored = len(self.issues), self.review.ignored_count
-        if count:
+            self._rows.clear()
+            self._show_more_row = None
+            self._last_accent_index = None
+            while child := self.issues_box.get_first_child():
+                self.issues_box.remove(child)
+            for index in range(visible_count):
+                row = self._make_issue_row(self.issues[index], keys[index])
+                self.issues_box.append(row)
+                self._rows.append(row)
+            self._rendered_keys = keys
+            self._sync_show_more_row(remaining)
+
+        self.issues_box.set_visible(bool(total_count))
+        ignored = self.review.ignored_count
+        if total_count:
             status = _("{current} of {count} issues").format(
-                current=self.review.current_index + 1, count=count)
+                current=self.review.current_index + 1, count=total_count)
         elif self.review.all_issues:
             status = _("No matching issues") if self.review.filter_code else _("All issues are ignored")
         else:
@@ -257,17 +321,20 @@ class QualityPanel(Gtk.Box):
             status += _(" · %d ignored") % ignored
         self.status_label.set_text(status)
         for button in (self.previous_button, self.next_button, self.ignore_button):
-            button.set_sensitive(bool(count))
+            button.set_sensitive(bool(total_count))
         self.reset_ignored_button.set_sensitive(bool(self.review._dismissed))
         issue = self.review.current_issue
         self.preview_button.set_sensitive(bool(callable(self.on_apply) and issue is not None
                                                and issue.code in REBALANCE_CODES))
         self.apply_preview_button.set_sensitive(callable(self.on_apply))
-        for index, row in enumerate(self._rows):
-            if index == self.review.current_index:
-                row.add_css_class("accent")
-            else:
-                row.remove_css_class("accent")
+        current_index = self.review.current_index
+        if self._last_accent_index != current_index:
+            if (self._last_accent_index is not None
+                    and 0 <= self._last_accent_index < len(self._rows)):
+                self._rows[self._last_accent_index].remove_css_class("accent")
+            if 0 <= current_index < len(self._rows):
+                self._rows[current_index].add_css_class("accent")
+            self._last_accent_index = current_index
 
     def _on_issue_activated(self, _row, key):
         self._before_action()

@@ -523,3 +523,143 @@ class TestSelectedRegion:
         assert timeline.has_edge_handles() is True
         timeline.model.set_zoom_window(300.0, 350.0)  # region 0 out of view
         assert timeline.has_edge_handles() is False
+
+
+class TestDenseRegionPainting:
+    """Span merging and z-order when painting heavy subtitle files (> 128 cues)."""
+
+    def test_merge_pixel_spans_collapses_overlapping_and_adjacent(self):
+        # 200 overlapping regions in [10, 20] and an isolated region at [100, 110].
+        regions = [(10.0 + (i % 10) * 0.5, 15.0 + (i % 10) * 0.5, i) for i in range(200)]
+        regions.append((100.0, 110.0, 200))
+        affine_spans = TimelineWidget._merge_pixel_spans(regions, lambda t: t * 2.0)
+        assert affine_spans == [(20.0, 39.0), (200.0, 220.0)]
+
+        # Non-affine callable takes the general fallback with identical output.
+        non_affine_spans = TimelineWidget._merge_pixel_spans(
+            regions, lambda t: t * 2.0 + (0.0 if t < 500.0 else 1.0)
+        )
+        assert non_affine_spans == [(20.0, 39.0), (200.0, 220.0)]
+
+    def test_paint_regions_handles_thousands_of_overlapping_regions(self):
+        import cairo
+
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 600, 36)
+        cr = cairo.Context(surf)
+        # 5,000 overlapping regions across 600 s.
+        regions = [(i * 0.05, i * 0.05 + 0.2, i) for i in range(5000)]
+        TimelineWidget._paint_regions(
+            cr,
+            regions,
+            (0.35, 0.55, 0.85, 0.30),
+            (0.35, 0.55, 0.85, 0.55),
+            1.0,
+            20.0,
+            lambda t: t,
+            5.0,
+        )
+        # Smoke check: Cairo painted non-empty pixels onto the surface.
+        surf.flush()
+        assert any(surf.get_data())
+
+    def test_narrow_spans_use_rectangle_instead_of_arcs(self):
+        class _CountingCr:
+            def __init__(self):
+                self.rects = 0
+                self.arcs = 0
+
+            def set_source_rgba(self, *_args):
+                pass
+
+            def set_line_width(self, _w):
+                pass
+
+            def rectangle(self, *_args):
+                self.rects += 1
+
+            def new_sub_path(self):
+                pass
+
+            def arc(self, *_args):
+                self.arcs += 1
+
+            def close_path(self):
+                pass
+
+            def fill(self):
+                pass
+
+            def stroke(self):
+                pass
+
+        cr = _CountingCr()
+        # Narrow region (width = 2.0 px < 4.0) uses cr.rectangle, no arcs.
+        TimelineWidget._paint_regions(
+            cr,
+            [(10.0, 12.0, 0)],
+            (0.35, 0.55, 0.85, 0.30),
+            (0.35, 0.55, 0.85, 0.55),
+            1.0,
+            20.0,
+            lambda t: t,
+            5.0,
+        )
+        assert cr.rects == 2  # fill + stroke
+        assert cr.arcs == 0
+
+        # Wide region (width = 20.0 px >= 4.0) keeps rounded corners (4 arcs x 2).
+        cr2 = _CountingCr()
+        TimelineWidget._paint_regions(
+            cr2,
+            [(10.0, 30.0, 0)],
+            (0.35, 0.55, 0.85, 0.30),
+            (0.35, 0.55, 0.85, 0.55),
+            1.0,
+            20.0,
+            lambda t: t,
+            5.0,
+        )
+        assert cr2.rects == 0
+        assert cr2.arcs == 8
+
+    def test_dense_draw_regions_preserves_z_order_and_drag_exclusion(self):
+        timeline = _make_timeline()
+        # 200 regions (exceeds merge threshold): 0..198 in [10, 50], 199 isolated at [400, 420].
+        regions = [(10.0 + (i % 10), 40.0 + (i % 10), i) for i in range(199)]
+        regions.append((400.0, 420.0, 199))
+        timeline.set_subtitle_regions(regions)
+        timeline.set_selected_position(199)
+
+        painted = []
+        timeline._paint_regions = lambda cr, regs, *args: painted.append(
+            ("paint", list(regs))
+        )
+        timeline._draw_edge_handles = lambda cr, content_h, x_at, regs: painted.append(
+            ("handles", list(regs))
+        )
+
+        timeline._draw_regions(object(), 20.0, lambda t: t)
+
+        assert len(painted) == 3
+        # Normal layer excludes selected isolated region 199 and merges 0..198.
+        assert painted[0] == ("paint", [(10.0, 49.0, -1)])
+        assert painted[1] == ("paint", [(400.0, 420.0, 199)])
+        assert painted[2] == ("handles", [(400.0, 420.0, 199)])
+
+        # While dragging the selected region, no ghost remains at [400, 420].
+        painted.clear()
+        timeline._region_drag = {
+            "position": 199,
+            "mode": "move",
+            "orig_start": 400.0,
+            "orig_end": 420.0,
+            "anchor_time": 410.0,
+            "moved": True,
+            "preview_start": 450.0,
+            "preview_end": 470.0,
+            "select_on_click": True,
+        }
+        timeline._draw_regions(object(), 20.0, lambda t: t)
+        assert painted[0] == ("paint", [(10.0, 49.0, -1)])
+        assert painted[1] == ("paint", [(450.0, 470.0, 199)])
+        assert painted[2] == ("handles", [(450.0, 470.0, 199)])

@@ -506,6 +506,7 @@ class TestOpenFile:
         assert window.video_player.document is window.document
         # SRT: no style dropdown, no compat issues.
         assert window.editor_panel.style_row.get_visible() is False
+        assert window.styles_button.get_visible() is False
         assert window.compat_issues == []
 
     def test_open_ass_sets_style_context_and_format_actions(
@@ -517,6 +518,11 @@ class TestOpenFile:
         names = [model.get_string(i) for i in range(model.get_n_items())]
         assert names == ["Default"]
         assert window.editor_panel.style_row.get_visible() is True
+        assert window.styles_button.get_visible() is True
+        style_menu = window.styles_button.get_menu_model()
+        assert [style_menu.get_item_attribute_value(i, "action", None).get_string()
+                for i in range(style_menu.get_n_items())] == [
+            "win.ass-styles", "win.batch-style-props", "win.ass-info"]
         # ASS-only actions come alive.
         for name in ("ass-info", "ass-styles", "bulk-apply-style"):
             assert window.lookup_action(name).get_enabled() is True, name
@@ -1435,6 +1441,61 @@ class TestCompatibilityFixes:
             window.compat_issues = original_issues
             window.document = original_document
             window._update_compat_button()
+
+    def test_heavy_ass_document_defers_compat_validation_and_syncs_on_toggle(
+            self, window, tmp_path, monkeypatch):
+        import time
+
+        # Lower the heavy threshold so the 2-entry ASS fixture exercises the
+        # heavy-document async/debounced paths cleanly and quickly.
+        monkeypatch.setattr(window_module, "_HEAVY_DOC_THRESHOLD", 1)
+
+        path = _write(tmp_path, "heavy.ass", ASS_CONTENT)
+        window.toasts.clear()
+        window.errors.clear()
+        window.editor_panel.flush_pending_changes()
+        if window.document is not None:
+            window.document.modified = False
+        window._open_file_now(Gio.File.new_for_path(path))
+
+        # Wait for the background validator thread to deliver via GLib.idle_add.
+        ctx = GLib.MainContext.default()
+        deadline = time.monotonic() + 5.0
+        while not window.compat_issues and time.monotonic() < deadline:
+            ctx.iteration(False)
+            time.sleep(0.01)
+
+        assert any(i.code == "color.unknown_format" for i in window.compat_issues)
+        assert window._compat_panel_dirty is True
+        assert window.compat_badge.get_visible() is True
+        assert window.compat_panel.count_label.get_text().startswith(
+            f"{len(window.compat_issues)} issue(s)")
+        assert any("compatibility issue" in t for t in window.toasts)
+
+        # Edits on heavy documents debounce compat refresh instead of blocking.
+        window._document_mutated()
+        first_source = window._compat_timeout_id
+        first_gen = window._compat_generation
+        assert first_source is not None
+
+        window._document_mutated()
+        assert window._compat_generation > first_gen
+        assert window._compat_timeout_id is not None
+
+        # Opening the Compatibility page cancels the pending timer and computes
+        # fresh results synchronously so the panel is immediately up to date.
+        window.document.styles[0].primary_color = "&H00FFFFFF"
+        window._on_compat_toggle(window.compat_btn)
+        assert window._compat_timeout_id is None
+        assert window._compat_panel_dirty is False
+        assert all(i.code != "color.unknown_format" for i in window.compat_issues)
+
+        # Return to editor view and ensure switching documents cancels async work.
+        window._on_compat_toggle(window.compat_btn)
+        gen_before = window._compat_generation
+        _new_document(window)
+        assert window._compat_generation > gen_before
+        assert window.compat_issues == []
 
 
 @pytest.mark.integration

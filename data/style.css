@@ -28,20 +28,21 @@
   padding: 0;
 }
 
-.navigation-sidebar > row > row {
+.subtitle-list-row {
   padding: 0 8px;
+  min-height: 48px;
 }
 
 /* Subtitle list row of the entry currently visible in the video preview.
    Same rectangle and corner radius as the clicked (:selected) highlight. */
-row.active-playing {
+.subtitle-list-row.active-playing {
   border-radius: 9px;
   background-color: alpha(@accent_bg_color, 0.15);
 }
 
 /* A playing row that is also selected keeps just the selected highlight
    (the :selected state lives on the list item wrapper, an ancestor row). */
-row:selected row.active-playing {
+row:selected .subtitle-list-row.active-playing {
   background-color: transparent;
 }
 

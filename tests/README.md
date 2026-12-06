@@ -32,6 +32,9 @@ Support files: `conftest.py` (shared fixtures), `sample_subtitle_file.ass`
 their documented quality/search results, and exercises editing, saving,
 reopening, and batch undo/redo against those real files.
 
+The [Editor workflow review](WORKFLOW_REVIEW.md) documents the manual task
+paths and commands for the opt-in GTK performance benchmark.
+
 ## Running Tests
 
 ### Install Dependencies

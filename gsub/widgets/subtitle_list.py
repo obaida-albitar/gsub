@@ -5,26 +5,132 @@ Displays all subtitle entries in a scrollable list with selection support.
 Uses Gtk.ListView for efficient virtualization with large datasets.
 
 Structural operations (insert/remove/move) update the Gio.ListStore
-incrementally instead of rebuilding it, and field changes are pushed to rows
-through GObject property notifications, so editing stays responsive on very
-long subtitle files. A search bar above the list (Ctrl+F) highlights matches
-and jumps between them.
+incrementally instead of rebuilding it, and field changes are pushed to
+bound rows through a lightweight ``changed`` signal (skipped for unbound
+items), so editing and loading stay responsive on very long subtitle files.
+A search bar above the list (Ctrl+F) highlights matches and jumps between them.
 """
 
-import gi
 import logging
-gi.require_version('Gtk', '4.0')
-gi.require_version('Adw', '1')
+import re
 
-from gi.repository import Gtk, Adw, GObject, Gio, Gdk, GLib
+import gi
+
+gi.require_version('Gtk', '4.0')
+
+from gi.repository import Gtk, GObject, Gio, Gdk, GLib
 from gsub.models import SubtitleDocument
-from gsub.parsers.ass_tags import strip_override_blocks  # noqa: E402
+from gsub.parsers.ass_tags import parse_override_block
 from gsub.resources import template_resource_path
 
 logger = logging.getLogger(__name__)
 
 # Subtitle text is truncated to this many characters for the row title.
 DISPLAY_TEXT_LIMIT = 120
+# Placeholder shown in the list row for ASS vector-drawing-only events.
+DRAWING_PLACEHOLDER = "[Drawing]"
+
+# Quick pre-check for positive ASS drawing scale tags (\p1, \p2, ...).
+# Avoids scanning override bodies that only use \pos, \pbo, or \p0.
+_DRAWING_HINT_RE = re.compile(r'\\[pP]\s*[+-]?[0.]*[1-9]')
+# Top-level \p<number> or \r reset tags inside an override block body once
+# parenthesized arguments (such as \t(...)) have been stripped.
+_DRAWING_STATE_RE = re.compile(r'\\(?:([pP])\s*([+-]?\d+(?:\.\d+)?)\s*(?=\\|$)|([rR]))')
+_PAREN_GROUP_RE = re.compile(r'\([^()]*\)')
+
+
+def _apply_drawing_block(body: str, drawing: bool, had_drawing: bool) -> tuple[bool, bool]:
+    """Update ASS drawing-mode state from top-level ``\\p`` and ``\\r`` tags."""
+    if '(' in body:
+        # Remove balanced parenthesized arguments (e.g. \pos(...), \t(...)) so
+        # tags nested inside \t(...) are never treated as top-level tags.
+        stripped = _PAREN_GROUP_RE.sub('', body)
+        while '(' in stripped:
+            next_stripped = _PAREN_GROUP_RE.sub('', stripped)
+            if next_stripped == stripped:
+                # Malformed/unbalanced parens: fall back to the full parser.
+                for tag in parse_override_block(body):
+                    if tag.name == 'p' and tag.args:
+                        try:
+                            drawing = float(tag.args[0]) > 0
+                            if drawing:
+                                had_drawing = True
+                        except ValueError:
+                            pass
+                    elif tag.name == 'r':
+                        drawing = False
+                return drawing, had_drawing
+            stripped = next_stripped
+        body = stripped
+
+    for match in _DRAWING_STATE_RE.finditer(body):
+        if match.group(3):
+            drawing = False
+        else:
+            drawing = float(match.group(2)) > 0
+            if drawing:
+                had_drawing = True
+    return drawing, had_drawing
+
+
+def _clean_display_text(text: str) -> tuple[str, bool]:
+    """Return ``(clean_text, has_drawing)`` for row display and list search.
+
+    Strips complete ``{...}`` override blocks (leaving unbalanced braces intact,
+    matching ``strip_override_blocks``) and excludes ASS ``\\p[1-9]`` vector
+    drawing coordinate runs until ``\\p0`` or ``\\r`` resets drawing mode.
+    Plain entries without ``{`` skip all tag scanning.
+    """
+    first = text.find('{')
+    if first == -1:
+        return text, False
+    close = text.find('}', first + 1)
+    if close == -1:
+        return text, False
+
+    # Fast path for the common case: a single complete {...} override block.
+    if text.find('{', first + 1) == -1:
+        body = text[first + 1:close]
+        if ('\\p' in body or '\\P' in body) and _DRAWING_HINT_RE.search(body) is not None:
+            drawing, had_drawing = _apply_drawing_block(body, False, False)
+            if drawing:
+                return (text[:first] if first else ''), had_drawing
+            rest = text[close + 1:] if first == 0 else text[:first] + text[close + 1:]
+            return rest, had_drawing
+        return (text[close + 1:] if first == 0 else text[:first] + text[close + 1:]), False
+
+    # Multi-block or nested-brace path: walk blocks with str.find() so huge
+    # drawing coordinate runs between blocks are skipped at C speed.
+    chunks = []
+    drawing = False
+    had_drawing = False
+    offset = 0
+    pos = first
+    while pos != -1:
+        end = text.find('}', pos + 1)
+        if end == -1:
+            break
+        # Match BLOCK_PATTERN's \{([^{}]*)\} semantics when braces are nested.
+        inner = text.find('{', pos + 1, end)
+        while inner != -1:
+            pos = inner
+            inner = text.find('{', pos + 1, end)
+        if not drawing and pos > offset:
+            chunks.append(text[offset:pos])
+        body = text[pos + 1:end]
+        if ('\\p' in body or '\\P' in body
+                or (drawing and ('\\r' in body or '\\R' in body))):
+            drawing, had_drawing = _apply_drawing_block(body, drawing, had_drawing)
+        offset = end + 1
+        pos = text.find('{', offset)
+
+    if not drawing and offset < len(text):
+        chunks.append(text[offset:])
+    if not chunks:
+        return '', had_drawing
+    if len(chunks) == 1:
+        return chunks[0], had_drawing
+    return ''.join(chunks), had_drawing
 
 
 def highlight_markup(text: str, term: str) -> str:
@@ -51,58 +157,200 @@ def highlight_markup(text: str, term: str) -> str:
 class SubtitleListItem(GObject.Object):
     """Wrapper object for list store items holding subtitle entry data.
 
-    Rows re-render through ``notify`` handlers bound in the factory, so
-    updating a property updates the visible row without splicing the store.
+    Fields are stored as plain Python attributes (avoiding per-property
+    GObject notify overhead during bulk loads) and formatted/cleaned lazily on
+    first access. Bound rows re-render through the single ``changed`` signal,
+    which is only emitted while ``_bound_count > 0``.
     """
 
     __gtype_name__ = 'SubtitleListItem'
 
-    position = GObject.Property(type=int, default=0)
-    entry_index = GObject.Property(type=int, default=0)
-    entry_text = GObject.Property(type=str, default='')
-    entry_start = GObject.Property(type=str, default='')
-    entry_end = GObject.Property(type=str, default='')
-    entry_style = GObject.Property(type=str, default='')
-    search_term = GObject.Property(type=str, default='')
-    # True while this entry is the one under the video playhead; bound rows
-    # re-render (adding/removing the 'active-playing' CSS class) via notify.
-    active_playing = GObject.Property(type=bool, default=False)
+    __gsignals__ = {
+        'changed': (GObject.SignalFlags.RUN_FIRST, None, ()),
+    }
+
+    # Class-level defaults keep per-instance __dict__ compact for unbound items.
+    _active_playing = False
+    _bound_count = 0
+    _search_term = ''
+    _clean_text_cache = None
+    _has_drawing = False
+    _entry_text_cache = None
+    _entry_start_cache = None
+    _entry_end_cache = None
+    _lower_text = None
 
     def __init__(self, position=0, entry=None, search_term=''):
         super().__init__()
-        self.position = position
-        self.search_term = search_term
+        self._position = position
+        if search_term:
+            self._search_term = search_term
         # Raw references used by the rebuild diff to detect unchanged items.
-        self._entry = None
-        self._text = None
-        self._start = None
-        self._end = None
-        # Cleaned text (override blocks stripped) for display and search.
-        self._clean_text = ''
-        # Lowercased clean text, computed lazily for the search scan.
+        if entry is not None:
+            self._entry = entry
+            self._text = entry.text
+            self._start = entry.start_time
+            self._end = entry.end_time
+            self._entry_index = entry.index
+            self._entry_style = entry.style or ''
+        else:
+            self._entry = None
+            self._text = None
+            self._start = None
+            self._end = None
+            self._entry_index = 0
+            self._entry_style = ''
+
+    def _ensure_clean_text(self) -> str:
+        """Lazily clean raw text (stripping override blocks & ASS drawings)."""
+        clean = self._clean_text_cache
+        if clean is None:
+            raw = self._text
+            if raw:
+                clean, has_drawing = _clean_display_text(raw)
+            else:
+                clean, has_drawing = '', False
+            self._clean_text_cache = clean
+            if has_drawing:
+                self._has_drawing = True
+        return clean
+
+    @property
+    def _clean_text(self) -> str:
+        return self._ensure_clean_text()
+
+    @_clean_text.setter
+    def _clean_text(self, value: str):
+        self._clean_text_cache = value
+        self._entry_text_cache = None
         self._lower_text = None
-        if entry:
-            self.update_from(entry)
+
+    @property
+    def position(self) -> int:
+        return self._position
+
+    @position.setter
+    def position(self, value: int):
+        if self._position != value:
+            self._position = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def entry_index(self) -> int:
+        return self._entry_index
+
+    @entry_index.setter
+    def entry_index(self, value: int):
+        if self._entry_index != value:
+            self._entry_index = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def entry_text(self) -> str:
+        val = self._entry_text_cache
+        if val is None:
+            clean = self._ensure_clean_text()
+            if not clean.strip() and self._has_drawing:
+                val = DRAWING_PLACEHOLDER
+            elif len(clean) > DISPLAY_TEXT_LIMIT:
+                val = clean[:DISPLAY_TEXT_LIMIT]
+            else:
+                val = clean
+            self._entry_text_cache = val
+        return val
+
+    @entry_text.setter
+    def entry_text(self, value: str):
+        if self._entry_text_cache != value:
+            self._entry_text_cache = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def entry_start(self) -> str:
+        val = self._entry_start_cache
+        if val is None:
+            val = str(self._start) if self._start is not None else ''
+            self._entry_start_cache = val
+        return val
+
+    @entry_start.setter
+    def entry_start(self, value: str):
+        if self._entry_start_cache != value:
+            self._entry_start_cache = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def entry_end(self) -> str:
+        val = self._entry_end_cache
+        if val is None:
+            val = str(self._end) if self._end is not None else ''
+            self._entry_end_cache = val
+        return val
+
+    @entry_end.setter
+    def entry_end(self, value: str):
+        if self._entry_end_cache != value:
+            self._entry_end_cache = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def entry_style(self) -> str:
+        return self._entry_style
+
+    @entry_style.setter
+    def entry_style(self, value: str):
+        if self._entry_style != value:
+            self._entry_style = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def search_term(self) -> str:
+        return self._search_term
+
+    @search_term.setter
+    def search_term(self, value: str):
+        if self._search_term != value:
+            self._search_term = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def active_playing(self) -> bool:
+        return self._active_playing
+
+    @active_playing.setter
+    def active_playing(self, value: bool):
+        value = bool(value)
+        if self._active_playing != value:
+            self._active_playing = value
+            if self._bound_count > 0:
+                self.emit('changed')
 
     def update_from(self, entry, position=None):
         """Refresh all displayed fields from the document entry."""
         if position is not None:
-            self.position = position
+            self._position = position
         self._entry = entry
         self._text = entry.text
         self._start = entry.start_time
         self._end = entry.end_time
+        self._entry_index = entry.index
+        self._entry_style = entry.style or ''
+        # Invalidate lazy display/timing/search caches.
+        self._clean_text_cache = None
+        self._has_drawing = False
+        self._entry_text_cache = None
+        self._entry_start_cache = None
+        self._entry_end_cache = None
         self._lower_text = None
-        self.entry_index = entry.index
-        # Rows show (and search matches) the human-readable text: ASS
-        # override blocks are stripped for display. The raw text stays on
-        # the entry model and in self._text untouched.
-        clean = strip_override_blocks(entry.text)
-        self._clean_text = clean
-        self.entry_text = clean[:DISPLAY_TEXT_LIMIT] if len(clean) > DISPLAY_TEXT_LIMIT else clean
-        self.entry_start = str(entry.start_time)
-        self.entry_end = str(entry.end_time)
-        self.entry_style = entry.style or ''
+        if self._bound_count > 0:
+            self.emit('changed')
 
     def matches_entry(self, entry) -> bool:
         """Whether this item already displays ``entry``.
@@ -115,16 +363,18 @@ class SubtitleListItem(GObject.Object):
                 and self._text is entry.text
                 and self._start is entry.start_time
                 and self._end is entry.end_time
-                and self.entry_style == (entry.style or ''))
+                and self._entry_style == (entry.style or ''))
 
 
 @Gtk.Template(resource_path=template_resource_path('subtitle-list-row'))
-class SubtitleListRow(Adw.ActionRow):
+class SubtitleListRow(Gtk.Box):
     """A single row in the subtitle list, created by the list factory."""
 
     __gtype_name__ = 'GsubSubtitleListRow'
 
     index_label = Gtk.Template.Child()
+    text_label = Gtk.Template.Child()
+    timing_label = Gtk.Template.Child()
 
 
 @Gtk.Template(resource_path=template_resource_path('subtitle-list'))
@@ -153,8 +403,9 @@ class SubtitleListView(Gtk.Box):
 
         self.document: SubtitleDocument = None
         self._selected_positions = []
-        # Position of the row highlighted as "currently playing" (-1 = none).
+        # Position and item highlighted as "currently playing" (-1 / None = none).
         self._active_position = -1
+        self._active_item: SubtitleListItem | None = None
 
         # Debounce for single-entry refreshes driven by editor-panel edits.
         self._refresh_timeout_id = None
@@ -170,8 +421,11 @@ class SubtitleListView(Gtk.Box):
         # keystroke cheap on long documents).
         self._highlighted_positions = set()
 
-        # Create GListStore to hold subtitle entries
+        # Create GListStore to hold subtitle entries, paired with a parallel
+        # Python list kept strictly in sync so scans, diffs, and renumbering
+        # stay in pure Python without crossing the GI boundary per item.
         self.list_store = Gio.ListStore.new(SubtitleListItem)
+        self._items: list[SubtitleListItem] = []
 
         # Create selection model supporting multiple selection
         self.selection_model = Gtk.MultiSelection.new(self.list_store)
@@ -186,7 +440,9 @@ class SubtitleListView(Gtk.Box):
 
         self.list_view.set_model(self.selection_model)
         self.list_view.set_factory(self.factory)
+        self.list_view.set_tab_behavior(Gtk.ListTabBehavior.ITEM)
         self.list_view.set_single_click_activate(False)
+        self.list_view.connect('activate', self._on_row_activated)
 
         # Context menu: one persistent popover reused for every right-click.
         # Let GTK position it (it flips near window edges), so the menu never
@@ -197,19 +453,13 @@ class SubtitleListView(Gtk.Box):
         self.context_popover.set_has_arrow(False)
         self.context_popover.set_parent(self.list_view)
 
-        # Add activation gesture (double-click)
-        activation = Gtk.GestureClick.new()
-        activation.set_button(1)
-        activation.connect('pressed', self._on_click_pressed)
-        self.list_view.add_controller(activation)
-
         # Add right-click gesture
         right_click = Gtk.GestureClick.new()
         right_click.set_button(3)
         right_click.connect('pressed', self._on_right_click)
         self.list_view.add_controller(right_click)
 
-        # Add key controller for activation (Enter key)
+        # Add keyboard access to the cue context menu.
         key_controller = Gtk.EventControllerKey.new()
         key_controller.connect('key-pressed', self._on_key_pressed)
         self.list_view.add_controller(key_controller)
@@ -285,14 +535,17 @@ class SubtitleListView(Gtk.Box):
         """Notify the view that ``count`` entries were inserted at ``position``."""
         if not self.document or count <= 0:
             return
-        n = len(self.document.entries)
+        entries = self.document.entries
+        n = len(entries)
         position = max(0, min(position, n - count))
+        term = self._search_term
         items = [
             SubtitleListItem(position=position + i,
-                             entry=self.document.entries[position + i],
-                             search_term=self._search_term)
+                             entry=entries[position + i],
+                             search_term=term)
             for i in range(count)
         ]
+        self._items[position:position] = items
         self.list_store.splice(position, 0, items)
         self._renumber_from(position + count)
         self._after_structure_change()
@@ -303,7 +556,8 @@ class SubtitleListView(Gtk.Box):
             return
         first = None
         for pos in sorted(set(positions), reverse=True):
-            if 0 <= pos < self.list_store.get_n_items():
+            if 0 <= pos < len(self._items):
+                del self._items[pos]
                 self.list_store.splice(pos, 1, [])
                 first = pos
         if first is not None:
@@ -316,11 +570,12 @@ class SubtitleListView(Gtk.Box):
 
     def entry_moved(self, from_position: int, to_position: int):
         """Notify the view that an entry moved positions in the document."""
-        n = self.list_store.get_n_items()
+        n = len(self._items)
         if (not (0 <= from_position < n) or not (0 <= to_position < n)
                 or from_position == to_position):
             return
-        item = self.list_store.get_item(from_position)
+        item = self._items.pop(from_position)
+        self._items.insert(to_position, item)
         self.list_store.splice(from_position, 1, [])
         self.list_store.splice(to_position, 0, [item])
         self._renumber_from(min(from_position, to_position))
@@ -331,13 +586,15 @@ class SubtitleListView(Gtk.Box):
         if not self.document:
             return
         entries = self.document.entries
-        for i in range(max(0, start), self.list_store.get_n_items()):
-            item = self.list_store.get_item(i)
-            if item.position != i:
-                item.position = i
+        items = self._items
+        for i in range(max(0, start), len(items)):
+            item = items[i]
             index = entries[i].index
-            if item.entry_index != index:
-                item.entry_index = index
+            if item._position != i or item._entry_index != index:
+                item._position = i
+                item._entry_index = index
+                if item._bound_count > 0:
+                    item.emit('changed')
 
     def _after_structure_change(self):
         self._update_empty_state()
@@ -351,35 +608,60 @@ class SubtitleListView(Gtk.Box):
         one row). Unchanged items are detected by identity and kept, so a
         full refresh stays cheap even for very long documents.
         """
-        n_old = self.list_store.get_n_items()
+        items = self._items
+        n_old = len(items)
         if not self.document:
             if n_old:
+                items.clear()
                 self.list_store.splice(0, n_old, [])
             return
 
         entries = self.document.entries
         n_new = len(entries)
+        term = self._search_term
+
+        # Fast path: populating an empty store (e.g. initial set_document).
+        if n_old == 0:
+            if n_new == 0:
+                return
+            new_items = [
+                SubtitleListItem(position=i, entry=entry, search_term=term)
+                for i, entry in enumerate(entries)
+            ]
+            self._items = new_items
+            self.list_store.splice(0, 0, new_items)
+            return
 
         # Longest identical prefix.
         p = 0
-        while (p < n_old and p < n_new
-               and self.list_store.get_item(p).matches_entry(entries[p])):
+        limit = n_old if n_old < n_new else n_new
+        while p < limit and items[p].matches_entry(entries[p]):
             p += 1
 
         # Longest identical suffix (not overlapping the prefix).
         s = 0
-        while (s < n_old - p and s < n_new - p
-               and self.list_store.get_item(n_old - 1 - s).matches_entry(
-                   entries[n_new - 1 - s])):
+        rem_old = n_old - p
+        rem_new = n_new - p
+        max_s = rem_old if rem_old < rem_new else rem_new
+        while s < max_s and items[n_old - 1 - s].matches_entry(entries[n_new - 1 - s]):
             s += 1
 
+        removed_count = n_old - s - p
+        added_count = n_new - s - p
+        if removed_count == 0 and added_count == 0:
+            return
+
         new_items = [
-            SubtitleListItem(position=i, entry=entries[i],
-                             search_term=self._search_term)
+            SubtitleListItem(position=i, entry=entries[i], search_term=term)
             for i in range(p, n_new - s)
         ]
-        self.list_store.splice(p, n_old - s - p, new_items)
-        self._renumber_from(p)
+        if p == 0 and s == 0:
+            self._items = new_items
+        else:
+            items[p:n_old - s] = new_items
+        self.list_store.splice(p, removed_count, new_items)
+        if removed_count != added_count:
+            self._renumber_from(n_new - s)
 
     def refresh(self, preserve_selection=False):
         """Refresh the entire list by rebuilding the model in one splice."""
@@ -388,13 +670,12 @@ class SubtitleListView(Gtk.Box):
             self._refresh_timeout_id = None
         self._pending_refresh_positions.clear()
         # Rebuilt items start unhighlighted; forget the stale position and
-        # clear any highlight kept alive by unchanged (identity-preserved)
-        # items so the view does not show a stale "playing" row.
+        # clear any highlight kept alive by an unchanged (identity-preserved)
+        # item in O(1) so the view does not show a stale "playing" row.
         self._active_position = -1
-        for i in range(self.list_store.get_n_items()):
-            item = self.list_store.get_item(i)
-            if item is not None and item.active_playing:
-                item.active_playing = False
+        if self._active_item is not None:
+            self._active_item.active_playing = False
+            self._active_item = None
 
         old_selection = self._selected_positions.copy() if preserve_selection else []
 
@@ -406,7 +687,7 @@ class SubtitleListView(Gtk.Box):
             self._rebuild_store()
             self._selected_positions = []
             if preserve_selection and old_selection:
-                n = self.list_store.get_n_items()
+                n = len(self._items)
                 self._selected_positions = [p for p in old_selection if 0 <= p < n]
                 for pos in self._selected_positions:
                     self.selection_model.select_item(pos, False)
@@ -433,12 +714,12 @@ class SubtitleListView(Gtk.Box):
     def _process_pending_refreshes(self):
         """Process all pending entry refreshes in batch."""
         if self.document:
-            n = self.list_store.get_n_items()
+            items = self._items
+            entries = self.document.entries
+            n = min(len(items), len(entries))
             for position in self._pending_refresh_positions:
-                if 0 <= position < n and position < len(self.document.entries):
-                    item = self.list_store.get_item(position)
-                    if item:
-                        item.update_from(self.document.entries[position], position)
+                if 0 <= position < n:
+                    items[position].update_from(entries[position], position)
 
         self._pending_refresh_positions.clear()
         self._refresh_timeout_id = None
@@ -459,7 +740,7 @@ class SubtitleListView(Gtk.Box):
 
     def _scroll_to(self, position: int):
         """Scroll the list view to make the given position visible."""
-        if 0 <= position < self.list_store.get_n_items():
+        if 0 <= position < len(self._items):
             self.list_view.scroll_to(position, Gtk.ListScrollFlags.NONE, None)
 
     def select_entry(self, position: int, clear_others=True):
@@ -473,7 +754,7 @@ class SubtitleListView(Gtk.Box):
             self.selection_model.unselect_all()
             self._selected_positions = []
 
-        if position < self.list_store.get_n_items():
+        if position < len(self._items):
             if position not in self._selected_positions:
                 self._selected_positions.append(position)
             self.selection_model.select_item(position, False)
@@ -495,18 +776,19 @@ class SubtitleListView(Gtk.Box):
         on it. Repeated calls with the same position are cheap no-ops.
         """
         position = position if position >= 0 else -1
-        if position == self._active_position:
+        if (position == self._active_position
+                and (self._active_item is None
+                     or self._active_item._position == position)):
             return
-        previous = self._active_position
+        if self._active_item is not None:
+            self._active_item.active_playing = False
+            self._active_item = None
         self._active_position = position
 
-        changed = {p for p in (previous, position) if 0 <= p < self.list_store.get_n_items()}
-        for pos in changed:
-            item = self.list_store.get_item(pos)
-            if item is not None:
-                item.active_playing = pos == position
-
-        if 0 <= position < self.list_store.get_n_items():
+        if 0 <= position < len(self._items):
+            item = self._items[position]
+            item.active_playing = True
+            self._active_item = item
             self._scroll_to(position)
 
     # --- List factory -------------------------------------------------------
@@ -514,6 +796,7 @@ class SubtitleListView(Gtk.Box):
     def _on_factory_setup(self, factory, list_item):
         """Setup phase: Create the widget structure for list items."""
         list_item.set_child(SubtitleListRow())
+        list_item.set_focusable(True)
 
     def _on_factory_bind(self, factory, list_item):
         """Bind phase: Update widget with actual data."""
@@ -521,13 +804,20 @@ class SubtitleListView(Gtk.Box):
         if not item:
             return
         row = list_item.get_child()
+        prev = getattr(row, '_bound_item_handler', None)
+        if prev:
+            prev_item, prev_handler_id = prev
+            prev_item.disconnect(prev_handler_id)
+            prev_item._bound_count = max(0, prev_item._bound_count - 1)
+            row._bound_item_handler = None
         self._apply_item(item, row)
-        # Field updates arrive as property notifications (no store splices).
-        handler_id = item.connect('notify', self._on_item_notify, row)
+        # Field updates arrive via the lightweight 'changed' signal (no splices).
+        item._bound_count += 1
+        handler_id = item.connect('changed', self._on_item_changed, row)
         row._bound_item_handler = (item, handler_id)
 
     def _on_factory_unbind(self, factory, list_item):
-        """Unbind phase: Disconnect the item notification handler."""
+        """Unbind phase: Disconnect the item change handler."""
         row = list_item.get_child()
         if row is None:
             return
@@ -535,20 +825,20 @@ class SubtitleListView(Gtk.Box):
         if bound:
             item, handler_id = bound
             item.disconnect(handler_id)
+            item._bound_count = max(0, item._bound_count - 1)
             row._bound_item_handler = None
 
-    def _on_item_notify(self, item, pspec, row):
+    def _on_item_changed(self, item, row):
         self._apply_item(item, row)
 
     def _apply_item(self, item, row):
         """Push all displayed fields of ``item`` onto ``row``."""
         row.index_label.set_text(str(item.entry_index))
-        row.set_title(highlight_markup(item.entry_text, item.search_term))
+        row.text_label.set_markup(highlight_markup(item.entry_text, item.search_term))
         timing_text = f"{item.entry_start} → {item.entry_end}"
-        subtitle_parts = [GLib.markup_escape_text(timing_text)]
         if item.entry_style:
-            subtitle_parts.append(GLib.markup_escape_text(f"Style: {item.entry_style}"))
-        row.set_subtitle(" • ".join(subtitle_parts))
+            timing_text += f" • Style: {item.entry_style}"
+        row.timing_label.set_text(timing_text)
         # Playback highlight is presentation-only (never selection).
         if item.active_playing:
             row.add_css_class('active-playing')
@@ -583,7 +873,7 @@ class SubtitleListView(Gtk.Box):
         target while actually revealed; otherwise it would swallow every
         click and scroll meant for the list beneath it.
         """
-        empty = self.list_store.get_n_items() == 0
+        empty = len(self._items) == 0
         self.empty_revealer.set_reveal_child(empty)
         self.empty_revealer.set_can_target(empty)
 
@@ -603,13 +893,12 @@ class SubtitleListView(Gtk.Box):
         """Keep native Close/Escape dismissal in sync with our search state."""
         if not search_bar.get_search_mode():
             self.set_search_visible(False)
-            root = self.list_view.get_root()
-            if root is not None:
-                # Assign focus to the list container itself. ListView's row
-                # focus delegation reaches our ActionRows, which require a
-                # ListBox parent; it also needlessly changes the focused cue.
-                # Root.set_focus avoids that delegation and keeps selection.
-                root.set_focus(self.list_view)
+            if self.list_view.get_mapped():
+                position = self.get_selected_position()
+                if position >= 0:
+                    # Resume keyboard navigation from the match or selection.
+                    self.list_view.scroll_to(position, Gtk.ListScrollFlags.FOCUS, None)
+                self.list_view.grab_focus()
 
     def _on_search_changed(self, entry):
         term = entry.get_text().strip()
@@ -625,41 +914,42 @@ class SubtitleListView(Gtk.Box):
         the match closest to the current selection is kept.
         """
         term = self._search_term
-        store = self.list_store
-        n = store.get_n_items()
+        items = self._items
+        n = len(items)
         if self.document and term:
-            # Scan through the store items (kept in sync with the document by
-            # the incremental update methods) using the cached lowercased
-            # clean text (tags stripped), so keystrokes stay cheap on long
-            # documents and matches reflect what the rows actually show.
+            # Scan through the parallel Python list (kept in sync with the
+            # store by incremental updates) using lazily cached lowercased
+            # clean text (override blocks and ASS drawing payloads excluded),
+            # so keystrokes stay cheap on long documents and matches reflect
+            # what the rows actually show.
             needle = term.lower()
             matches = []
-            for i in range(n):
-                item = store.get_item(i)
+            append = matches.append
+            for i, item in enumerate(items):
                 low = item._lower_text
                 if low is None:
-                    low = item._clean_text.lower()
+                    low = item._ensure_clean_text().lower()
                     item._lower_text = low
                 if needle in low:
-                    matches.append(i)
+                    append(i)
             self._search_matches = matches
         else:
             self._search_matches = []
 
+        match_set = set(self._search_matches)
         if update_items:
             # Only matching rows render differently, so only items entering or
-            # leaving the match set need the term; rows bound to the view
-            # re-render via notify, everything else picks it up on bind.
-            n = self.list_store.get_n_items()
-            for pos in self._highlighted_positions | set(self._search_matches):
+            # leaving the match set need the term; bound rows re-render via
+            # 'changed', unbound items skip signal emission and pick it up on bind.
+            for pos in self._highlighted_positions | match_set:
                 if 0 <= pos < n:
-                    self.list_store.get_item(pos).search_term = term
-        self._highlighted_positions = set(self._search_matches)
+                    items[pos].search_term = term if pos in match_set else ''
+        self._highlighted_positions = match_set
 
         if self._search_matches:
             if not jump:
                 selected = self.get_selected_position()
-                if selected in self._search_matches:
+                if selected in match_set:
                     self._current_match = self._search_matches.index(selected)
             else:
                 self._current_match = 0
@@ -709,28 +999,58 @@ class SubtitleListView(Gtk.Box):
 
     # --- Input ----------------------------------------------------------------
 
-    def _on_click_pressed(self, gesture, n_press, x, y):
-        """Handle click for activation (double-click)."""
-        if n_press == 2:
-            if self._selected_positions:
-                self.emit('entry-activated', self._selected_positions[0])
+    def _on_row_activated(self, _list_view, position):
+        """Focus editing for the cue activated with Enter or a double click."""
+        if self._selected_positions != [position]:
+            self.selection_model.select_item(position, True)
+        self.emit('entry-activated', position)
 
-    def _on_key_pressed(self, controller, keyval, keycode, state):
-        """Handle key press for list activation."""
-        if keyval == Gdk.KEY_Return or keyval == Gdk.KEY_KP_Enter:
+    def _on_key_pressed(self, _controller, keyval, _keycode, state):
+        """Open the focused or selected cue's context menu from the keyboard."""
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if ((keyval == Gdk.KEY_Menu and not mods)
+                or (keyval == Gdk.KEY_F10 and mods == Gdk.ModifierType.SHIFT_MASK)):
+            focus = self.get_root().get_focus()
+            row = self._find_row(focus)
+            if row is not None:
+                success, bounds = row.compute_bounds(self.list_view)
+                if success:
+                    return self._show_row_menu(row, bounds.get_x(), bounds.get_y() + bounds.get_height())
             if self._selected_positions:
-                self.emit('entry-activated', self._selected_positions[0])
+                self.context_popover.set_pointing_to(None)
+                self.context_popover.popup()
                 return True
         return False
 
     def _on_right_click(self, gesture, n_press, x, y):
-        """Show the persistent context menu at the click location."""
-        if self.list_store.get_n_items() == 0:
-            return
+        row = self._find_row(self.list_view.pick(x, y, Gtk.PickFlags.DEFAULT))
+        if row is not None and self._show_row_menu(row, x, y):
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def _find_row(self, widget):
+        while widget is not None and widget is not self.list_view:
+            if isinstance(widget, SubtitleListRow):
+                return widget
+            child = widget.get_first_child()
+            if isinstance(child, SubtitleListRow):
+                return child
+            widget = widget.get_parent()
+        return None
+
+    def _show_row_menu(self, row, x, y):
+        """Target the cue under the pointer or focus, preserving a selected group."""
+        bound = getattr(row, '_bound_item_handler', None)
+        if bound is None:
+            return False
+        position = bound[0].position
+        if not self.selection_model.is_selected(position):
+            self.selection_model.select_item(position, True)
+        row.get_parent().grab_focus()
         rect = Gdk.Rectangle()
-        rect.x = x
-        rect.y = y
+        rect.x = int(x)
+        rect.y = int(y)
         rect.width = 1
         rect.height = 1
         self.context_popover.set_pointing_to(rect)
         self.context_popover.popup()
+        return True

@@ -10,6 +10,10 @@ from gsub.recovery import RecoveredBatch, RecoveryStore, atomic_write_text
 
 logger = get_logger(__name__)
 
+_HEAVY_RECOVERY_THRESHOLD = 5000
+_RECOVERY_DEBOUNCE_MS = 1000
+_HEAVY_RECOVERY_DEBOUNCE_MS = 3000
+
 
 class SaveWorkflowMixin:
     """Keep asynchronous save decisions in one place for every entry point."""
@@ -34,6 +38,8 @@ class SaveWorkflowMixin:
         self._recovery_restoring = False
         self._recovery_error_reported = False
         self._recovery_debounce_id = None
+        self._recovery_revision = 0
+        self._last_autosave_token = None
         self._save_dialog_pending = False
         self.batch_file_list.confirm_removal = self._request_batch_removal
         self._recovery_timer = GLib.timeout_add_seconds(10, self._autosave_recovery)
@@ -94,6 +100,7 @@ class SaveWorkflowMixin:
                     document.modified = was_modified
                 for item, modified, doc_modified in batch:
                     item.modified, item.document.modified = modified, doc_modified
+            self._mark_recovery_dirty()
             self._snapshot_recovery()
             self._update_title()
             return
@@ -151,6 +158,7 @@ class SaveWorkflowMixin:
             self._save_guard_active = False
             if response == "discard" or (response == "save" and self._save_batch_items(dirty)):
                 continuation()
+                self._mark_recovery_dirty()
                 self._snapshot_recovery()
 
         dialog.connect("response", respond)
@@ -198,6 +206,7 @@ class SaveWorkflowMixin:
         if saved:
             self._show_toast(f"Saved {saved} file{'s' if saved != 1 else ''}")
         self._update_batch_status()
+        self._mark_recovery_dirty()
         self._snapshot_recovery()
         return success
 
@@ -206,6 +215,8 @@ class SaveWorkflowMixin:
             self._save_window_state()
             self._snapshot_recovery()
             self._stop_recovery_timer()
+            if hasattr(self, "_cancel_compat_refresh"):
+                self._cancel_compat_refresh()
             return False
         if self._save_dialog_pending or self._save_guard_active:
             return True
@@ -214,6 +225,8 @@ class SaveWorkflowMixin:
             self._save_window_state()
             self._snapshot_recovery()
             self._stop_recovery_timer()
+            if hasattr(self, "_cancel_compat_refresh"):
+                self._cancel_compat_refresh()
             return False
         self._request_document_replacement(self._finish_guarded_close, include_batch=True)
         return True
@@ -229,10 +242,29 @@ class SaveWorkflowMixin:
                 GLib.source_remove(source)
                 setattr(self, name, None)
 
+    def _mark_recovery_dirty(self):
+        """Record a document/batch mutation so periodic autosave re-serializes."""
+        self._recovery_revision = getattr(self, "_recovery_revision", 0) + 1
+
+    def _has_heavy_recovery_document(self) -> bool:
+        if (self.document is not None
+                and len(self.document.entries) > _HEAVY_RECOVERY_THRESHOLD):
+            return True
+        return any(
+            len(item.document.entries) > _HEAVY_RECOVERY_THRESHOLD
+            for item in self.batch_file_list.get_all_files()
+        )
+
     def _queue_recovery(self):
         if (hasattr(self, "_recovery_store")
                 and self._recovery_debounce_id is None):
-            self._recovery_debounce_id = GLib.timeout_add(1000, self._flush_queued_recovery)
+            delay_ms = (
+                _HEAVY_RECOVERY_DEBOUNCE_MS
+                if self._has_heavy_recovery_document()
+                else _RECOVERY_DEBOUNCE_MS
+            )
+            self._recovery_debounce_id = GLib.timeout_add(
+                delay_ms, self._flush_queued_recovery)
 
     def _flush_queued_recovery(self):
         self._recovery_debounce_id = None
@@ -241,10 +273,10 @@ class SaveWorkflowMixin:
 
     def _autosave_recovery(self):
         self.editor_panel.flush_pending_changes()
-        self._snapshot_recovery()
+        self._snapshot_recovery(use_revision=True)
         return GLib.SOURCE_CONTINUE
 
-    def _snapshot_recovery(self):
+    def _snapshot_recovery(self, use_revision=False):
         if (not hasattr(self, "_recovery_store") or self._recovery_unresolved
                 or self._recovery_restoring):
             return False
@@ -252,11 +284,27 @@ class SaveWorkflowMixin:
         batch = [RecoveredBatch(item.document, item.file_path, item.selected,
                                 self._batch_saved_content.get(id(item)))
                  for item in self._dirty_batch_items()]
+        token = (
+            getattr(self, "_recovery_revision", 0),
+            id(editor) if editor is not None else None,
+            bool(editor is not None and editor.modified),
+            editor.file_path if editor is not None else None,
+            tuple((id(item.document), item.selected, item.file_path) for item in batch),
+        )
+        if use_revision and token == getattr(self, "_last_autosave_token", None):
+            has_dirty = editor is not None or bool(batch)
+            if has_dirty == self._recovery_store.path.exists():
+                return True
         try:
             self._recovery_store.save(editor, batch)
+            self._last_autosave_token = token
             self._recovery_error_reported = False
+            if self._recovery_debounce_id is not None:
+                GLib.source_remove(self._recovery_debounce_id)
+                self._recovery_debounce_id = None
             return True
         except (OSError, ValueError, TypeError) as error:
+            self._last_autosave_token = None
             logger.warning("Could not save recovery snapshot: %s", error)
             if not self._recovery_error_reported:
                 self._show_toast("Recovery copy could not be updated. Save your work manually.")
@@ -351,7 +399,10 @@ class SaveWorkflowMixin:
                 self._update_format_actions()
                 self._update_document_actions()
                 self._update_undo_redo_buttons()
-                self._refresh_compat()
+                if hasattr(self, "_refresh_compat_for_load"):
+                    self._refresh_compat_for_load(notify=False)
+                else:
+                    self._refresh_compat()
                 self._navigate_to_editor()
             if session.batch:
                 self.batch_file_list.clear()
@@ -403,7 +454,10 @@ class SaveWorkflowMixin:
                 self._update_format_actions()
                 self._update_document_actions()
                 self._update_undo_redo_buttons()
-                self._refresh_compat()
+                if hasattr(self, "_refresh_compat_for_load"):
+                    self._refresh_compat_for_load(notify=False)
+                else:
+                    self._refresh_compat()
             except Exception:
                 logger.exception("Could not fully redraw the original session after failed recovery")
             try:
@@ -413,4 +467,5 @@ class SaveWorkflowMixin:
             self._show_error(f"Could not restore recovery copies: {error}")
         finally:
             self._recovery_restoring = False
+        self._mark_recovery_dirty()
         return restored and self._snapshot_recovery()

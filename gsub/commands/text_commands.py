@@ -1,4 +1,4 @@
-"""Undoable split, merge, and reflow commands with exact entry snapshots."""
+"""Undoable split, merge, and reflow commands with localized entry snapshots."""
 
 from copy import deepcopy
 
@@ -7,43 +7,22 @@ from gsub.models import SubtitleDocument, TimeCode
 from gsub.text_operations import is_ass, merge_texts, rebalance_text, split_text, visible_text
 
 
-class _EntriesCommand(Command):
-    """Store both states rather than trying to invert a lossy transformation."""
-
-    def __init__(self, document: SubtitleDocument):
-        self.document = document
-        self._before = deepcopy(document.entries)
-        self._after = deepcopy(document.entries)
-
-    @property
-    def changed(self) -> bool:
-        return self._before != self._after
-
-    def execute(self):
-        if self.changed:
-            self.document.entries[:] = deepcopy(self._after)
-            self.document.modified = True
-
-    def undo(self):
-        if self.changed:
-            self.document.entries[:] = deepcopy(self._before)
-            self.document.modified = True
-
-    def _reindex_after(self):
-        for index, entry in enumerate(self._after, 1):
-            entry.index = index
+def _reindex_from(entries, start: int) -> None:
+    """Update 1-based entry indices starting at ``start``."""
+    for index in range(start, len(entries)):
+        entries[index].index = index + 1
 
 
-class SplitEntryCommand(_EntriesCommand):
+class SplitEntryCommand(Command):
     """Split a cue at its editor cursor and an optional video time (milliseconds)."""
 
     def __init__(self, document: SubtitleDocument, position: int,
                  text_offset: int, split_ms: int | None = None):
-        super().__init__(document)
-        if not 0 <= position < len(self._before):
+        self.document = document
+        if not 0 <= position < len(document.entries):
             raise ValueError("Select a subtitle to split.")
         self.position = position
-        original = self._before[position]
+        original = deepcopy(document.entries[position])
         if is_ass(document.format) and original.effect.lower().startswith(("scroll", "banner")):
             raise ValueError("Scrolling ASS effects cannot be split without changing their appearance.")
         left_text, right_text = split_text(original.text, document.format, text_offset)
@@ -66,27 +45,46 @@ class SplitEntryCommand(_EntriesCommand):
         left.end_time = TimeCode.from_milliseconds(cut)
         right.start_time = TimeCode.from_milliseconds(cut)
         self.split_ms = cut
-        self._after[position:position + 1] = [left, right]
-        self._reindex_after()
+        self._before_entry = original
+        self._after_entries = (left, right)
+
+    @property
+    def changed(self) -> bool:
+        return True
+
+    def execute(self):
+        left, right = self._after_entries
+        self.document.entries[self.position:self.position + 1] = [
+            deepcopy(left), deepcopy(right),
+        ]
+        _reindex_from(self.document.entries, self.position)
+        self.document.modified = True
+
+    def undo(self):
+        self.document.entries[self.position:self.position + 2] = [
+            deepcopy(self._before_entry),
+        ]
+        _reindex_from(self.document.entries, self.position)
+        self.document.modified = True
 
     def description(self) -> str:
         return f"Split subtitle #{self.position + 1}"
 
 
-class MergeEntriesCommand(_EntriesCommand):
+class MergeEntriesCommand(Command):
     """Merge adjacent cues while retaining timing bounds and compatible metadata."""
 
     def __init__(self, document: SubtitleDocument, positions):
-        super().__init__(document)
+        self.document = document
         self.positions = sorted(set(positions))
         if len(self.positions) < 2:
             raise ValueError("Select at least two adjacent subtitles to merge.")
         first, last = self.positions[0], self.positions[-1]
-        if first < 0 or last >= len(self._before):
+        if first < 0 or last >= len(document.entries):
             raise ValueError("Select valid subtitles to merge.")
         if self.positions != list(range(first, last + 1)):
             raise ValueError("Select adjacent subtitles to merge.")
-        entries = self._before[first:last + 1]
+        entries = deepcopy(document.entries[first:last + 1])
         if is_ass(document.format):
             def metadata(entry):
                 return (entry.style or "Default", entry.margin_l, entry.margin_r,
@@ -105,25 +103,68 @@ class MergeEntriesCommand(_EntriesCommand):
         merged.end_time = deepcopy(max(entries, key=lambda e: e.end_time.total_milliseconds).end_time)
         if merged.duration_ms <= 0:
             raise ValueError("The merged subtitle must have a positive duration.")
-        self._after[first:last + 1] = [merged]
-        self._reindex_after()
+        self._first = first
+        self._last = last
+        self._before_entries = entries
+        self._merged = merged
+
+    @property
+    def changed(self) -> bool:
+        return True
+
+    def execute(self):
+        self.document.entries[self._first:self._last + 1] = [deepcopy(self._merged)]
+        _reindex_from(self.document.entries, self._first)
+        self.document.modified = True
+
+    def undo(self):
+        self.document.entries[self._first:self._first + 1] = deepcopy(self._before_entries)
+        _reindex_from(self.document.entries, self._first)
+        self.document.modified = True
 
     def description(self) -> str:
         return f"Merge {len(self.positions)} subtitles"
 
 
-class RebalanceTextCommand(_EntriesCommand):
+class RebalanceTextCommand(Command):
     """Rebalance selected cues as one undoable action."""
 
     def __init__(self, document: SubtitleDocument, positions, max_line_length: int = 42):
-        super().__init__(document)
+        self.document = document
         self.positions = sorted(set(positions))
-        if not self.positions or any(not 0 <= position < len(self._before)
+        if not self.positions or any(not 0 <= position < len(document.entries)
                                      for position in self.positions):
             raise ValueError("Select subtitles to rebalance.")
+        changes: dict[int, tuple[str, str]] = {}
         for position in self.positions:
-            entry = self._after[position]
-            entry.text = rebalance_text(entry.text, document.format, max_line_length)
+            old_text = document.entries[position].text
+            new_text = rebalance_text(old_text, document.format, max_line_length)
+            if new_text != old_text:
+                changes[position] = (old_text, new_text)
+        self._changes = changes
+
+    @property
+    def changed(self) -> bool:
+        return bool(self._changes)
+
+    def resulting_text(self, position: int) -> str:
+        """Return the post-execution text for ``position`` without mutating."""
+        change = self._changes.get(position)
+        if change is not None:
+            return change[1]
+        return self.document.entries[position].text
+
+    def execute(self):
+        if self._changes:
+            for position, (_old_text, new_text) in self._changes.items():
+                self.document.entries[position].text = new_text
+            self.document.modified = True
+
+    def undo(self):
+        if self._changes:
+            for position, (old_text, _new_text) in self._changes.items():
+                self.document.entries[position].text = old_text
+            self.document.modified = True
 
     def description(self) -> str:
         return f"Rebalance text in {len(self.positions)} subtitle(s)"

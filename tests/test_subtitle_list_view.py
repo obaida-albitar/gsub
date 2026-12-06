@@ -202,7 +202,7 @@ class TestSearch:
         assert view.get_selected_positions() == [1, 2]
 
     @pytest.mark.parametrize("with_query", [False, True])
-    def test_mapped_search_close_focuses_list_container_without_row_focus_errors(
+    def test_mapped_search_close_returns_focus_to_the_selected_cue(
             self, with_query, capfd):
         from gi.repository import GLib
 
@@ -228,13 +228,15 @@ class TestSearch:
                 view.select_entry(2, clear_others=False)
                 expected = [1, 2]
             pump()
-            capfd.readouterr()  # Ignore existing ActionRow parent warnings.
+            capfd.readouterr()
 
             self._native_close_button(view.search_bar).emit("clicked")
             pump()
 
-            assert window.get_focus() is view.list_view
             assert view.get_selected_positions() == expected
+            row = view._find_row(window.get_focus())
+            assert row is not None
+            assert row.index_label.get_text() == str(expected[0] + 1)
             assert not view.search_bar.get_search_mode()
         finally:
             window.destroy()
@@ -359,6 +361,17 @@ class TestContextMenu:
 
         assert "Bulk Apply Style…" in self._menu_labels(view.context_menu)
 
+    def test_activate_selects_the_cue_to_edit(self):
+        view, _doc = _make_view(["one", "two"])
+        view.select_entry(0)
+        activated = []
+        view.connect("entry-activated", lambda widget, position: activated.append(
+            (position, widget.get_selected_positions())))
+
+        view.list_view.emit("activate", 1)
+
+        assert activated == [(1, [1])]
+
 
 class TestHighlightActive:
     """Playback highlight: marks + scrolls a row without touching selection."""
@@ -446,14 +459,8 @@ class TestHighlightActive:
             def __init__(self):
                 self.classes = set()
                 self.index_label = types.SimpleNamespace(set_text=lambda t: None)
-                self._title = None
-                self._subtitle = None
-
-            def set_title(self, t):
-                self._title = t
-
-            def set_subtitle(self, s):
-                self._subtitle = s
+                self.text_label = types.SimpleNamespace(set_markup=lambda t: None)
+                self.timing_label = types.SimpleNamespace(set_text=lambda t: None)
 
             def add_css_class(self, name):
                 self.classes.add(name)
@@ -474,3 +481,311 @@ class TestHighlightActive:
         assert "active-playing" not in row.classes
         # The CSS class is applied to real rows too (factory wiring).
         assert issubclass(SubtitleListRow, object)
+
+
+class TestLazyListItem:
+    """Lazy display/timing computation and bound-only 'changed' emission."""
+
+    @staticmethod
+    def _fake_list_item(item):
+        row = types.SimpleNamespace(
+            classes=set(),
+            index_label=types.SimpleNamespace(set_text=lambda t: None),
+            text_label=types.SimpleNamespace(set_markup=lambda t: None),
+            timing_label=types.SimpleNamespace(set_text=lambda t: None),
+        )
+        row.add_css_class = row.classes.add
+        row.remove_css_class = row.classes.discard
+        return types.SimpleNamespace(
+            get_item=lambda: item,
+            get_child=lambda: row,
+        ), row
+
+    def test_fields_are_computed_lazily_and_invalidated_on_update(self):
+        from gsub.widgets.subtitle_list import SubtitleListItem
+
+        entry = _entry(1500, r"{\i1}Hello world{\i0}")
+        entry.index = 7
+        item = SubtitleListItem(position=6, entry=entry)
+
+        # Nothing formatted or cleaned during __init__.
+        assert item._clean_text_cache is None
+        assert item._entry_text_cache is None
+        assert item._entry_start_cache is None
+        assert item._entry_end_cache is None
+        assert item._lower_text is None
+
+        assert item.entry_index == 7
+        assert item.entry_start == str(entry.start_time)
+        assert item.entry_end == str(entry.end_time)
+        assert item.entry_text == "Hello world"
+        assert item._clean_text == "Hello world"
+
+        updated = _entry(9000, "Updated line")
+        updated.index = 8
+        item.update_from(updated, position=7)
+
+        assert item._clean_text_cache is None
+        assert item._entry_text_cache is None
+        assert item._entry_start_cache is None
+        assert item._entry_end_cache is None
+        assert item._lower_text is None
+        assert item.position == 7
+        assert item.entry_index == 8
+        assert item.entry_text == "Updated line"
+        assert item.entry_start == str(updated.start_time)
+        assert item.entry_end == str(updated.end_time)
+
+    def test_changed_signal_gated_by_bound_count(self):
+        from gsub.widgets.subtitle_list import SubtitleListItem
+
+        view, doc = _make_view(["one", "two"])
+        # Use an unbound item directly (Gtk.ListView may already bind items in
+        # the short list above).
+        item = SubtitleListItem(position=0, entry=doc.entries[0])
+
+        emissions = []
+        item.connect("changed", lambda obj: emissions.append(obj))
+
+        # Unbound: mutations must not emit 'changed'.
+        assert item._bound_count == 0
+        item.position = 5
+        item.entry_index = 9
+        item.entry_style = "Signs"
+        item.search_term = "one"
+        item.active_playing = True
+        item.update_from(doc.entries[0], position=0)
+        assert emissions == []
+
+        # Bind via factory: mutations emit 'changed' and update the row.
+        list_item, row = self._fake_list_item(item)
+        view._on_factory_bind(view.factory, list_item)
+        assert item._bound_count == 1
+        assert "active-playing" in row.classes
+
+        item.active_playing = False
+        assert len(emissions) == 1
+        assert "active-playing" not in row.classes
+
+        # Setting the same value is a no-op (no spurious signal).
+        item.active_playing = False
+        assert len(emissions) == 1
+
+        # update_from emits a single 'changed' signal for all field updates.
+        doc.entries[0].text = "edited"
+        item.update_from(doc.entries[0], position=0)
+        assert len(emissions) == 2
+
+        # Unbind: signal emission stops again.
+        view._on_factory_unbind(view.factory, list_item)
+        assert item._bound_count == 0
+        item.active_playing = True
+        item.search_term = "edited"
+        assert len(emissions) == 2
+
+
+class TestDrawingEntries:
+    """ASS vector drawing runs (\\p1..N) excluded from search and summarized."""
+
+    @staticmethod
+    def _make_ass_view(texts):
+        from gsub.widgets.subtitle_list import SubtitleListView
+
+        doc = SubtitleDocument(format=SubtitleFormat.ASS)
+        doc.entries = [_entry(i * 1000, text) for i, text in enumerate(texts)]
+        doc.reindex()
+
+        window = Gtk.Window()
+        view = SubtitleListView()
+        window.set_child(view)
+        view.set_document(doc)
+        return view, doc
+
+    def test_pure_drawing_displays_placeholder_and_not_matched_by_search(self):
+        drawing_a = r"{\an7\pos(0,0)\1c&H020203&\p1}m 705 1081 b 472 1081 239 1081"
+        drawing_b = r"{\an7\p2\t(0,500,\fscx120)}m 0 0 l 100 100{\p0}"
+        view, _doc = self._make_ass_view([drawing_a, drawing_b, "Regular dialogue"])
+
+        assert view._items[0].entry_text == "[Drawing]"
+        assert view._items[0]._clean_text == ""
+        assert view._items[0]._text == drawing_a
+        assert view._items[1].entry_text == "[Drawing]"
+        assert view._items[1]._clean_text == ""
+
+        # Vector coordinates and the display placeholder must not match search.
+        view.search_entry.set_text("m ")
+        assert view._search_matches == []
+        view.search_entry.set_text("705")
+        assert view._search_matches == []
+        view.search_entry.set_text("Drawing")
+        assert view._search_matches == []
+
+        view.search_entry.set_text("Regular")
+        assert view._search_matches == [2]
+
+    @pytest.mark.parametrize(
+        "raw, expected_clean, expected_display",
+        [
+            (r"{\p1}m 0 0 l 10 10{\p0}Visible text", "Visible text", "Visible text"),
+            (r"{\p1}m 0 0 l 10 10{\r}After reset", "After reset", "After reset"),
+            (r"{\p1}m 0 0 l 10 10{\rDefault}Style reset", "Style reset", "Style reset"),
+            (r"Prefix {\p1}m 0 0{\p0}Suffix", "Prefix Suffix", "Prefix Suffix"),
+            (r"{\p1}m 0 0{\p0}   {\p1}m 1 1{\p0}", "   ", "[Drawing]"),
+            (r"{\p1}m 0 0{\t(0,100,\p0)}still drawing", "", "[Drawing]"),
+            (r"{\t(0,100,\p1)}Animated text", "Animated text", "Animated text"),
+            (r"{\pos(100,200)\pbo5}Positioned", "Positioned", "Positioned"),
+            (r"{\p0}Zero scale", "Zero scale", "Zero scale"),
+            (r"{\i1}Use \p1 tag", r"Use \p1 tag", r"Use \p1 tag"),
+            ("Plain text without braces", "Plain text without braces", "Plain text without braces"),
+            ("{outer {inner} tail", "{outer  tail", "{outer  tail"),
+            (r"{\pos(0,0)}", "", ""),
+        ],
+    )
+    def test_drawing_and_override_edge_cases(self, raw, expected_clean, expected_display):
+        from gsub.widgets.subtitle_list import SubtitleListItem
+
+        item = SubtitleListItem(position=0, entry=_entry(0, raw))
+        assert item._clean_text == expected_clean
+        assert item.entry_text == expected_display
+
+    def test_editing_drawing_to_plain_or_empty_resets_drawing_flag(self):
+        from gsub.widgets.subtitle_list import SubtitleListItem
+
+        entry = _entry(0, r"{\p1}m 0 0 l 10 10")
+        item = SubtitleListItem(position=0, entry=entry)
+        assert item.entry_text == "[Drawing]"
+
+        entry.text = ""
+        item.update_from(entry)
+        assert item.entry_text == ""
+
+        entry.text = "Now dialogue"
+        item.update_from(entry)
+        assert item.entry_text == "Now dialogue"
+
+
+class TestParallelItemsAndScale:
+    """Strict sync between _items and list_store, O(1) refresh, large docs."""
+
+    @staticmethod
+    def _assert_synced(view):
+        n = view.list_store.get_n_items()
+        assert len(view._items) == n
+        for i in range(n):
+            assert view.list_store.get_item(i) is view._items[i]
+
+    def test_parallel_items_stays_synced_across_all_mutations(self):
+        from gsub.commands.subtitle_commands import (
+            AddEntryCommand,
+            MoveEntryCommand,
+            RemoveEntryCommand,
+            build_new_entry,
+        )
+
+        view, doc = _make_view(["a", "b", "c", "d"])
+        self._assert_synced(view)
+
+        AddEntryCommand(doc, build_new_entry(doc, 2), 2).execute()
+        view.entries_inserted(2, 1)
+        self._assert_synced(view)
+
+        MoveEntryCommand(doc, 4, 1).execute()
+        view.entry_moved(4, 1)
+        self._assert_synced(view)
+
+        RemoveEntryCommand(doc, 0).execute()
+        RemoveEntryCommand(doc, 2).execute()
+        view.entries_removed([0, 3])
+        self._assert_synced(view)
+
+        # Single-entry mutation + refresh keeps unchanged items by identity.
+        kept = view._items[0]
+        doc.entries[1].text = "mutated"
+        view.refresh(preserve_selection=True)
+        self._assert_synced(view)
+        assert view._items[0] is kept
+
+        # Clear document completely.
+        view.set_document(None)
+        self._assert_synced(view)
+        assert view._items == []
+
+    def test_rebuild_store_preserves_suffix_identity_and_renumbers(self):
+        view, doc = _make_view(["a", "b", "c", "d"])
+        orig_items = list(view._items)
+
+        doc.entries.insert(1, _entry(500, "inserted"))
+        doc.reindex()
+        view.refresh()
+
+        self._assert_synced(view)
+        assert view._items[0] is orig_items[0]
+        assert view._items[2] is orig_items[1]
+        assert view._items[3] is orig_items[2]
+        assert view._items[4] is orig_items[3]
+        for i, item in enumerate(view._items):
+            assert item.position == i
+            assert item.entry_index == i + 1
+
+    def test_highlight_cleared_on_refresh_even_after_structural_shift(self):
+        from gsub.commands.subtitle_commands import AddEntryCommand, build_new_entry
+
+        view, doc = _make_view(["one", "two", "three"])
+        view.highlight_active(1)
+        assert view._items[1].active_playing is True
+
+        AddEntryCommand(doc, build_new_entry(doc, 0), 0).execute()
+        view.entries_inserted(0, 1)
+        # Highlighted item shifted to index 2.
+        assert view._items[2].active_playing is True
+
+        view.refresh(preserve_selection=True)
+        assert view._active_position == -1
+        assert all(not item.active_playing for item in view._items)
+
+    def test_search_refinement_clears_search_term_on_dropped_matches(self):
+        view, _doc = _make_view(["hello first", "other", "hello last"])
+        view.search_entry.set_text("hello")
+        assert view._items[0].search_term == "hello"
+        assert view._items[2].search_term == "hello"
+
+        view.search_entry.set_text("hello first")
+        assert view._search_matches == [0]
+        assert view._items[0].search_term == "hello first"
+        assert view._items[2].search_term == ""
+
+    def test_large_ass_document_stays_lazy_and_searches_cleanly(self):
+        from gsub.widgets.subtitle_list import SubtitleListView
+
+        n = 5000
+        drawing_payload = r"{\an7\pos(0,0)\p1}" + ("m 10 20 l 30 40 " * 50)
+        doc = SubtitleDocument(format=SubtitleFormat.ASS)
+        doc.entries = [
+            _entry(
+                i * 100,
+                drawing_payload if i % 2 == 0 else rf"{{\i1}}Dialogue line {i}",
+            )
+            for i in range(n)
+        ]
+        doc.reindex()
+
+        window = Gtk.Window()
+        view = SubtitleListView()
+        window.set_child(view)
+        view.set_document(doc)
+
+        assert len(view._items) == n
+        assert view.list_store.get_n_items() == n
+        # Unbound items near the end were never eagerly formatted or cleaned.
+        tail = view._items[-1]
+        assert tail._clean_text_cache is None
+        assert tail._entry_start_cache is None
+        assert tail._entry_end_cache is None
+
+        # Search skips all 2,500 drawing payloads and finds only dialogue rows.
+        view.search_entry.set_text("m 10")
+        assert view._search_matches == []
+
+        view.search_entry.set_text("Dialogue line 4999")
+        assert view._search_matches == [4999]
+        assert view._items[0].entry_text == "[Drawing]"

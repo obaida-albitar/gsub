@@ -35,7 +35,9 @@ cairo context is obtained via ``append_cairo`` — one code path covers both.
 """
 
 import bisect
+import itertools
 import math
+from operator import itemgetter
 
 import gi
 
@@ -67,6 +69,9 @@ REGION_HANDLE_WIDTH_PX = 4.0
 REGION_HANDLE_HEIGHT_FRACTION = 0.65
 REGION_DRAG_THRESHOLD_PX = 3.0
 MIN_REGION_LENGTH_S = 0.05  # 50 ms
+# Above this many visible regions, overlapping/near-adjacent spans are merged
+# before Cairo tessellation so heavy ASS files (100k+ cues) paint in <2 ms.
+_REGION_MERGE_THRESHOLD = 128
 
 
 def region_edge_grab_px():
@@ -92,6 +97,21 @@ class TimelineModel:
         self.peaks_per_second = 0.0
         # Subtitle regions as (start_s, end_s, position) triples.
         self.subtitle_regions = []
+        # Spatial & position indices rebuilt in set_subtitle_regions():
+        # - _by_position: O(1) lookup by entry position (position >= 0)
+        # - _sorted_intervals: (start, end, position, doc_order) sorted by start
+        # - _sorted_starts / _prefix_max_end: parallel bisect arrays
+        self._by_position = {}
+        self._sorted_intervals = []
+        self._sorted_starts = []
+        self._prefix_max_end = []
+        self._regions_version = 0
+        self._visible_cache = None
+        # Lazily-built exact time union of valid regions for dense painting.
+        self._merged_intervals = None
+        self._merged_starts = None
+        self._merged_ends = None
+        self._merged_exclude_cache = None
 
     # -- state setters ---------------------------------------------------- #
 
@@ -118,12 +138,71 @@ class TimelineModel:
         region drags back to the right entry); plain ``(start_s, end_s)``
         pairs are tolerated and stored with position -1.
         """
-        out = []
-        for region in regions or []:
-            start, end = float(region[0]), float(region[1])
-            position = int(region[2]) if len(region) > 2 else -1
-            out.append((start, end, position))
+        _float = float
+        _int = int
+        out = [
+            (_float(r[0]), _float(r[1]), _int(r[2]) if len(r) > 2 else -1)
+            for r in (regions or ())
+        ]
         self.subtitle_regions = out
+        self._by_position = {r[2]: r for r in out if r[2] >= 0}
+        # Index valid regions (end > max(0.0, start)) with their document
+        # order; Timsort is stable so equal starts stay in document order.
+        valid = [
+            (s, e, pos, idx)
+            for idx, (s, e, pos) in enumerate(out)
+            if e > s and e > 0.0
+        ]
+        valid.sort(key=itemgetter(0))
+        self._sorted_intervals = valid
+        self._sorted_starts = list(map(itemgetter(0), valid))
+        self._prefix_max_end = list(
+            itertools.accumulate(map(itemgetter(1), valid), max)
+        )
+        self._regions_version += 1
+        self._visible_cache = None
+        self._merged_intervals = None
+        self._merged_starts = None
+        self._merged_ends = None
+        self._merged_exclude_cache = None
+
+    def region_by_position(self, position: int):
+        """Return ``(start, end, position)`` for *position* in O(1), or ``None``."""
+        if position < 0:
+            return None
+        return self._by_position.get(position)
+
+    def visible_region_for_position(self, position: int):
+        """Return clamped visible ``(start, end, position)`` for *position*, or ``None``."""
+        region = self.region_by_position(position)
+        if region is None:
+            return None
+        start, end, pos = region
+        s = 0.0 if start < 0.0 else start
+        duration = self.duration
+        if duration <= 0:
+            return (s, end, pos) if end > s else None
+        e = duration if end > duration else end
+        if self.view_start > s:
+            s = self.view_start
+        if self.view_end < e:
+            e = self.view_end
+        return (s, e, pos) if e > s else None
+
+    def visible_region_bounds(self):
+        """Return ``(lo, hi)`` index bounds into ``_sorted_intervals`` for the view."""
+        if not self._sorted_intervals:
+            return (0, 0)
+        duration = self.duration
+        if duration <= 0:
+            return (0, len(self._sorted_intervals))
+        lo_bound = 0.0 if self.view_start < 0.0 else self.view_start
+        hi_bound = duration if self.view_end > duration else self.view_end
+        if hi_bound <= lo_bound:
+            return (0, 0)
+        lo = bisect.bisect_right(self._prefix_max_end, lo_bound)
+        hi = bisect.bisect_left(self._sorted_starts, hi_bound)
+        return (lo, hi) if lo < hi else (0, 0)
 
     # -- view window ------------------------------------------------------- #
 
@@ -225,6 +304,90 @@ class TimelineModel:
         )
         return (first, max(first, last))
 
+    def _visible_regions_cached(self):
+        """Cached list of visible regions; callers must not mutate it."""
+        duration = self.duration
+        view_start = self.view_start
+        view_end = self.view_end
+        cache = self._visible_cache
+        if (
+            cache is not None
+            and cache[0] == self._regions_version
+            and cache[1] == duration
+            and cache[2] == view_start
+            and cache[3] == view_end
+        ):
+            return cache[4]
+
+        intervals = self._sorted_intervals
+        if not intervals:
+            out = []
+        elif duration <= 0:
+            # No media yet: keep valid regions unclamped (start >= 0),
+            # preserving original document order.
+            if (
+                len(intervals) == len(self.subtitle_regions)
+                and self._sorted_starts[0] >= 0.0
+            ):
+                out = self.subtitle_regions
+            else:
+                out = [
+                    (0.0 if s < 0.0 else s, e, pos)
+                    for s, e, pos in self.subtitle_regions
+                    if e > s and e > 0.0
+                ]
+        else:
+            lo_bound = 0.0 if view_start < 0.0 else view_start
+            hi_bound = duration if view_end > duration else view_end
+            if hi_bound <= lo_bound:
+                out = []
+            else:
+                lo = bisect.bisect_right(self._prefix_max_end, lo_bound)
+                hi = bisect.bisect_left(self._sorted_starts, hi_bound)
+                if lo >= hi:
+                    out = []
+                elif (
+                    lo == 0
+                    and hi == len(intervals)
+                    and len(intervals) == len(self.subtitle_regions)
+                    and lo_bound <= self._sorted_starts[0]
+                    and self._prefix_max_end[-1] <= hi_bound
+                ):
+                    # Full view covers every valid region without clamping.
+                    out = self.subtitle_regions
+                elif hi - lo > (len(intervals) >> 1):
+                    # Majority of regions are visible: iterate in document
+                    # order directly to avoid sorting N items by doc_order.
+                    out = []
+                    out_append = out.append
+                    for s, e, pos in self.subtitle_regions:
+                        cs = lo_bound if s < lo_bound else s
+                        ce = hi_bound if e > hi_bound else e
+                        if ce > cs:
+                            out_append((cs, ce, pos))
+                else:
+                    # Zoomed view: scan only the O(K) intervals intersecting
+                    # [lo_bound, hi_bound] and restore document order.
+                    matched = []
+                    m_append = matched.append
+                    for i in range(lo, hi):
+                        s, e, pos, doc_order = intervals[i]
+                        if e > lo_bound:
+                            m_append((
+                                doc_order,
+                                lo_bound if s < lo_bound else s,
+                                hi_bound if e > hi_bound else e,
+                                pos,
+                            ))
+                    if len(matched) > 1:
+                        matched.sort(key=itemgetter(0))
+                    out = [(s, e, pos) for _ord, s, e, pos in matched]
+
+        self._visible_cache = (
+            self._regions_version, duration, view_start, view_end, out
+        )
+        return out
+
     def visible_regions(self):
         """Subtitle regions intersecting the view, clamped to media + view.
 
@@ -232,21 +395,137 @@ class TimelineModel:
         degenerate (inverted or empty) regions are dropped. The entry
         position is carried along so drags and highlights stay attached.
         """
-        duration = self.duration
-        out = []
-        for start, end, position in self.subtitle_regions:
-            s = max(0.0, start)
-            if duration <= 0:
-                # No media yet: keep regions unclamped (nothing to clip to).
-                if end > s:
-                    out.append((s, end, position))
+        return list(self._visible_regions_cached())
+
+    def _ensure_merged_intervals(self):
+        """Lazily build the disjoint time-union of all valid regions (start >= 0)."""
+        if self._merged_intervals is not None:
+            return
+        intervals = self._sorted_intervals
+        if not intervals:
+            self._merged_intervals = []
+            self._merged_starts = []
+            self._merged_ends = []
+            return
+        merged = []
+        m_append = merged.append
+        first_s = intervals[0][0]
+        cur_s = 0.0 if first_s < 0.0 else first_s
+        cur_e = intervals[0][1]
+        for s, e, _pos, _ord in intervals:
+            s0 = 0.0 if s < 0.0 else s
+            if s0 <= cur_e:
+                if e > cur_e:
+                    cur_e = e
+            else:
+                m_append((cur_s, cur_e))
+                cur_s = s0
+                cur_e = e
+        m_append((cur_s, cur_e))
+        self._merged_intervals = merged
+        self._merged_starts = list(map(itemgetter(0), merged))
+        self._merged_ends = list(map(itemgetter(1), merged))
+
+    def _merged_excluding(self, exclude_positions):
+        """Return ``(merged, starts, ends)`` with *exclude_positions* subtracted."""
+        self._ensure_merged_intervals()
+        if not exclude_positions or not self._merged_intervals:
+            return self._merged_intervals, self._merged_starts, self._merged_ends
+
+        exclude_key = tuple(sorted(exclude_positions))
+        cache = self._merged_exclude_cache
+        if (
+            cache is not None
+            and cache[0] == self._regions_version
+            and cache[1] == exclude_key
+        ):
+            return cache[2], cache[3], cache[4]
+
+        excluded_set = set(exclude_key)
+        holes = []
+        intervals = self._sorted_intervals
+        for pos in exclude_key:
+            reg = self._by_position.get(pos)
+            if reg is None:
                 continue
-            e = min(end, duration)
-            s = max(s, self.view_start)
-            e = min(e, self.view_end)
-            if e > s:
-                out.append((s, e, position))
-        return out
+            ex_s = 0.0 if reg[0] < 0.0 else reg[0]
+            ex_e = reg[1]
+            if ex_e <= ex_s:
+                continue
+            # Find non-excluded regions covering [ex_s, ex_e].
+            q_lo = bisect.bisect_right(self._prefix_max_end, ex_s)
+            q_hi = bisect.bisect_left(self._sorted_starts, ex_e)
+            cover = []
+            fully_covered = False
+            for i in range(q_lo, q_hi):
+                s, e, p, _ord = intervals[i]
+                if p in excluded_set or e <= ex_s:
+                    continue
+                if s <= ex_s and e >= ex_e:
+                    fully_covered = True
+                    break
+                cover.append((ex_s if s < ex_s else s, ex_e if e > ex_e else e))
+            if fully_covered:
+                continue
+            # Uncovered gaps inside [ex_s, ex_e] are holes to punch out.
+            cursor = ex_s
+            for cs, ce in cover:
+                if cs > cursor:
+                    holes.append((cursor, cs))
+                if ce > cursor:
+                    cursor = ce
+            if cursor < ex_e:
+                holes.append((cursor, ex_e))
+
+        if not holes:
+            res = (self._merged_intervals, self._merged_starts, self._merged_ends)
+            self._merged_exclude_cache = (
+                self._regions_version, exclude_key, res[0], res[1], res[2]
+            )
+            return res
+
+        # Subtract each hole from the disjoint merged intervals.
+        spans = list(self._merged_intervals)
+        for hs, he in holes:
+            updated = []
+            u_append = updated.append
+            for ms, me in spans:
+                if me <= hs or ms >= he:
+                    u_append((ms, me))
+                else:
+                    if ms < hs:
+                        u_append((ms, hs))
+                    if me > he:
+                        u_append((he, me))
+            spans = updated
+
+        starts = list(map(itemgetter(0), spans))
+        ends = list(map(itemgetter(1), spans))
+        self._merged_exclude_cache = (
+            self._regions_version, exclude_key, spans, starts, ends
+        )
+        return spans, starts, ends
+
+    def visible_merged_regions(self, exclude_positions=()):
+        """Disjoint merged ``(start, end, -1)`` spans visible in the current view."""
+        spans, starts, ends = self._merged_excluding(exclude_positions)
+        if not spans:
+            return []
+        duration = self.duration
+        if duration <= 0:
+            return [(s, e, -1) for s, e in spans]
+        lo_bound = 0.0 if self.view_start < 0.0 else self.view_start
+        hi_bound = duration if self.view_end > duration else self.view_end
+        if hi_bound <= lo_bound:
+            return []
+        m_lo = bisect.bisect_right(ends, lo_bound)
+        m_hi = bisect.bisect_left(starts, hi_bound)
+        if m_lo >= m_hi:
+            return []
+        return [
+            (lo_bound if s < lo_bound else s, hi_bound if e > hi_bound else e, -1)
+            for s, e in spans[m_lo:m_hi]
+        ]
 
     def region_hit(self, seconds: float, width_px: float, selected_position: int = -1):
         """Find the region under *seconds*: ``(position, mode)`` or ``None``.
@@ -275,14 +554,30 @@ class TimelineModel:
             return "move"
 
         if selected_position >= 0:
-            for start, end, position in self.subtitle_regions:
-                if position == selected_position and start <= t <= end:
+            selected = self._by_position.get(selected_position)
+            if selected is not None:
+                start, end, position = selected
+                if start <= t <= end:
                     return (position, classify(start, end))
-        hit = None
-        for start, end, position in self.subtitle_regions:
-            if start <= t <= end:
-                hit = (position, classify(start, end))
-        return hit
+
+        intervals = self._sorted_intervals
+        if not intervals:
+            return None
+        # Only intervals with start <= t (index < hi) and prefix_max_end >= t
+        # (index >= lo) can contain t. Among those, highest doc_order wins.
+        lo = bisect.bisect_left(self._prefix_max_end, t)
+        hi = bisect.bisect_right(self._sorted_starts, t)
+        best_order = -1
+        best_region = None
+        for i in range(lo, hi):
+            start, end, position, doc_order = intervals[i]
+            if end >= t and doc_order > best_order:
+                best_order = doc_order
+                best_region = (start, end, position)
+        if best_region is None:
+            return None
+        start, end, position = best_region
+        return (position, classify(start, end))
 
 
 def move_region_times(start_s, end_s, delta_s, duration_s):
@@ -341,6 +636,10 @@ def format_ruler_time(seconds: float, show_millis: bool) -> str:
     return f"{base}.{millis:03d}" if show_millis else base
 
 
+def _entry_start_ms(entry) -> int:
+    return entry.start_time.total_milliseconds
+
+
 def active_entry_at(entries, seconds: float) -> int:
     """Index of the subtitle entry active at *seconds*, or -1 (binary search).
 
@@ -351,13 +650,11 @@ def active_entry_at(entries, seconds: float) -> int:
     """
     if not entries:
         return -1
-    t = max(0.0, float(seconds))
-    starts = [e.start_time.total_milliseconds / 1000.0 for e in entries]
-    idx = bisect.bisect_right(starts, t) - 1
+    t_ms = max(0.0, float(seconds)) * 1000.0
+    idx = bisect.bisect_right(entries, t_ms, key=_entry_start_ms) - 1
     if idx < 0:
         return -1
-    end = entries[idx].end_time.total_milliseconds / 1000.0
-    return idx if t < end else -1
+    return idx if t_ms < entries[idx].end_time.total_milliseconds else -1
 
 
 # ---------------------------------------------------------------------- #
@@ -501,11 +798,9 @@ class TimelineWidget(Gtk.DrawingArea):
 
     def has_edge_handles(self) -> bool:
         """True when the selected region is visible and shows its handles."""
-        if self._selected_position < 0:
-            return False
-        return any(
-            position == self._selected_position
-            for _start, _end, position in self.model.visible_regions()
+        return (
+            self.model.visible_region_for_position(self._selected_position)
+            is not None
         )
 
     def clear_peaks(self):
@@ -629,23 +924,24 @@ class TimelineWidget(Gtk.DrawingArea):
             mode == "move" or position != self._selected_position
         ):
             return False
-        for start, end, pos in self.model.subtitle_regions:
-            if pos == position:
-                self._region_drag = {
-                    "position": position,
-                    "mode": mode,
-                    "orig_start": start,
-                    "orig_end": end,
-                    "anchor_time": self._time_at_x(start_x),
-                    "moved": False,
-                    "preview_start": start,
-                    "preview_end": end,
-                    "select_on_click": select_on_click,
-                }
-                self._set_cursor("ew-resize" if mode != "move" else "move")
-                self.queue_draw()
-                return True
-        return False
+        region = self.model.region_by_position(position)
+        if region is None:
+            return False
+        start, end, _pos = region
+        self._region_drag = {
+            "position": position,
+            "mode": mode,
+            "orig_start": start,
+            "orig_end": end,
+            "anchor_time": self._time_at_x(start_x),
+            "moved": False,
+            "preview_start": start,
+            "preview_end": end,
+            "select_on_click": select_on_click,
+        }
+        self._set_cursor("ew-resize" if mode != "move" else "move")
+        self.queue_draw()
+        return True
 
     def _update_region_drag(self, gesture, offset_x, offset_y):
         drag = self._region_drag
@@ -794,8 +1090,11 @@ class TimelineWidget(Gtk.DrawingArea):
         if model.duration <= 0 or window <= 0:
             return
 
+        view_start = model.view_start
+        scale = width / window
+
         def x_at(t):
-            return model.fraction_at(t) * width
+            return (t - view_start) * scale
 
         content_h = height - RULER_HEIGHT
         center_y = content_h / 2.0
@@ -855,22 +1154,59 @@ class TimelineWidget(Gtk.DrawingArea):
         self._fill_rect(cr, 0, center_y, width, 1.0, COLOR_WAVE_CENTER)
 
     def _draw_regions(self, cr, content_h, x_at):
-        regions = self.model.visible_regions()
-        if not regions or content_h <= 0:
+        if content_h <= 0:
             return
+        model = self.model
+        lo, hi = model.visible_region_bounds()
         drag = self._region_drag
-        if drag is not None:
-            # The dragged region renders at its tentative position; the
-            # others stay at their committed one.
-            regions = [
-                (drag["preview_start"], drag["preview_end"], drag["position"])
-                if position == drag["position"]
-                else (start, end, position)
-                for start, end, position in regions
-            ]
-        selected = [r for r in regions if r[2] == self._selected_position]
-        normal = [r for r in regions if r[2] != self._selected_position]
+        if lo >= hi and drag is None:
+            return
+        sel_pos = self._selected_position
         radius = min(5.0, content_h / 2.0)
+
+        if hi - lo <= _REGION_MERGE_THRESHOLD:
+            regions = model._visible_regions_cached()
+            if not regions and drag is None:
+                return
+            if drag is not None:
+                drag_pos = drag["position"]
+                # The dragged region renders at its tentative position; the
+                # others stay at their committed one.
+                regions = [
+                    (drag["preview_start"], drag["preview_end"], drag_pos)
+                    if position == drag_pos
+                    else (start, end, position)
+                    for start, end, position in regions
+                ]
+            if sel_pos >= 0:
+                selected = [r for r in regions if r[2] == sel_pos]
+                normal = [r for r in regions if r[2] != sel_pos]
+            else:
+                selected = []
+                normal = regions
+        else:
+            # Dense view (> 128 visible regions): use the model's pre-merged
+            # disjoint time spans so painting stays O(visible_spans) per frame.
+            exclude = set()
+            if sel_pos >= 0:
+                exclude.add(sel_pos)
+            if drag is not None:
+                exclude.add(drag["position"])
+            normal = model.visible_merged_regions(exclude_positions=exclude)
+            selected = []
+            if drag is not None and drag["position"] == sel_pos:
+                selected = [(drag["preview_start"], drag["preview_end"], sel_pos)]
+            else:
+                if drag is not None:
+                    normal = list(normal)
+                    normal.append(
+                        (drag["preview_start"], drag["preview_end"], drag["position"])
+                    )
+                if sel_pos >= 0:
+                    sel_region = model.visible_region_for_position(sel_pos)
+                    if sel_region is not None:
+                        selected = [sel_region]
+
         self._paint_regions(cr, normal, COLOR_REGION, COLOR_REGION_EDGE, 1.0,
                             content_h, x_at, radius)
         # The selected entry's region reads brighter, with a crisper border.
@@ -908,26 +1244,116 @@ class TimelineWidget(Gtk.DrawingArea):
                 )
 
     @staticmethod
+    def _merge_pixel_spans(regions, x_at):
+        """Project *regions* to screen pixel intervals and merge overlapping/near-adjacent spans."""
+        # Fast affine path: TimelineWidget passes a linear time -> x mapping.
+        # Avoid 2*N Python callback invocations when N is large (e.g. 100k+ cues).
+        try:
+            x_origin = x_at(0.0)
+            scale = x_at(1.0) - x_origin
+            t_a = regions[0][0]
+            t_b = regions[-1][1]
+            is_affine = (
+                scale > 0.0
+                and abs((x_origin + 1000.0 * scale) - x_at(1000.0)) < 1e-6
+                and abs((x_origin + t_a * scale) - x_at(t_a)) < 1e-6
+                and abs((x_origin + t_b * scale) - x_at(t_b)) < 1e-6
+            )
+        except Exception:
+            is_affine = False
+
+        if is_affine:
+            s_regs = sorted(regions, key=itemgetter(0))
+            min_dt = 1.0 / scale
+            gap_dt = 0.5 / scale
+            merged = []
+            m_append = merged.append
+            cur_s = s_regs[0][0]
+            cur_e = s_regs[0][1]
+            eff_e = cur_s + min_dt
+            if eff_e > cur_e:
+                cur_e = eff_e
+            cur_limit = cur_e + gap_dt
+            cur_inner = cur_e - min_dt
+            for s, e, _pos in s_regs:
+                if s <= cur_inner:
+                    if e > cur_e:
+                        cur_e = e
+                        cur_limit = e + gap_dt
+                        cur_inner = e - min_dt
+                elif s <= cur_limit:
+                    eff_e = s + min_dt
+                    if e > eff_e:
+                        eff_e = e
+                    if eff_e > cur_e:
+                        cur_e = eff_e
+                        cur_limit = eff_e + gap_dt
+                        cur_inner = eff_e - min_dt
+                else:
+                    m_append((x_origin + cur_s * scale, x_origin + cur_e * scale))
+                    cur_s = s
+                    eff_e = s + min_dt
+                    cur_e = e if e > eff_e else eff_e
+                    cur_limit = cur_e + gap_dt
+                    cur_inner = cur_e - min_dt
+            m_append((x_origin + cur_s * scale, x_origin + cur_e * scale))
+            return merged
+
+        # General fallback for non-affine x_at callables.
+        spans = []
+        s_append = spans.append
+        for start, end, _position in regions:
+            x0 = x_at(start)
+            x1 = x_at(end)
+            s_append((x0, x1 if x1 > x0 + 1.0 else x0 + 1.0))
+        spans.sort(key=itemgetter(0))
+        merged = []
+        m_append = merged.append
+        cur_x0, cur_x1 = spans[0]
+        for x0, x1 in spans:
+            if x0 <= cur_x1 + 0.5:
+                if x1 > cur_x1:
+                    cur_x1 = x1
+            else:
+                m_append((cur_x0, cur_x1))
+                cur_x0, cur_x1 = x0, x1
+        m_append((cur_x0, cur_x1))
+        return merged
+
+    @staticmethod
     def _paint_regions(cr, regions, fill_color, edge_color, line_width,
                        content_h, x_at, radius):
         if not regions:
             return
+        if len(regions) > _REGION_MERGE_THRESHOLD:
+            spans = TimelineWidget._merge_pixel_spans(regions, x_at)
+        else:
+            spans = []
+            for start, end, _position in regions:
+                x0 = x_at(start)
+                x1 = x_at(end)
+                spans.append((x0, x1 if x1 > x0 + 1.0 else x0 + 1.0))
+
+        use_rect_only = radius <= 0.5
         # Translucent fill for all regions in one pass.
         cr.set_source_rgba(*fill_color)
-        for start, end, _position in regions:
-            _rounded_rect_path(
-                cr, x_at(start), 0.0, max(x_at(end) - x_at(start), 1.0),
-                content_h, radius,
-            )
+        for x0, x1 in spans:
+            w = x1 - x0
+            if use_rect_only or w < 4.0:
+                cr.rectangle(x0, 0.0, w, content_h)
+            else:
+                _rounded_rect_path(cr, x0, 0.0, w, content_h, radius)
         cr.fill()
         # Crisper outline.
         cr.set_source_rgba(*edge_color)
         cr.set_line_width(line_width)
-        for start, end, _position in regions:
-            w = max(x_at(end) - x_at(start), 1.0)
-            _rounded_rect_path(
-                cr, x_at(start), 0.5, w, max(content_h - 1.0, 1.0), radius
-            )
+        stroke_h = max(content_h - 1.0, 1.0)
+        for x0, x1 in spans:
+            w = x1 - x0
+            if use_rect_only or w < 4.0:
+                cr.rectangle(x0, 0.5, w, stroke_h)
+            else:
+                _rounded_rect_path(cr, x0, 0.5, w, stroke_h, radius)
         cr.stroke()
 
     def _draw_region_drag_overlay(self, cr, width):

@@ -89,7 +89,7 @@ produce **zero issues** with the limits above.
 
 ## Multi-file batch undo/redo
 
-1. In **Batch Operations**, add the main sample and its partner **of the same
+1. In **Batch**, add the main sample and its partner **of the same
    format**. Keep both files checked.
 2. Set a time shift of **-1000 ms** and apply it. The first cue in each file
    now starts at zero; this deliberately tests clamping.
@@ -100,7 +100,7 @@ produce **zero issues** with the limits above.
 5. Undo again. With the ASS pair, also enable resolution **1920×1080** and
    font size **48** for the **Default** style, then apply. One undo should
    restore timing, **1280×720**, and Default size **42** in both files.
-6. Save copies with **Save All As**. Undo after saving should mark the
+6. Save copies with **Save Selected As…**. Undo after saving should mark the
    in-memory documents modified; redo back to the saved state clears the
    badges. Disk files change only when you save.
 

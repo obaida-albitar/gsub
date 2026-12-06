@@ -191,3 +191,68 @@ def test_recovery_is_private_by_default(tmp_path, document):
     assert store.path.stat().st_mode & 0o777 == 0o600
     assert json.loads(store.path.read_text())["version"] == 1
     assert not list(Path(tmp_path).glob("*.tmp"))
+
+
+def test_document_to_dict_matches_asdict_and_copies_containers(document):
+    expected = asdict(document)
+    expected["format"] = document.format.value
+    result = document_to_dict(document)
+    assert result == expected
+    result["metadata"]["Extra"] = "mutated"
+    result["script_info_order"].append("Extra")
+    result["script_info_comments"].append("; extra")
+    result["aegisub_project_garbage"]["Extra"] = "mutated"
+    assert "Extra" not in document.metadata
+    assert "Extra" not in document.script_info_order
+    assert "; extra" not in document.script_info_comments
+    assert "Extra" not in document.aegisub_project_garbage
+
+
+def test_recovery_store_keeps_compact_digest_not_full_content(tmp_path, document):
+    store = RecoveryStore(tmp_path)
+    store.save(document)
+    assert isinstance(store._last_digest, bytes)
+    assert len(store._last_digest) == 64
+    assert not hasattr(store, "_last_content")
+
+
+def test_recovery_store_revision_skips_serialization_when_unchanged(tmp_path, document):
+    store = RecoveryStore(tmp_path)
+    store.save(document, revision=1)
+
+    with patch("gsub.recovery.document_to_dict", side_effect=AssertionError("should not serialize")), \
+            patch("gsub.recovery.atomic_write_text", side_effect=AssertionError("should not write")):
+        store.save(document, revision=1)
+
+    # A new revision serializes to check content digest, but skips disk write if identical.
+    with patch("gsub.recovery.atomic_write_text") as write:
+        store.save(document, revision=2)
+    write.assert_not_called()
+
+    # The updated revision now skips serialization too.
+    with patch("gsub.recovery.document_to_dict", side_effect=AssertionError("should not serialize")):
+        store.save(document, revision=2)
+
+    # If the snapshot file disappears from disk, the same revision rewrites it.
+    store.path.unlink()
+    store.save(document, revision=2)
+    assert store.path.exists()
+
+    # Calling without revision always serializes and clears _last_revision.
+    with patch("gsub.recovery.document_to_dict", wraps=document_to_dict) as to_dict:
+        store.save(document)
+    assert to_dict.call_count == 1
+    assert store._last_revision is None
+
+    # A failed write clears _last_revision so retrying the same revision works.
+    document.entries[0].text = "updated text"
+    with patch("gsub.recovery.os.replace", side_effect=OSError("disk full")):
+        with pytest.raises(OSError):
+            store.save(document, revision=3)
+    assert store._last_revision is None
+    store.save(document, revision=3)
+    assert store.load().editor.entries[0].text == "updated text"
+
+    store.clear()
+    assert store._last_digest is None
+    assert store._last_revision is None

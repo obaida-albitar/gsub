@@ -203,3 +203,38 @@ class TestFixButton:
 
         button = _row_widgets(_rows(panel)[0])[2]
         button.emit("clicked")  # must not raise
+
+
+@pytest.mark.integration
+class TestPagination:
+    def test_large_issue_list_renders_first_page_with_show_more(self):
+        panel, _ = _make_panel()
+        total = panel.PAGE_SIZE + 25
+        issues = [
+            _issue(CompatSeverity.INFO, location=f"Dialogue entry {i + 1}", message=f"m{i}")
+            for i in range(total)
+        ]
+        panel.set_issues(issues)
+
+        assert panel.count_label.get_text() == f"{total} issue(s): {total} info"
+        children = _rows(panel)
+        assert len(children) == panel.PAGE_SIZE + 1
+        pager = children[-1]
+        assert pager.get_label() == "Show more (25 remaining)"
+
+    def test_clicking_show_more_appends_remaining_and_removes_button(self):
+        panel, _ = _make_panel()
+        total = panel.PAGE_SIZE + 25
+        issues = [
+            _issue(CompatSeverity.INFO, location=f"Dialogue entry {i + 1}", message=f"m{i}")
+            for i in range(total)
+        ]
+        panel.set_issues(issues)
+
+        pager = _rows(panel)[-1]
+        pager.emit("clicked")
+
+        children = _rows(panel)
+        assert len(children) == total
+        last_label = _row_widgets(children[-1])[1]
+        assert last_label.get_label() == f"<b>Dialogue entry {total}</b>\nm{total - 1}"

@@ -439,3 +439,117 @@ class TestActiveEntryAt:
         assert active_entry_at([_entry(0, 1000)], 0.0) == 0
         assert active_entry_at([_entry(0, 1000)], 0.999) == 0
         assert active_entry_at([_entry(0, 1000)], 1.0) == -1
+
+
+@pytest.mark.unit
+class TestSpatialIndex:
+    """Correctness and edge cases for the TimelineModel spatial index."""
+
+    def test_out_of_order_regions_preserve_doc_order_and_hit_precedence(self, model):
+        # Region 0 starts later than region 1 and 2; document order is [0, 1, 2].
+        model.set_subtitle_regions([
+            (200.0, 260.0, 0),
+            (10.0, 50.0, 1),
+            (180.0, 240.0, 2),
+        ])
+        assert model.visible_regions() == [
+            (200.0, 260.0, 0),
+            (10.0, 50.0, 1),
+            (180.0, 240.0, 2),
+        ]
+        model.set_zoom_window(190.0, 250.0)
+        assert model.visible_regions() == [
+            (200.0, 250.0, 0),
+            (190.0, 240.0, 2),
+        ]
+        # Inside overlap (200..240): doc_order 2 > doc_order 0, so position 2 wins.
+        assert model.region_hit(220.0, 600.0) == (2, "move")
+        # Selected position 0 overrides document order.
+        assert model.region_hit(220.0, 600.0, selected_position=0) == (0, "move")
+
+    def test_long_spanning_region_does_not_corrupt_queries(self, model):
+        model.set_subtitle_regions([
+            (0.0, 600.0, 0),
+            (10.0, 20.0, 1),
+            (300.0, 320.0, 2),
+            (500.0, 520.0, 3),
+        ])
+        model.set_zoom_window(290.0, 330.0)
+        assert model.visible_regions() == [(290.0, 330.0, 0), (300.0, 320.0, 2)]
+        assert model.region_hit(310.0, 600.0) == (2, "move")
+        assert model.region_hit(400.0, 600.0) == (0, "move")
+
+    def test_region_by_position_lookup_and_duplicate_last_wins(self, model):
+        model.set_subtitle_regions([
+            (10.0, 20.0, 0),
+            (30.0, 40.0, 0),
+            (50.0, 60.0),
+        ])
+        assert model.region_by_position(0) == (30.0, 40.0, 0)
+        assert model.region_by_position(-1) is None
+        assert model.region_by_position(99) is None
+
+    def test_visible_region_for_position_respects_zoom_and_degenerate(self, model):
+        model.set_subtitle_regions([
+            (-5.0, 20.0, 0),
+            (100.0, 150.0, 1),
+            (200.0, 200.0, 2),
+        ])
+        assert model.visible_region_for_position(0) == (0.0, 20.0, 0)
+        assert model.visible_region_for_position(2) is None
+        model.set_zoom_window(120.0, 200.0)
+        assert model.visible_region_for_position(0) is None
+        assert model.visible_region_for_position(1) == (120.0, 150.0, 1)
+
+    def test_visible_regions_returns_copy_safe_to_mutate(self, model):
+        model.set_subtitle_regions([(10.0, 20.0, 0), (30.0, 40.0, 1)])
+        first = model.visible_regions()
+        first.clear()
+        assert model.visible_regions() == [(10.0, 20.0, 0), (30.0, 40.0, 1)]
+
+    def test_visible_merged_regions_and_exclusions(self, model):
+        model.set_subtitle_regions([
+            (10.0, 50.0, 0),
+            (20.0, 30.0, 1),
+            (22.0, 27.0, 2),
+            (25.0, 35.0, 3),
+            (100.0, 120.0, 4),
+        ])
+        assert model.visible_merged_regions() == [(10.0, 50.0, -1), (100.0, 120.0, -1)]
+        # Excluding 4 removes its isolated span completely.
+        assert model.visible_merged_regions(exclude_positions={4}) == [(10.0, 50.0, -1)]
+        # Excluding 1 leaves [10, 50] intact because region 0 covers it fully.
+        assert model.visible_merged_regions(exclude_positions={1}) == [
+            (10.0, 50.0, -1),
+            (100.0, 120.0, -1),
+        ]
+        # Excluding 0 leaves [20, 35] from regions 1, 2, 3.
+        assert model.visible_merged_regions(exclude_positions={0}) == [
+            (20.0, 35.0, -1),
+            (100.0, 120.0, -1),
+        ]
+        # Excluding 0, 1, and 3 leaves only [22, 27] from region 2.
+        assert model.visible_merged_regions(exclude_positions={0, 1, 3}) == [
+            (22.0, 27.0, -1),
+            (100.0, 120.0, -1),
+        ]
+
+    def test_large_region_set_queries_and_active_entry(self):
+        n = 20_000
+        m = TimelineModel()
+        m.set_duration(2000.0)
+        regions = [(i * 0.1, i * 0.1 + 0.08, i) for i in range(n)]
+        m.set_subtitle_regions(regions)
+
+        m.set_zoom_window(500.0, 501.0)
+        vis = m.visible_regions()
+        assert len(vis) == 10
+        assert vis[0][2] == 5000
+        assert vis[-1][2] == 5009
+
+        assert m.region_hit(500.04, 800.0)[0] == 5000
+        assert m.region_hit(500.04, 800.0, selected_position=5000)[0] == 5000
+
+        entries = [_entry(i * 100, i * 100 + 80) for i in range(n)]
+        assert active_entry_at(entries, 500.04) == 5000
+        assert active_entry_at(entries, 500.09) == -1

@@ -54,6 +54,8 @@ from gsub.timing import PlaybackSettings, cue_playback_bounds
 from gsub.widgets.timeline import TimelineWidget
 
 _DEBOUNCE_MS = 120
+_HEAVY_DEBOUNCE_MS = 400
+_HEAVY_ENTRY_THRESHOLD = 5000
 _WAVEFORM_POLL_MS = 100
 _SEEK_POLL_MS = 20
 _SEEK_TIMEOUT_US = 2_000_000
@@ -190,15 +192,17 @@ class VideoPlayerWidget(Gtk.Box):
     video_frame = Gtk.Template.Child()
     video_area = Gtk.Template.Child()
     controls_box = Gtk.Template.Child()
+    seek_bar = Gtk.Template.Child()
     play_button = Gtk.Template.Child()
     time_button = Gtk.Template.Child()
     time_label = Gtk.Template.Child()
     timeline_slot = Gtk.Template.Child()
     duration_label = Gtk.Template.Child()
-    volume_button = Gtk.Template.Child()
+    options_button = Gtk.Template.Child()
+    options_box = Gtk.Template.Child()
+    tracks_button = Gtk.Template.Child()
     volume_scale = Gtk.Template.Child()
     waveform_toggle = Gtk.Template.Child()
-    subtitle_size_button = Gtk.Template.Child()
     cue_controls_button = Gtk.Template.Child()
 
     def __init__(self):
@@ -1210,7 +1214,12 @@ class VideoPlayerWidget(Gtk.Box):
 
     def _sync_editor_sub(self):
         """Create or replace the editor document as an external sub track."""
-        if self._mpv is None or self._disposed:
+        if (
+            self._mpv is None
+            or self._disposed
+            or not getattr(self, "_video_path", None)
+            or getattr(self, "_pending_load_path", None) is not None
+        ):
             return
 
         if self.document is None or not self.document.entries:
@@ -1259,7 +1268,13 @@ class VideoPlayerWidget(Gtk.Box):
             return
         if self._redraw_source is not None:
             GLib.source_remove(self._redraw_source)
-        self._redraw_source = GLib.timeout_add(_DEBOUNCE_MS, self._do_subtitle_redraw)
+        doc = self.document
+        delay_ms = (
+            _HEAVY_DEBOUNCE_MS
+            if doc is not None and len(doc.entries) > _HEAVY_ENTRY_THRESHOLD
+            else _DEBOUNCE_MS
+        )
+        self._redraw_source = GLib.timeout_add(delay_ms, self._do_subtitle_redraw)
 
     def _do_subtitle_redraw(self):
         self._redraw_source = None
@@ -1468,42 +1483,32 @@ class VideoPlayerWidget(Gtk.Box):
         self.volume_scale.set_range(0, 1)
         self.volume_scale.set_value(1.0)
         self.volume_scale.connect("value-changed", self._on_volume_changed)
+        self.tracks_button.connect("clicked", lambda _button: self.options_button.popdown())
 
-        popover = Gtk.Popover()
-        popover_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        popover_box.set_margin_start(12)
-        popover_box.set_margin_end(12)
-        popover_box.set_margin_top(12)
-        popover_box.set_margin_bottom(12)
-
-        scale_label = Gtk.Label(label="Subtitle Size")
+        scale_label = Gtk.Label(label="Subtitle Size", xalign=0, margin_top=6)
         scale_label.add_css_class("heading")
-        popover_box.append(scale_label)
+        self.options_box.append(scale_label)
 
-        scale_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.subtitle_scale_slider = Gtk.Scale()
+        self.subtitle_scale_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL,
+                                               tooltip_text="Subtitle Size (+ / - / 0)")
+        self.subtitle_scale_slider.update_property([Gtk.AccessibleProperty.LABEL], ["Subtitle Size"])
         self.subtitle_scale_slider.set_range(0.5, 1.5)
         saved_scale = self._load_subtitle_scale_preference()
         self.subtitle_scale_slider.set_value(saved_scale)
         self.subtitle_scale_slider.set_draw_value(True)
         self.subtitle_scale_slider.set_value_pos(Gtk.PositionType.RIGHT)
         self.subtitle_scale_slider.set_digits(2)
-        self.subtitle_scale_slider.set_size_request(200, -1)
         self.subtitle_scale_slider.connect("value-changed", self._on_subtitle_scale_changed)
 
         self.subtitle_scale_slider.add_mark(0.5, Gtk.PositionType.BOTTOM, None)
         self.subtitle_scale_slider.add_mark(1.0, Gtk.PositionType.BOTTOM, "Default")
         self.subtitle_scale_slider.add_mark(1.5, Gtk.PositionType.BOTTOM, None)
 
-        scale_box.append(self.subtitle_scale_slider)
-        popover_box.append(scale_box)
+        self.options_box.append(self.subtitle_scale_slider)
 
         reset_button = Gtk.Button(label="Reset to Default")
         reset_button.connect("clicked", lambda b: self.subtitle_scale_slider.set_value(1.0))
-        popover_box.append(reset_button)
-
-        popover.set_child(popover_box)
-        self.subtitle_size_button.set_popover(popover)
+        self.options_box.append(reset_button)
 
         # Apply the initial scale to mpv once available.
         if self._mpv is not None:
@@ -1524,6 +1529,7 @@ class VideoPlayerWidget(Gtk.Box):
             self.video_frame.set_visible(False)
         if self.controls_box is not None:
             self.controls_box.set_visible(False)
+            self.seek_bar.set_visible(False)
         self.append(status_page)
 
     @staticmethod
@@ -1583,13 +1589,22 @@ class VideoPlayerWidget(Gtk.Box):
         """
         if document is None:
             return []
-        regions = []
-        for position, entry in enumerate(document.entries):
-            start = entry.start_time.total_milliseconds / 1000.0
-            end = entry.end_time.total_milliseconds / 1000.0
-            if end > start:
-                regions.append((start, end, position))
-        return regions
+        return [
+            (s / 1000.0, e / 1000.0, pos)
+            for pos, entry in enumerate(document.entries)
+            if (
+                e := (et := entry.end_time).hours * 3600000
+                + et.minutes * 60000
+                + et.seconds * 1000
+                + et.milliseconds
+            )
+            > (
+                s := (st := entry.start_time).hours * 3600000
+                + st.minutes * 60000
+                + st.seconds * 1000
+                + st.milliseconds
+            )
+        ]
 
     def refresh_timeline_regions(self):
         """Push the document's regions to the timeline immediately.
@@ -1624,22 +1639,15 @@ class VideoPlayerWidget(Gtk.Box):
         return self.timestamp_popover.open()
 
     def _wire_cue_controls(self):
-        """Keep timing actions and preview settings in one compact popover."""
+        """Keep cue playback actions and preview settings together."""
         popover = Gtk.Popover()
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                           margin_top=12, margin_bottom=12,
                           margin_start=12, margin_end=12)
         popover.set_child(content)
-        title = Gtk.Label(label="Cue Timing and Playback", xalign=0)
+        title = Gtk.Label(label="Cue Playback", xalign=0)
         title.add_css_class("heading")
         content.append(title)
-        timing = Gtk.Box(spacing=6, homogeneous=True)
-        for label, action, tooltip in (
-                ("Set Start Here", "set-start-here", "Set start at playhead (Ctrl+Alt+S)"),
-                ("Set End Here", "set-end-here", "Set end at playhead (Ctrl+Alt+E)")):
-            timing.append(Gtk.Button(label=label, action_name=f"win.{action}",
-                                     tooltip_text=tooltip))
-        content.append(timing)
         playback = Gtk.Box(spacing=6, homogeneous=True)
         playback.append(Gtk.Button(label="Play Cue", action_name="win.play-cue",
                                     tooltip_text="Play once with context (Ctrl+Alt+P)"))

@@ -28,9 +28,9 @@ class BatchOperationsPanel(Adw.Bin):
     }
 
     groups_box = Gtk.Template.Child()
-    actions_group = Gtk.Template.Child()
     offset_row = Gtk.Template.Child()
     presets_box = Gtk.Template.Child()
+    resolution_group = Gtk.Template.Child()
     res_enable_row = Gtk.Template.Child()
     res_enable_switch = Gtk.Template.Child()
     res_width_row = Gtk.Template.Child()
@@ -40,18 +40,16 @@ class BatchOperationsPanel(Adw.Bin):
     def __init__(self):
         super().__init__()
 
-        # Style property batch editor (target styles + tickable property
-        # rows), placed between the Resolution and Actions groups: appending
-        # moves a widget to the end, so re-add the Actions group to keep it
-        # last.
         self.style_props = GsubStylePropsEditor()
         self.style_props.connect('changed', lambda *a: self.emit('operations-changed'))
         self.groups_box.append(self.style_props)
-        self.groups_box.remove(self.actions_group)
-        self.groups_box.append(self.actions_group)
 
         self._build_presets()
         self._connect_signals()
+
+    def set_ass_tools_visible(self, visible):
+        self.resolution_group.set_visible(visible)
+        self.style_props.set_visible(visible)
 
     def _build_presets(self):
         """Populate the quick time-shift preset buttons (built in a loop)."""
