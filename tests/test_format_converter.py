@@ -260,3 +260,126 @@ class TestFormatConverter:
         assert result.entries[0].margin_l == 10
         assert result.entries[0].margin_r == 20
         assert result.entries[0].margin_v == 30
+
+    def test_convert_ass_to_srt_strips_drawings_comments_and_nbsp(self):
+        """P0.5: ASS->SRT strips {\\p1}...{\\p0} drawings, skips comments, maps \\h to NBSP."""
+        doc = SubtitleDocument(format=SubtitleFormat.ASS)
+        doc.entries = [
+            SubtitleEntry(
+                1, TimeCode(0, 0, 0, 0), TimeCode(0, 0, 1, 0),
+                "Author note", is_comment=True,
+            ),
+            SubtitleEntry(
+                2, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                r"{\p1}m 0 0 l 100 0 100 100{\p0}",
+            ),
+            SubtitleEntry(
+                3, TimeCode(0, 0, 2, 0), TimeCode(0, 0, 4, 0),
+                r"{\an7\p1}m 0 0 l 50 50{\p0}Visible\htext\NLine2",
+            ),
+        ]
+        result = FormatConverter.convert(doc, SubtitleFormat.SRT)
+        assert len(result.entries) == 1
+        assert result.entries[0].index == 1
+        assert result.entries[0].text == "Visible\u00a0text\nLine2"
+
+    def test_convert_srt_to_ass_converts_html_and_assigns_default_style(self):
+        """P0.5: SRT->ASS converts HTML tags/entities and assigns style='Default'."""
+        doc = SubtitleDocument(format=SubtitleFormat.SRT)
+        doc.entries = [
+            SubtitleEntry(
+                1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 3, 0),
+                '<i>Italic</i> <b>Bold</b> <u>Under</u> <s>Strike</s><br/>'
+                '<font color="#FF8000">Orange</font> &amp; <font color="red">Red</font>',
+            ),
+        ]
+        result = FormatConverter.convert(doc, SubtitleFormat.ASS)
+        assert result.entries[0].style == "Default"
+        txt = result.entries[0].text
+        assert r"{\i1}Italic{\i0}" in txt
+        assert r"{\b1}Bold{\b0}" in txt
+        assert r"{\u1}Under{\u0}" in txt
+        assert r"{\s1}Strike{\s0}" in txt
+        assert "\n" in txt
+        assert r"{\c&H0080FF&}Orange{\c}" in txt
+        assert "&" in txt and "&amp;" not in txt
+        assert r"{\c&H0000FF&}Red{\c}" in txt
+
+    def test_convert_ass_to_ssa_and_back_preserves_fields_and_script_type(self):
+        """P0.5: ASS<->SSA preserves ScriptType, layer/actor/effect/is_comment, extra_sections."""
+        doc = SubtitleDocument(format=SubtitleFormat.ASS)
+        doc.metadata = {"Title": "Demo", "ScriptType": "v4.00+", "PlayResX": "1920"}
+        doc.script_info_order = ["Title", "ScriptType", "PlayResX"]
+        doc.script_info_comments = ["; Keep me"]
+        doc.aegisub_project_garbage = {"Video File": "clip.mkv"}
+        doc.extra_sections = {"[Aegisub Extradata]": ["Data: 0,Key,Val"]}
+        doc.styles = [ASSStyle(name="Default")]
+        doc.entries = [
+            SubtitleEntry(
+                1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                "Note", style="Default", layer=3, actor="Bob", effect="fx", is_comment=True,
+            )
+        ]
+
+        ssa_doc = FormatConverter.convert(doc, SubtitleFormat.SSA)
+        assert ssa_doc.metadata["ScriptType"] == "v4.00"
+        assert ssa_doc.script_info_comments == ["; Keep me"]
+        assert ssa_doc.aegisub_project_garbage == {"Video File": "clip.mkv"}
+        assert ssa_doc.extra_sections == {"[Aegisub Extradata]": ["Data: 0,Key,Val"]}
+        assert ssa_doc.entries[0].layer == 3
+        assert ssa_doc.entries[0].actor == "Bob"
+        assert ssa_doc.entries[0].effect == "fx"
+        assert ssa_doc.entries[0].is_comment is True
+
+        ass_back = FormatConverter.convert(ssa_doc, SubtitleFormat.ASS)
+        assert ass_back.metadata["ScriptType"] == "v4.00+"
+        assert ass_back.entries[0].is_comment is True
+
+    def test_convert_vtt_roundtrips_with_srt_and_ass(self):
+        """P2.3: VTT <-> SRT and VTT <-> ASS/SSA conversions."""
+        vtt = SubtitleDocument(format=SubtitleFormat.VTT)
+        vtt.entries = [
+            SubtitleEntry(
+                1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 3, 0),
+                "<v Alice><i>Hello</i> <c.hi>world</c></v>",
+                cue_settings="align:start",
+                identifier="c1",
+            )
+        ]
+
+        srt = FormatConverter.convert(vtt, SubtitleFormat.SRT)
+        assert srt.format == SubtitleFormat.SRT
+        assert srt.entries[0].text == "<i>Hello</i> world"
+
+        vtt_from_srt = FormatConverter.convert(srt, SubtitleFormat.VTT)
+        assert vtt_from_srt.format == SubtitleFormat.VTT
+        assert vtt_from_srt.entries[0].text == "<i>Hello</i> world"
+
+        ass = FormatConverter.convert(vtt, SubtitleFormat.ASS)
+        assert ass.format == SubtitleFormat.ASS
+        assert ass.entries[0].style == "Default"
+        assert ass.entries[0].text == r"{\i1}Hello{\i0} world"
+
+        vtt_from_ass = FormatConverter.convert(ass, SubtitleFormat.VTT)
+        assert vtt_from_ass.format == SubtitleFormat.VTT
+        assert vtt_from_ass.entries[0].text == "Hello world"
+
+    def test_convert_ass_to_srt_strips_drawing_with_pos_pbo_or_reset(self):
+        """Regression: \\pos/\\pbo after \\p1 must not cancel drawing stripping, and \\r must end drawing."""
+        doc = SubtitleDocument(format=SubtitleFormat.ASS)
+        doc.entries = [
+            SubtitleEntry(
+                1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                r"{\p1\pos(100,200)}m 0 0 l 100 100{\p0}",
+            ),
+            SubtitleEntry(
+                2, TimeCode(0, 0, 3, 0), TimeCode(0, 0, 4, 0),
+                r"{\p1\pbo-10}m 0 0 l 50 50{\p0}",
+            ),
+            SubtitleEntry(
+                3, TimeCode(0, 0, 5, 0), TimeCode(0, 0, 6, 0),
+                r"{\p1}m 0 0 l 25 25{\r}Visible",
+            ),
+        ]
+        srt = FormatConverter.convert(doc, SubtitleFormat.SRT)
+        assert [e.text for e in srt.entries] == ["Visible"]

@@ -21,7 +21,6 @@ Round-trip safety: untouched tags re-emit their original raw bytes, so
 loading a line and changing nothing reproduces it exactly.
 """
 
-import gettext
 import gi
 
 gi.require_version('Gtk', '4.0')
@@ -36,15 +35,15 @@ from gsub.parsers.ass_tags import (  # noqa: E402
     parse_tag_segment,
     serialize_override_tags,
 )
+from gsub.resources import get_translator  # noqa: E402
 from gsub.utils import merge_font_families  # noqa: E402
 from gsub.widgets.style_props_editor import (  # noqa: E402
     ass_color_to_rgba,
     rgba_to_ass_color,
 )
+from gsub.widgets.style_widgets import AlignmentGrid  # noqa: E402
 
-# Same translation domain as the package-level gettext.install(); bound
-# explicitly so the `_` alias is visible to static analysis.
-_ = gettext.translation('gsub', fallback=True).gettext
+_ = get_translator()
 
 # One row per tag; labels follow the ASS naming for the colour slots.
 COLOR_TAG_TITLES = {
@@ -53,6 +52,14 @@ COLOR_TAG_TITLES = {
     '2c': 'Secondary (2c)',
     '3c': 'Outline (3c)',
     '4c': 'Shadow (4c)',
+}
+
+ALPHA_TAG_TITLES = {
+    'alpha': 'Alpha',
+    '1a': 'Primary Alpha (1a)',
+    '2a': 'Secondary Alpha (2a)',
+    '3a': 'Outline Alpha (3a)',
+    '4a': 'Shadow Alpha (4a)',
 }
 
 SWITCH_TAG_TITLES = {
@@ -69,6 +76,11 @@ SPIN_TAG_SPECS = {
     'bord': ('Border Width', 0, 20, 1),
     'shad': ('Shadow Depth', 0, 20, 1),
     'fsp': ('Letter Spacing', -100, 100, 1),
+    'fscx': ('Scale X', 0, 1000, 1),
+    'fscy': ('Scale Y', 0, 1000, 1),
+    'frz': ('Rotation Z', -360, 360, 1),
+    'frx': ('Rotation X', -360, 360, 1),
+    'fry': ('Rotation Y', -360, 360, 1),
 }
 
 # Add-tag menu: (action name, label, default raw tag).
@@ -79,16 +91,37 @@ ADDABLE_TAGS = (
     ('strikeout', 'Strikeout', '\\s1'),
     ('font', 'Font', '\\fnArial'),
     ('size', 'Size', '\\fs48'),
+    ('alignment', 'Alignment (\\an)', '\\an5'),
     ('primary-color', 'Primary Colour', '\\c&H00FFFFFF'),
+    ('secondary-color', 'Secondary Colour (\\2c)', '\\2c&H000000FF'),
     ('outline-color', 'Outline Colour', '\\3c&H00000000'),
     ('shadow-color', 'Shadow Colour', '\\4c&H00000000'),
+    ('alpha', 'Alpha (\\alpha)', '\\alpha&H00&'),
+    ('alpha-1a', 'Primary Alpha (\\1a)', '\\1a&H00&'),
+    ('alpha-2a', 'Secondary Alpha (\\2a)', '\\2a&H00&'),
+    ('alpha-3a', 'Outline Alpha (\\3a)', '\\3a&H00&'),
+    ('alpha-4a', 'Shadow Alpha (\\4a)', '\\4a&H00&'),
     ('position', 'Position', '\\pos(10,50)'),
+    ('move', 'Move (\\move)', '\\move(0,0,100,100)'),
+    ('origin', 'Origin (\\org)', '\\org(0,0)'),
+    ('scale-x', 'Scale X (\\fscx)', '\\fscx100'),
+    ('scale-y', 'Scale Y (\\fscy)', '\\fscy100'),
+    ('rot-z', 'Rotation Z (\\frz)', '\\frz0'),
+    ('rot-x', 'Rotation X (\\frx)', '\\frx0'),
+    ('rot-y', 'Rotation Y (\\fry)', '\\fry0'),
     ('blur', 'Blur', '\\blur1'),
     ('border-width', 'Border Width', '\\bord2'),
     ('shadow-depth', 'Shadow Depth', '\\shad2'),
+    ('fade', 'Fade (\\fad)', '\\fad(200,200)'),
+    ('fade-complex', 'Complex Fade (\\fade)', '\\fade(255,0,255,0,200,400,600)'),
+    ('clip', 'Clip (\\clip)', '\\clip(0,0,100,100)'),
+    ('iclip', 'Inverse Clip (\\iclip)', '\\iclip(0,0,100,100)'),
+    ('reset', 'Reset Style (\\r)', '\\r'),
+    ('custom', 'Custom Tag…', '\\'),
 )
 
 _POS_RANGE = (0, 4096)
+_FAD_RANGE = (0, 60000)
 
 _installed_fonts_cache = None
 
@@ -127,6 +160,24 @@ def _normalize_color_arg(arg: str) -> str:
     if arg and not arg.startswith('&'):
         return '&H' + arg
     return arg
+
+
+def _parse_alpha_arg(arg: str) -> int:
+    """Parse an ASS alpha argument (e.g. ``&H80&``, ``&H80``, ``128``) to 0..255."""
+    s = (arg or '').strip()
+    if not s:
+        return 0
+    upper = s.upper()
+    if upper.startswith('&H'):
+        hex_part = upper[2:].rstrip('&')
+        try:
+            return max(0, min(255, int(hex_part, 16)))
+        except ValueError:
+            return 0
+    try:
+        return max(0, min(255, int(round(float(s)))))
+    except ValueError:
+        return 0
 
 
 def _valid_raw_tag(text: str) -> bool:
@@ -202,6 +253,9 @@ class TagEditorRows(GObject.Object):
 
     def add_tag(self, raw: str):
         """Append a tag given in raw form (e.g. ``\\\\b1``) and emit changed."""
+        if raw == '\\':
+            self.add_custom_tag(raw)
+            return
         tag = parse_tag_segment(raw[1:] if raw.startswith('\\') else raw)
         if tag is None:
             return
@@ -212,13 +266,27 @@ class TagEditorRows(GObject.Object):
             self._rows.append(row)
         self._emit_changed()
 
+    def add_custom_tag(self, initial: str = '\\'):
+        """Append a raw editable custom tag row and focus it for typing."""
+        piece = OverrideTag(name='', args=[], raw=initial, block_index=0)
+        self._pieces.append(piece)
+        row = self._build_raw_row(piece)
+        self._add_row(row)
+        self._rows.append(row)
+        row.grab_focus()
+        if _valid_raw_tag(initial):
+            self._emit_changed()
+
     def setup_add_button(self, button: Gtk.MenuButton):
         """Turn ``button`` into the add-tag menu opener."""
         actions = Gio.SimpleActionGroup()
         menu = Gio.Menu()
         for name, label, raw in ADDABLE_TAGS:
             action = Gio.SimpleAction.new(name, None)
-            action.connect('activate', self._on_add_activated, raw)
+            if name == 'custom':
+                action.connect('activate', self._on_add_custom_activated)
+            else:
+                action.connect('activate', self._on_add_activated, raw)
             actions.add_action(action)
             menu.append(label, f'tag-add.{name}')
         button.insert_action_group('tag-add', actions)
@@ -228,6 +296,9 @@ class TagEditorRows(GObject.Object):
 
     def _on_add_activated(self, action, parameter, raw):
         self.add_tag(raw)
+
+    def _on_add_custom_activated(self, action, parameter):
+        self.add_custom_tag('\\')
 
     def _add_row(self, row) -> None:
         """Add a row to the container (add_row vs add, per container type)."""
@@ -282,12 +353,20 @@ class TagEditorRows(GObject.Object):
             return self._build_raw_row(piece)
         if name in COLOR_TAG_TITLES:
             return self._build_color_row(piece)
+        if name in ALPHA_TAG_TITLES:
+            return self._build_alpha_row(piece)
         if name in SWITCH_TAG_TITLES:
             return self._build_switch_row(piece)
         if name == 'fn':
             return self._build_font_row(piece)
+        if name == 'an':
+            return self._build_alignment_row(piece)
         if name == 'pos':
             return self._build_pos_row(piece)
+        if name == 'fad':
+            return self._build_fad_row(piece)
+        if name == 'move':
+            return self._build_move_row(piece)
         if name in SPIN_TAG_SPECS:
             return self._build_spin_row(piece)
         return self._build_raw_row(piece)
@@ -435,16 +514,157 @@ class TagEditorRows(GObject.Object):
         row.add_suffix(self._make_remove_button(piece, row))
         return row
 
+    def _build_alignment_row(self, piece: OverrideTag) -> Adw.ActionRow:
+        paren = _is_paren_form(piece)
+        val = int(round(_parse_float(piece.args[0] if piece.args else None, 2.0)))
+        val = max(1, min(9, val))
+        row = Adw.ActionRow(title=_('Alignment'), subtitle='\\an')
+        grid = AlignmentGrid()
+        grid.set_valign(Gtk.Align.CENTER)
+        grid.set_value(val)
+        row.add_suffix(grid)
+
+        def on_value_changed(_grid, new_val):
+            if self._updating:
+                return
+            self._set_piece_value(piece, str(int(new_val)), paren)
+            self._emit_changed()
+
+        grid.connect('value-changed', on_value_changed)
+        row.add_suffix(self._make_remove_button(piece, row))
+        return row
+
+    def _build_alpha_row(self, piece: OverrideTag) -> Adw.SpinRow:
+        paren = _is_paren_form(piece)
+        alpha = _parse_alpha_arg(piece.args[0] if piece.args else '')
+        row = Adw.SpinRow(
+            title=_(ALPHA_TAG_TITLES[piece.name]),
+            subtitle='\\' + piece.name,
+            adjustment=Gtk.Adjustment(
+                value=alpha, lower=0, upper=255,
+                step_increment=1, page_increment=16, page_size=0,
+            ),
+            digits=0,
+        )
+        row.set_numeric(True)
+
+        def on_value_changed(spin_row, _pspec):
+            if self._updating:
+                return
+            val = max(0, min(255, int(round(spin_row.get_value()))))
+            self._set_piece_value(piece, f'&H{val:02X}&', paren)
+            self._emit_changed()
+
+        row.connect('notify::value', on_value_changed)
+        row.add_suffix(self._make_remove_button(piece, row))
+        return row
+
+    def _build_fad_row(self, piece: OverrideTag) -> Adw.ActionRow:
+        args = [a for a in (piece.args or [])]
+        if len(args) == 1 and ',' in args[0]:
+            args = [p.strip() for p in args[0].split(',', 1)]
+        t_in = _parse_float(args[0] if args else None)
+        t_out = _parse_float(args[1] if len(args) > 1 else None)
+        row = Adw.ActionRow(title=_('Fade'), subtitle='\\fad(in,out)')
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                      spacing=4, valign=Gtk.Align.CENTER)
+        spins = []
+        for label, value in (('In:', t_in), ('Out:', t_out)):
+            box.append(Gtk.Label(label=label))
+            spin = Gtk.SpinButton(
+                adjustment=Gtk.Adjustment(
+                    value=min(max(value, _FAD_RANGE[0]), _FAD_RANGE[1]),
+                    lower=_FAD_RANGE[0], upper=_FAD_RANGE[1],
+                    step_increment=50, page_increment=200, page_size=0),
+                numeric=True)
+            spin.set_width_chars(5)
+            spins.append(spin)
+            box.append(spin)
+        row.add_suffix(box)
+
+        current = [args[0] if args else '0',
+                   args[1] if len(args) > 1 else '0']
+
+        def on_value_changed(spin):
+            if self._updating:
+                return
+            index = 0 if spin is spins[0] else 1
+            current[index] = _format_number(spin.get_value())
+            piece.args = list(current)
+            piece.raw = '\\fad({},{})'.format(*current)
+            self._emit_changed()
+
+        for spin in spins:
+            spin.connect('value-changed', on_value_changed)
+        row.add_suffix(self._make_remove_button(piece, row))
+        return row
+
+    def _build_move_row(self, piece: OverrideTag) -> Adw.ActionRow:
+        args = [a for a in (piece.args or [])]
+        if len(args) == 1 and ',' in args[0]:
+            args = [p.strip() for p in args[0].split(',')]
+        x1 = _parse_float(args[0] if len(args) > 0 else None)
+        y1 = _parse_float(args[1] if len(args) > 1 else None)
+        x2 = _parse_float(args[2] if len(args) > 2 else None)
+        y2 = _parse_float(args[3] if len(args) > 3 else None)
+        row = Adw.ActionRow(title=_('Move'), subtitle='\\move(x1,y1,x2,y2)')
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                      spacing=3, valign=Gtk.Align.CENTER)
+        spins = []
+        for label, value in (('X1:', x1), ('Y1:', y1), ('X2:', x2), ('Y2:', y2)):
+            box.append(Gtk.Label(label=label))
+            spin = Gtk.SpinButton(
+                adjustment=Gtk.Adjustment(
+                    value=min(max(value, _POS_RANGE[0]), _POS_RANGE[1]),
+                    lower=_POS_RANGE[0], upper=_POS_RANGE[1],
+                    step_increment=1, page_increment=100, page_size=0),
+                numeric=True)
+            spin.set_width_chars(4)
+            spins.append(spin)
+            box.append(spin)
+        row.add_suffix(box)
+
+        current = [
+            args[0] if len(args) > 0 else '0',
+            args[1] if len(args) > 1 else '0',
+            args[2] if len(args) > 2 else '0',
+            args[3] if len(args) > 3 else '0',
+        ] + list(args[4:])
+
+        def on_value_changed(spin):
+            if self._updating:
+                return
+            index = spins.index(spin)
+            current[index] = _format_number(spin.get_value())
+            piece.args = list(current)
+            piece.raw = '\\move({})'.format(','.join(current))
+            self._emit_changed()
+
+        for spin in spins:
+            spin.connect('value-changed', on_value_changed)
+        row.add_suffix(self._make_remove_button(piece, row))
+        return row
+
     def _build_raw_row(self, piece: OverrideTag) -> Adw.EntryRow:
         row = Adw.EntryRow(title=_('Tag'))
         row.set_text(piece.raw)
+        invalid_msg = _("Must start with '\\', have balanced (), and no {}")
+        if not _valid_raw_tag(piece.raw):
+            row.add_css_class('error')
+            row.set_tooltip_text(invalid_msg)
 
         def on_text_changed(entry_row, _pspec):
             if self._updating:
                 return
             text = entry_row.get_text()
             if not _valid_raw_tag(text):
+                entry_row.add_css_class('error')
+                entry_row.set_tooltip_text(invalid_msg)
                 return  # keep the last good value
+            entry_row.remove_css_class('error')
+            entry_row.set_tooltip_text('')
             piece.raw = text
             reparsed = parse_tag_segment(text[1:])
             if reparsed is not None:

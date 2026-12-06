@@ -28,9 +28,11 @@ stream_index)``) and on disk (one small binary file per key under
 from __future__ import annotations
 
 import array
+from collections import OrderedDict
 import hashlib
 import os
 import struct
+import subprocess
 import threading
 
 # Target waveform resolution: ~200 min/max buckets per second of audio (at
@@ -51,8 +53,10 @@ _HEADER = struct.Struct("<8sII")
 _DEFAULT_CACHE_DIR = os.path.join("~", ".cache", "gsub", "waveforms")
 
 # Module-level memory cache: (abspath, size, mtime, stream_index) ->
-# (peaks, pps).
-_MEMORY_CACHE: dict = {}
+# (peaks, pps). Bounded LRU to prevent unbounded RAM growth.
+MAX_MEMORY_CACHE_ENTRIES = 8
+MAX_DISK_CACHE_BYTES = 200 * 1024 * 1024
+_MEMORY_CACHE: OrderedDict = OrderedDict()
 _MEMORY_LOCK = threading.Lock()
 
 
@@ -106,7 +110,50 @@ def _clamp_i16(value) -> int:
     return max(-32768, min(32767, v))
 
 
-def disk_cache_save(cache_dir: str, key: str, peaks, peaks_per_second: float):
+def _evict_disk_cache(
+    cache_dir: str,
+    max_bytes: int = MAX_DISK_CACHE_BYTES,
+    keep_path: str | None = None,
+) -> None:
+    """Delete oldest ``.gwf`` files by mtime when total size exceeds *max_bytes*."""
+    try:
+        entries = []
+        total = 0
+        with os.scandir(cache_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".gwf"):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat()
+                    entries.append((st.st_mtime, st.st_size, entry.path))
+                    total += st.st_size
+                except OSError:
+                    continue
+        if total <= max_bytes:
+            return
+        # Sort oldest mtime first; keep *keep_path* last on timestamp ties.
+        entries.sort(key=lambda item: (item[0], item[2] == keep_path))
+        for _mtime, size, path in entries:
+            if total <= max_bytes:
+                break
+            try:
+                os.unlink(path)
+                total -= size
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def disk_cache_save(
+    cache_dir: str,
+    key: str,
+    peaks,
+    peaks_per_second: float,
+    max_bytes: int = MAX_DISK_CACHE_BYTES,
+):
     """Write a peak set to the disk cache (best effort, never raises)."""
     try:
         os.makedirs(cache_dir, exist_ok=True)
@@ -115,9 +162,11 @@ def disk_cache_save(cache_dir: str, key: str, peaks, peaks_per_second: float):
             data.append(_clamp_i16(lo))
             data.append(_clamp_i16(hi))
         pps_milli = max(1, int(round(float(peaks_per_second) * 1000)))
-        with open(_disk_cache_path(cache_dir, key), "wb") as fh:
+        out_path = _disk_cache_path(cache_dir, key)
+        with open(out_path, "wb") as fh:
             fh.write(_HEADER.pack(_CACHE_MAGIC, pps_milli, len(peaks)))
             fh.write(data.tobytes())
+        _evict_disk_cache(cache_dir, max_bytes=max_bytes, keep_path=out_path)
         return True
     except (OSError, ValueError, struct.error):
         return False
@@ -352,6 +401,77 @@ def _decode_audio_peaks(path: str, duration_hint: float | None, cancel_event,
             pass
 
 
+def _decode_audio_peaks_ffmpeg(
+    path: str,
+    duration_hint: float | None,
+    cancel_event,
+    progress_cb=None,
+    stream_index=None,
+):
+    """Fallback audio peak decoder using the ``ffmpeg`` CLI subprocess."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
+    rate = RESAMPLE_RATE
+    stream_map = f"0:{int(stream_index)}" if stream_index is not None else "0:a:0"
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        path,
+        "-map",
+        stream_map,
+        "-ac",
+        "1",
+        "-ar",
+        str(rate),
+        "-f",
+        "s16le",
+        "-",
+    ]
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", "ignore").strip()
+        raise RuntimeError(f"ffmpeg failed for {path!r}: {err}")
+
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
+    raw = result.stdout or b""
+    usable = len(raw) - (len(raw) % 2)
+    samples = array.array("h")
+    if usable > 0:
+        samples.frombytes(raw[:usable])
+
+    total_samples = len(samples)
+    duration = (
+        float(duration_hint or 0)
+        or (total_samples / rate if total_samples > 0 else 0.0)
+    )
+    pps = BUCKETS_PER_SECOND
+    if duration > 0:
+        pps = min(pps, MAX_BUCKETS / duration)
+    bucket_size = max(1, int(round(rate / pps)))
+    actual_pps = rate / bucket_size
+
+    accumulator = _BucketAccumulator(bucket_size)
+    if total_samples > 0:
+        max_samples = MAX_BUCKETS * bucket_size
+        if total_samples > max_samples:
+            samples = samples[:max_samples]
+        accumulator.add(samples)
+
+    if progress_cb:
+        progress_cb(1.0)
+    return (accumulator.finish(), actual_pps, accumulator.position())
+
+
 class WaveformLoader:
     """One-shot background waveform computation for a media file.
 
@@ -361,8 +481,17 @@ class WaveformLoader:
     GLib-free on purpose (the player drives it with a ``GLib`` timeout).
     """
 
-    def __init__(self, cache_dir: str | None = None):
+    def __init__(
+        self,
+        cache_dir: str | None = None,
+        max_disk_cache_bytes: int | None = None,
+    ):
         self._cache_dir = cache_dir if cache_dir else default_cache_dir()
+        self._max_disk_cache_bytes = (
+            MAX_DISK_CACHE_BYTES
+            if max_disk_cache_bytes is None
+            else max(0, int(max_disk_cache_bytes))
+        )
         self._thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
         self._lock = threading.Lock()
@@ -395,6 +524,8 @@ class WaveformLoader:
         if key is not None:
             with _MEMORY_LOCK:
                 cached = _MEMORY_CACHE.get(key)
+                if cached is not None:
+                    _MEMORY_CACHE.move_to_end(key)
             if cached is not None:
                 self._result = (list(cached[0]), cached[1])
                 self._progress = 1.0
@@ -446,7 +577,11 @@ class WaveformLoader:
     @staticmethod
     def _store_memory(key, result):
         with _MEMORY_LOCK:
+            if key in _MEMORY_CACHE:
+                _MEMORY_CACHE.move_to_end(key)
             _MEMORY_CACHE[key] = result
+            while len(_MEMORY_CACHE) > MAX_MEMORY_CACHE_ENTRIES:
+                _MEMORY_CACHE.popitem(last=False)
 
     def _set_progress(self, value):
         with self._lock:
@@ -454,10 +589,19 @@ class WaveformLoader:
 
     def _run(self, path, key, duration_hint, stream_index):
         try:
-            outcome = _decode_audio_peaks(
-                path, duration_hint, self._cancel_event, self._set_progress,
-                stream_index,
-            )
+            try:
+                outcome = _decode_audio_peaks(
+                    path, duration_hint, self._cancel_event, self._set_progress,
+                    stream_index,
+                )
+            except Exception:
+                if self._cancel_event.is_set():
+                    outcome = None
+                else:
+                    outcome = _decode_audio_peaks_ffmpeg(
+                        path, duration_hint, self._cancel_event,
+                        self._set_progress, stream_index,
+                    )
         except Exception:
             with self._lock:
                 self._failed = True
@@ -475,7 +619,13 @@ class WaveformLoader:
         peaks, pps, _samples = outcome
         if key is not None:
             self._store_memory(key, (peaks, pps))
-            disk_cache_save(self._cache_dir, key, peaks, pps)
+            disk_cache_save(
+                self._cache_dir,
+                key,
+                peaks,
+                pps,
+                max_bytes=self._max_disk_cache_bytes,
+            )
         with self._lock:
             self._result = (peaks, pps)
             self._progress = 1.0

@@ -387,6 +387,40 @@ class TestRoundRegionMs:
     def test_resize_enforces_min_length(self):
         assert round_region_ms(10.0, 10.01, 600.0) == (10000, 10050)
 
+    def test_quantizes_to_10ms_step_for_ass(self):
+        assert round_region_ms(1.234, 5.678, 600.0, step_ms=10) == (1230, 5680)
+        assert round_region_ms(1.236, 3.236, 600.0, preserve_length=True, step_ms=10) == (
+            1240,
+            3240,
+        )
+
+
+@pytest.mark.unit
+class TestEnsureVisibleAndSnap:
+    def test_ensure_visible_scrolls_when_zoomed_and_outside(self, model):
+        model.set_zoom_window(100.0, 160.0)
+        assert model.ensure_visible(120.0) is False  # already visible
+        assert model.ensure_visible(300.0, margin_fraction=0.1) is True
+        assert model.view_start == pytest.approx(294.0)
+        assert model.view_end == pytest.approx(354.0)
+
+        assert model.ensure_visible(5.0, margin_fraction=0.1) is True
+        assert model.view_start == pytest.approx(0.0)
+        assert model.view_end == pytest.approx(60.0)
+
+    def test_ensure_visible_noop_when_unzoomed(self, model):
+        assert model.ensure_visible(300.0) is False
+
+    def test_snap_time_snaps_to_playhead_and_edges(self, model):
+        model.set_position(50.0)
+        model.set_subtitle_regions([(10.0, 20.0, 0), (25.0, 30.0, 1)])
+        pps = 100.0  # 8 px -> 0.08 s tolerance
+        assert model.snap_time(50.05, pps) == pytest.approx(50.0)
+        assert model.snap_time(19.96, pps, exclude_position=1) == pytest.approx(20.0)
+        assert model.snap_time(19.96, pps, exclude_position=0) == pytest.approx(19.96)
+        assert model.snap_time(25.04, pps, exclude_positions={0}) == pytest.approx(25.0)
+        assert model.snap_time(40.0, pps) == pytest.approx(40.0)
+
 
 @pytest.mark.unit
 class TestFormatRulerTime:

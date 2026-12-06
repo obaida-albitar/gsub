@@ -106,3 +106,91 @@ def test_semantic_widget_changes_update_style_copy():
     assert style.alignment == 9
     assert style.border_style == 3
     assert style.encoding == 0
+
+
+def test_duplicate_style_inline_errors_and_high_limits():
+    dlg = _make_dialog_for_style(ASSStyle(name="Default", fontsize=500, scale_x=1500.0))
+    assert int(dlg.style_fontsize.get_value()) == 500
+    assert float(dlg.style_scale_x.get_value()) == 1500.0
+
+    # Duplicate style creates a unique copy
+    dlg.on_duplicate_style(None)
+    assert len(dlg._styles) == 2
+    assert dlg._styles[1].name == "Default Copy"
+    assert dlg._styles[1].fontsize == 500
+
+    # Inline error banner on validation error (no toast behind modal)
+    dlg._styles[1].name = "Default"
+    dlg.on_apply(None)
+    assert dlg.error_banner.get_revealed() is True
+    assert "unique" in dlg.error_banner.get_title().lower()
+
+    # Comma in style name also reveals inline banner
+    dlg._styles[1].name = "Bad,Name"
+    dlg.on_apply(None)
+    assert dlg.error_banner.get_revealed() is True
+    assert "comma" in dlg.error_banner.get_title().lower()
+
+
+def test_ass_info_dialog_includes_play_res_common_keys():
+    from gsub.widgets.dialogs import ASSInfoDialog
+
+    keys = [k for k, _label in ASSInfoDialog.COMMON_KEYS]
+    assert "PlayResX" in keys
+    assert "PlayResY" in keys
+
+
+def test_time_shift_dialog_target_and_scale_timing_dialog():
+    from gsub.commands import CommandManager
+    from gsub.models import SubtitleEntry, TimeCode
+    from gsub.widgets.dialogs import ScaleTimingDialog, TimeShiftDialog
+
+    doc = SubtitleDocument(
+        format=SubtitleFormat.SRT,
+        entries=[
+            SubtitleEntry(1, TimeCode.from_milliseconds(1000), TimeCode.from_milliseconds(3000), "Hi"),
+        ],
+    )
+
+    class _FakeList:
+        def get_selected_positions(self):
+            return [0]
+
+        def refresh(self, preserve_selection=False):
+            pass
+
+    class _FakeParent:
+        def __init__(self, d):
+            self.document = d
+            self.subtitle_list = _FakeList()
+            self.command_manager = CommandManager()
+            self.toasts = []
+
+        def _update_title(self):
+            pass
+
+        def _document_mutated(self):
+            pass
+
+        def _refresh_video_preview(self):
+            pass
+
+        def _show_toast(self, msg):
+            self.toasts.append(msg)
+
+    parent = _FakeParent(doc)
+    ts_dlg = TimeShiftDialog(parent)
+    assert ts_dlg.target == "both"
+    ts_dlg.target_row.set_selected(1)  # Start Only
+    assert ts_dlg.target == "start"
+    ts_dlg.offset_row.set_value(500)
+    ts_dlg.on_apply(None)
+    assert doc.entries[0].start_time.total_milliseconds == 1500
+    assert doc.entries[0].end_time.total_milliseconds == 3000
+
+    scale_dlg = ScaleTimingDialog(parent)
+    scale_dlg.mode_row.set_selected(1)  # Direct Multiplier
+    scale_dlg.multiplier_spin.set_value(2.0)
+    scale_dlg.on_apply(None)
+    assert doc.entries[0].start_time.total_milliseconds == 3000
+    assert doc.entries[0].end_time.total_milliseconds == 6000

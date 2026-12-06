@@ -21,6 +21,7 @@ try:
     resources.register_resources()
     from gsub.widgets.video_player import (
         VideoPlayerWidget,
+        _extract_end_file_error,
         _family_matches,
         _mpv_codec_family,
     )
@@ -58,6 +59,7 @@ class TestCodecFamilyHelpers:
         assert _mpv_codec_family("srt") == "srt"
         assert _mpv_codec_family("text") == "srt"
         assert _mpv_codec_family("mov_text") == "srt"
+        assert _mpv_codec_family("webvtt") == "vtt"
 
     def test_mpv_codec_family_case_insensitive(self):
         assert _mpv_codec_family("SubRip") == "srt"
@@ -121,7 +123,17 @@ class TestParseTracks:
         # external subtitle excluded
         assert len(sub) == 1
         assert sub[0]["id"] == 3
+        assert sub[0]["extractable"] is True
         assert "external" not in sub[0]
+
+    def test_marks_bitmap_sub_not_extractable(self):
+        tracks = [
+            self._track(1, "sub", codec="hdmv_pgs_subtitle"),
+            self._track(2, "sub", codec="webvtt"),
+        ]
+        _audio, sub = VideoPlayerWidget._parse_tracks(tracks)
+        assert sub[0]["extractable"] is False
+        assert sub[1]["extractable"] is True
 
     def test_empty_list(self):
         assert VideoPlayerWidget._parse_tracks([]) == ([], [])
@@ -215,6 +227,22 @@ class TestBuildPyavMapping:
         assert VideoPlayerWidget._build_pyav_mapping(
             [self._mpv_sub(1, "ass")], "/x.mkv"
         ) == {}
+
+    def test_mixed_bitmap_and_ass_tracks_do_not_map_bitmap_to_text(self, monkeypatch):
+        # mpv reports a PGS bitmap track at pos 0 and an ASS text track at pos 1.
+        # PyAV only lists text subtitle tracks, so pyav[0] is the ASS track.
+        mpv_subs = [
+            self._mpv_sub(1, "hdmv_pgs_subtitle", "eng"),
+            self._mpv_sub(2, "ass", "eng"),
+        ]
+        pyav = [_FakeTrack(3, "ass", "eng")]
+        monkeypatch.setattr(
+            "gsub.widgets.video_player.list_subtitle_tracks",
+            lambda path: pyav,
+        )
+        mapping = VideoPlayerWidget._build_pyav_mapping(mpv_subs, "/x.mkv")
+        assert 0 not in mapping
+        assert mapping == {1: pyav[0]}
 
 
 @pytest.mark.unit
@@ -426,7 +454,102 @@ class TestRegionSignalsDeclared:
         from gi.repository import GObject
 
         assert GObject.signal_lookup("region-adjusted", VideoPlayerWidget) != 0
+        assert GObject.signal_lookup("regions-adjusted", VideoPlayerWidget) != 0
         assert GObject.signal_lookup("region-selected", VideoPlayerWidget) != 0
+        assert GObject.signal_lookup("region-created", VideoPlayerWidget) != 0
+        assert GObject.signal_lookup("media-error", VideoPlayerWidget) != 0
+
+
+@pytest.mark.unit
+class TestV9PlayerHelpers:
+    def test_extract_end_file_error(self):
+        assert _extract_end_file_error(None) is None
+        assert _extract_end_file_error({"reason": "eof"}) is None
+        assert "decode" in _extract_end_file_error({"reason": "error"}).lower()
+        assert "bad" in _extract_end_file_error(
+            {"reason": "error", "file_error": "bad stream"}
+        )
+
+    def test_vtt_temp_sub_suffix_and_rewrite(self, tmp_path):
+        from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
+
+        doc = SubtitleDocument(
+            format=SubtitleFormat.VTT,
+            entries=[
+                SubtitleEntry(
+                    1,
+                    TimeCode.from_milliseconds(0),
+                    TimeCode.from_milliseconds(1000),
+                    "Hello VTT",
+                )
+            ],
+        )
+        out = tmp_path / "sub.vtt"
+        player = types.SimpleNamespace(document=doc, _temp_sub_path=str(out))
+        assert VideoPlayerWidget._subtitle_suffix(player) == ".vtt"
+        VideoPlayerWidget._rewrite_temp_sub(player)
+        content = out.read_text(encoding="utf-8")
+        assert content.startswith("WEBVTT")
+        assert "Hello VTT" in content
+
+    def test_regions_from_document_skips_comments(self):
+        from gsub.models import SubtitleEntry, TimeCode
+
+        doc = type("D", (), {})()
+        doc.entries = [
+            SubtitleEntry(
+                1, TimeCode.from_milliseconds(0), TimeCode.from_milliseconds(1000),
+                "comment", is_comment=True,
+            ),
+            SubtitleEntry(
+                2, TimeCode.from_milliseconds(2000), TimeCode.from_milliseconds(3000),
+                "dialogue", is_comment=False,
+            ),
+        ]
+        assert VideoPlayerWidget._regions_from_document(doc) == [(2.0, 3.0, 1)]
+
+    def test_volume_preferences_roundtrip(self, tmp_path, monkeypatch):
+        cfg_dir = tmp_path / "prefs"
+        monkeypatch.setattr(
+            "gsub.widgets.video_player.os.path.expanduser",
+            lambda p: str(cfg_dir),
+        )
+        VideoPlayerWidget._save_volume_preferences(0.65, True)
+        vol, muted = VideoPlayerWidget._load_volume_preferences()
+        assert vol == pytest.approx(0.65)
+        assert muted is True
+
+    def test_update_tracks_syncs_selected_audio_unless_explicitly_muted(self):
+        track_list = [
+            {"id": 1, "type": "audio", "codec": "aac", "selected": True},
+            {"id": 2, "type": "audio", "codec": "ac3", "selected": False},
+        ]
+        player = types.SimpleNamespace(
+            _disposed=False,
+            _mpv=None,
+            _mpv_track_list=[],
+            _audio_tracks=[],
+            _subtitle_tracks=[],
+            _current_audio_track=-1,
+            _current_subtitle_track=-1,
+            _audio_muted_explicitly=False,
+            _tracks_detected=False,
+            _tracks_ready_emitted=True,
+            _editor_sub_id=None,
+            _temp_sub_path=None,
+            document=None,
+            _parse_tracks=VideoPlayerWidget._parse_tracks,
+            _schedule_pyav_mapping=lambda: None,
+            emit=lambda *a: None,
+        )
+        VideoPlayerWidget._update_tracks(player, track_list)
+        assert player._current_audio_track == 1
+
+        # When muted explicitly, stay -1.
+        player._current_audio_track = -1
+        player._audio_muted_explicitly = True
+        VideoPlayerWidget._update_tracks(player, track_list)
+        assert player._current_audio_track == -1
 
 
 @pytest.mark.unit
@@ -476,7 +599,9 @@ class _RecordingLoader:
 
     instances = []
 
-    def __init__(self, cache_dir=None):
+    def __init__(self, cache_dir=None, max_disk_cache_bytes=None):
+        self.cache_dir = cache_dir
+        self.max_disk_cache_bytes = max_disk_cache_bytes
         self.starts = []
         self.cancelled = False
         _RecordingLoader.instances.append(self)
@@ -790,3 +915,129 @@ class TestEditorSubSyncAndDebounce:
         )
         VideoPlayerWidget.queue_subtitle_redraw(player)
         assert scheduled[-1] == vp_mod._HEAVY_DEBOUNCE_MS
+
+
+@pytest.mark.unit
+class TestLivePreferenceSetters:
+    @pytest.fixture
+    def fake_home(self, tmp_path, monkeypatch):
+        cfg_dir = tmp_path / "prefs"
+        monkeypatch.setattr(
+            "gsub.widgets.video_player.os.path.expanduser",
+            lambda p: str(cfg_dir),
+        )
+        return cfg_dir
+
+    def test_set_waveform_cache_max_mb_passes_bytes_to_loader(self, monkeypatch):
+        _RecordingLoader.instances = []
+        monkeypatch.setattr(
+            "gsub.widgets.video_player.WaveformLoader",
+            _RecordingLoader,
+        )
+        player = _WaveformPlayerSelf(current_audio=2)
+        VideoPlayerWidget.set_waveform_cache_max_mb(player, 4)
+        assert player._waveform_cache_max_bytes == 10 * 1024 * 1024
+        VideoPlayerWidget.set_waveform_cache_max_mb(player, 250)
+        assert player._waveform_cache_max_bytes == 250 * 1024 * 1024
+
+        VideoPlayerWidget._start_waveform_load(player)
+        assert len(_RecordingLoader.instances) == 1
+        assert (
+            _RecordingLoader.instances[0].max_disk_cache_bytes
+            == 250 * 1024 * 1024
+        )
+
+    def test_set_volume_updates_widgets_mpv_and_prefs(self, fake_home):
+        mpv = types.SimpleNamespace(volume=100.0, mute=False)
+
+        class _FakeScale:
+            def __init__(self):
+                self.value = 1.0
+
+            def set_value(self, v):
+                self.value = v
+
+        class _FakeMuteBtn:
+            def __init__(self):
+                self.active = False
+                self.icon = None
+
+            def get_active(self):
+                return self.active
+
+            def set_active(self, a):
+                self.active = a
+
+            def set_icon_name(self, name):
+                self.icon = name
+
+        player = types.SimpleNamespace(
+            _mpv=mpv,
+            _volume=1.0,
+            _muted=False,
+            _syncing_volume=False,
+            volume_scale=_FakeScale(),
+            mute_button=_FakeMuteBtn(),
+        )
+        VideoPlayerWidget.set_volume(player, 0.4, muted=True)
+        assert player._volume == pytest.approx(0.4)
+        assert player._muted is True
+        assert player.volume_scale.value == pytest.approx(0.4)
+        assert player.mute_button.active is True
+        assert player.mute_button.icon == "audio-volume-muted-symbolic"
+        assert mpv.volume == pytest.approx(40.0)
+        assert mpv.mute is True
+        assert VideoPlayerWidget._load_volume_preferences() == (pytest.approx(0.4), True)
+
+        # Safe when _mpv is None and widgets are missing.
+        unbuilt = types.SimpleNamespace(_mpv=None)
+        VideoPlayerWidget.set_volume(unbuilt, 0.8, muted=False)
+        assert unbuilt._volume == pytest.approx(0.8)
+        assert unbuilt._muted is False
+        assert VideoPlayerWidget._load_volume_preferences() == (pytest.approx(0.8), False)
+
+    def test_set_waveform_enabled_safe_when_unbuilt(self, fake_home):
+        unbuilt = types.SimpleNamespace(_mpv=None, _timeline=None)
+        VideoPlayerWidget.set_waveform_enabled(unbuilt, True)
+        assert VideoPlayerWidget._load_waveform_preference() is True
+
+        class _FakeToggle:
+            def __init__(self):
+                self.active = False
+
+            def get_active(self):
+                return self.active
+
+            def set_active(self, val):
+                self.active = val
+
+        toggle = _FakeToggle()
+        partial = types.SimpleNamespace(_mpv=None, _timeline=None, waveform_toggle=toggle)
+        VideoPlayerWidget.set_waveform_enabled(partial, True)
+        assert toggle.active is True
+        assert VideoPlayerWidget._load_waveform_preference() is True
+
+    def test_set_subtitle_scale_clamps_and_updates_slider_mpv_and_prefs(self, fake_home):
+        mpv = types.SimpleNamespace(sub_scale=1.0)
+
+        class _FakeSlider:
+            def __init__(self):
+                self.value = 1.0
+
+            def set_value(self, v):
+                self.value = v
+
+        player = types.SimpleNamespace(
+            _mpv=mpv,
+            _syncing_subtitle_scale=False,
+            subtitle_scale_slider=_FakeSlider(),
+        )
+        VideoPlayerWidget.set_subtitle_scale(player, 2.5)
+        assert player.subtitle_scale_slider.value == pytest.approx(1.5)
+        assert mpv.sub_scale == pytest.approx(1.5)
+        assert VideoPlayerWidget._load_subtitle_scale_preference() == pytest.approx(1.5)
+
+        # Safe when _mpv is None and slider is uninitialized.
+        unbuilt = types.SimpleNamespace(_mpv=None)
+        VideoPlayerWidget.set_subtitle_scale(unbuilt, 0.2)
+        assert VideoPlayerWidget._load_subtitle_scale_preference() == pytest.approx(0.5)

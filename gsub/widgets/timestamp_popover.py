@@ -1,6 +1,5 @@
 """A compact, explicit target timestamp editor for the video player."""
 
-import gettext
 from decimal import Decimal, ROUND_FLOOR
 
 import gi
@@ -9,10 +8,10 @@ gi.require_version("Gtk", "4.0")
 
 from gi.repository import Gdk, GLib, Gtk
 
+from gsub.resources import get_translator
 from gsub.time_navigation import format_timestamp, parse_timestamp
 
-
-_ = gettext.translation("gsub", fallback=True).gettext
+_ = get_translator()
 
 
 class TimestampPopover(Gtk.Popover):

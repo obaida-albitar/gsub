@@ -479,3 +479,21 @@ def test_wire_preview_text_saves_debounced(monkeypatch):
         ctx.iteration(True)
 
     assert writes and writes[-1][spe.PREVIEW_TEXT_PREFERENCES_KEY] == "my sample"
+
+
+def test_high_fontsize_scale_limits_and_preview_alignment_scale():
+    from gsub.widgets.style_props_editor import update_ass_preview
+
+    editor = _make_editor(styles=[ASSStyle(name="Default", fontsize=400, scale_x=1200.0, scale_y=800.0)])
+    assert int(editor.fontsize_row.get_value()) == 400
+    assert float(editor.scale_x_row.get_value()) == 1200.0
+    assert float(editor.scale_y_row.get_value()) == 800.0
+
+    label = Gtk.Label()
+    provider = Gtk.CssProvider()
+    update_ass_preview(label, provider, ASSStyle(name="Test", alignment=9, scale_x=150.0, scale_y=80.0))
+    assert label.get_xalign() == pytest.approx(1.0)
+    assert label.get_valign() == Gtk.Align.START
+    css_str = provider.to_string()
+    assert "transform: scale(1.5" in css_str
+    assert "0.8" in css_str

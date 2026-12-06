@@ -42,7 +42,7 @@ class SubtitleTrack:
 
     index: int
     codec: str
-    codec_family: str  # 'ass', 'ssa' or 'srt'
+    codec_family: str  # 'ass', 'ssa', 'srt' or 'vtt'
     language: Optional[str] = None
     title: Optional[str] = None
 
@@ -62,6 +62,7 @@ EXTENSION_FOR_FORMAT = {
     "ass": ".ass",
     "ssa": ".ssa",
     "srt": ".srt",
+    "vtt": ".vtt",
 }
 
 
@@ -73,7 +74,20 @@ _AV_CODEC_FAMILIES = {
     "srt": "srt",
     "text": "srt",
     "mov_text": "srt",
+    "tx3g": "srt",
+    "webvtt": "vtt",
 }
+
+_BITMAP_CODEC_KEYWORDS = (
+    "pgs",
+    "hdmv_pgs",
+    "dvd_sub",
+    "dvdsub",
+    "dvb_sub",
+    "dvbsub",
+    "vobsub",
+    "xsub",
+)
 
 
 def _av_family(codec_name: str) -> Optional[str]:
@@ -84,11 +98,15 @@ def _gst_family(gst_codec: Optional[str]) -> Optional[str]:
     if not gst_codec:
         return None
     g = gst_codec.lower()
+    if any(kw in g for kw in _BITMAP_CODEC_KEYWORDS):
+        return None
+    if "vtt" in g or "webvtt" in g:
+        return "vtt"
     # ASS / SSA: track discovery (mpv/GStreamer) may report "SubStation Alpha", "application/x-ass",
     # "application/x-ssa", etc.
     if "ssa" in g or "substation" in g or "ass" in g:
         return "ass"
-    if "subrip" in g or "srt" in g or "sub" in g or "text" in g:
+    if "subrip" in g or "srt" in g or "mov_text" in g or "tx3g" in g or "text" in g:
         return "srt"
     return None
 
@@ -137,8 +155,8 @@ def detect_format(path: str, gst_track_info: dict) -> Optional[str]:
     (``{'index': ..., 'language': ..., 'codec': ...}``). The matching
     container track is located by language and/or codec family.
 
-    Returns one of ``'ass'``, ``'ssa'``, ``'srt'`` or ``None`` when the track
-    cannot be matched.
+    Returns one of ``'ass'``, ``'ssa'``, ``'srt'``, ``'vtt'`` or ``None`` when
+    the track cannot be matched.
     """
     try:
         tracks = list_subtitle_tracks(path)
@@ -165,7 +183,12 @@ def _match_track(tracks: List[SubtitleTrack], gst_track_info: dict) -> Optional[
     if not tracks:
         return None
     lang = (gst_track_info.get("language") or "").lower()
-    fam = _gst_family(gst_track_info.get("codec"))
+    raw_codec = gst_track_info.get("codec")
+    has_codec = bool(raw_codec and str(raw_codec).strip())
+    fam = _gst_family(raw_codec)
+
+    if has_codec and fam is None:
+        return None
 
     if lang:
         for track in tracks:
@@ -178,14 +201,11 @@ def _match_track(tracks: List[SubtitleTrack], gst_track_info: dict) -> Optional[
             if _family_matches(track.codec_family, fam):
                 return track
 
-    # Fallbacks when language/codec metadata is missing or unrecognised.
-    # The text-track index maps to the Nth subtitle stream in the
-    # container, so use it positionally when available.
-    idx = gst_track_info.get("index")
-    if isinstance(idx, int) and 0 <= idx < len(tracks):
-        return tracks[idx]
-    if len(tracks) == 1:
-        return tracks[0]
+    # Positional fallback only when codec metadata is absent.
+    if fam is None:
+        idx = gst_track_info.get("index")
+        if isinstance(idx, int) and 0 <= idx < len(tracks):
+            return tracks[idx]
     return None
 
 
@@ -195,7 +215,7 @@ def extract_track(path: str, track_index: int, out_path: str) -> str:
     *track_index* is the index reported by :func:`list_subtitle_tracks`
     (i.e. the container's own subtitle stream order).
 
-    Returns the output format (``'ass'``, ``'ssa'`` or ``'srt'``).
+    Returns the output format (``'ass'``, ``'ssa'``, ``'srt'`` or ``'vtt'``).
     """
     backend, _ = _resolve_backend()
     try:
@@ -212,7 +232,7 @@ def extract_track_by_gst(path: str, gst_track_info: dict, out_path: str) -> str:
     The matching container track is located by language and/or codec family
     (see :func:`_match_track`) and then extracted.
 
-    Returns the output format (``'ass'``, ``'ssa'`` or ``'srt'``).
+    Returns the output format (``'ass'``, ``'ssa'``, ``'srt'`` or ``'vtt'``).
     """
     backend, _ = _resolve_backend()
     try:

@@ -6,7 +6,13 @@ import pytest
 
 from gsub.commands.command import CommandManager
 from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
-from gsub.search import SearchOptions, build_replace_command, find_matches, visible_text
+from gsub.search import (
+    SearchOptions,
+    build_replace_command,
+    find_matches,
+    replacement_visible_text,
+    visible_text,
+)
 
 
 def document(*texts, fmt=SubtitleFormat.SRT):
@@ -176,11 +182,57 @@ class TestReplacement:
         replace(doc, "hello", replacement)
         assert doc.entries[0].text == expected
 
-    def test_ass_braces_are_rejected_without_mutation(self):
+    def test_ass_unbalanced_braces_are_rejected_without_mutation(self):
         doc = document("hello", fmt=SubtitleFormat.ASS)
         with pytest.raises(ValueError, match="braces"):
-            replace(doc, "hello", r"{\b1}")
+            replace(doc, "hello", r"{\b1")
         assert doc.entries[0].text == "hello"
+
+    def test_ass_balanced_braces_replacement_succeeds(self):
+        doc = document("hello", fmt=SubtitleFormat.ASS)
+        manager = replace(doc, "hello", r"{\i1}hi{\i0}")
+        assert doc.entries[0].text == r"{\i1}hi{\i0}"
+        manager.undo()
+        assert doc.entries[0].text == "hello"
+
+    def test_regex_search_and_backreference_replace(self):
+        doc = document("item 42 and item 99", fmt=SubtitleFormat.ASS)
+        opts = SearchOptions(regex=True)
+        matches = find_matches(doc, r"item (\d+)", opts)
+        assert len(matches) == 2
+        cmd = build_replace_command(doc, matches, r"#\1")
+        cmd.execute()
+        assert doc.entries[0].text == "#42 and #99"
+        cmd.undo()
+        assert doc.entries[0].text == "item 42 and item 99"
+
+    def test_invalid_regex_raises_value_error(self):
+        with pytest.raises(ValueError, match="Invalid regular expression"):
+            find_matches(document("hello"), "[unclosed", SearchOptions(regex=True))
+
+    def test_field_searches_raw_style_actor_effect(self):
+        doc = document(r"{\i1}Hello", fmt=SubtitleFormat.ASS)
+        doc.entries[0].effect = "karaoke"
+
+        raw_matches = find_matches(doc, r"{\i1}", SearchOptions(field="raw"))
+        assert len(raw_matches) == 1
+        build_replace_command(doc, raw_matches, r"{\b1}").execute()
+        assert doc.entries[0].text == r"{\b1}Hello"
+
+        style_matches = find_matches(doc, "Dialogue", SearchOptions(field="style"))
+        build_replace_command(doc, style_matches, "Title").execute()
+        assert doc.entries[0].style == "Title"
+
+        actor_matches = find_matches(doc, "Speaker", SearchOptions(field="actor"))
+        build_replace_command(doc, actor_matches, "Alice").execute()
+        assert doc.entries[0].actor == "Alice"
+
+        effect_matches = find_matches(doc, "karaoke", SearchOptions(field="effect"))
+        build_replace_command(doc, effect_matches, "scroll").execute()
+        assert doc.entries[0].effect == "scroll"
+
+    def test_vtt_tags_stripped_in_visible_text(self):
+        assert visible_text("<v Bob><c.blue>Hi</c></v>", SubtitleFormat.VTT) == "Hi"
 
     def test_noop_preserves_original_entity_spelling(self):
         doc = document("&#38;")
@@ -210,3 +262,39 @@ class TestReplacement:
         doc = document("Straße Straße")
         replace(doc, "strasse", "street")
         assert doc.entries[0].text == "street street"
+
+    @pytest.mark.parametrize("tpl,expected", [
+        (r"{\i1}\2, \1{\i0}", r"{\i1}Doe, John{\i0}"),
+        (r"{\b1}\1{\b0}", r"{\b1}John{\b0}"),
+        (r"{\fs20}\1", r"{\fs20}John"),
+        (r"{\an8}\1", r"{\an8}John"),
+    ])
+    def test_regex_replace_preserves_ass_override_tags_with_backreferences(self, tpl, expected):
+        """Regression: ASS override tags like \\i1, \\b1, \\fs20, \\an8 must not fail or turn into control chars during regex expand."""
+        doc = document("John Doe", fmt=SubtitleFormat.ASS)
+        matches = find_matches(doc, r"(\w+) (\w+)", SearchOptions(regex=True))
+        assert len(matches) == 1
+        assert replacement_visible_text(tpl, SubtitleFormat.ASS, match=matches[0]) == visible_text(expected, SubtitleFormat.ASS)
+        cmd = build_replace_command(doc, matches, tpl)
+        cmd.execute()
+        assert doc.entries[0].text == expected
+
+    @pytest.mark.parametrize("fmt,tpl,expected", [
+        (SubtitleFormat.ASS, r"\g<1>-\\1", r"John-\1"),
+        (SubtitleFormat.ASS, r"\1\n\2", "John\nDoe"),
+        (SubtitleFormat.ASS, r"\1\N\2", "John\nDoe"),
+        (SubtitleFormat.ASS, r"\1\h\2", "John\xa0Doe"),
+        (SubtitleFormat.SRT, r"\1\n\2", "John\nDoe"),
+    ])
+    def test_regex_replace_supports_named_escaped_and_newline_tokens(self, fmt, tpl, expected):
+        doc = document("John Doe", fmt=fmt)
+        matches = find_matches(doc, r"(\w+) (\w+)", SearchOptions(regex=True))
+        cmd = build_replace_command(doc, matches, tpl)
+        cmd.execute()
+        assert doc.entries[0].text == expected
+
+    def test_regex_replace_invalid_group_raises_value_error(self):
+        doc = document("John Doe", fmt=SubtitleFormat.ASS)
+        matches = find_matches(doc, r"(\w+) (\w+)", SearchOptions(regex=True))
+        with pytest.raises(ValueError, match="Invalid replacement template"):
+            build_replace_command(doc, matches, r"\g<missing>")

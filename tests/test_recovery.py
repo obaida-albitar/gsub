@@ -16,16 +16,19 @@ from gsub.recovery import (
 
 @pytest.fixture
 def document():
-    doc = SubtitleDocument(SubtitleFormat.ASS, modified=True, file_path="/original/subtitles.ass")
+    doc = SubtitleDocument(SubtitleFormat.ASS, modified=True, file_path="/original/subtitles.ass",
+                           encoding="cp1256")
     doc.entries = [SubtitleEntry(4, TimeCode(0, 1, 2, 123), TimeCode(0, 1, 4, 987),
                                 r"{\i1}مرحبا\N世界", "Signs", 12, 23, 34,
-                                layer=3, actor="Narrator", effect="Banner;20;1;50")]
+                                layer=3, actor="Narrator", effect="Banner;20;1;50",
+                                is_comment=True, cue_settings="align:start", identifier="cue1")]
     doc.entries[0].text += "  "
     doc.styles = [ASSStyle(name="Signs", fontsize=37, scale_x=107.25, outline=2.5)]
     doc.metadata = {"Title": "Recovery ∑", "PlayResX": "1920", "Custom": "keep me"}
     doc.script_info_order = ["Custom", "Title", "PlayResX"]
     doc.script_info_comments = ["; Keep this comment"]
     doc.aegisub_project_garbage = {"Video File": "../movie.mkv"}
+    doc.extra_sections = {"[Aegisub Extradata]": ["Data: 0,Key,Val"]}
     return doc
 
 
@@ -163,12 +166,14 @@ def test_malformed_recovery_is_rejected_without_deleting_it(tmp_path, content):
     assert store.path.read_text() == content
 
 
-@pytest.mark.parametrize("field,value", [("format", "vtt"), ("entries", 1),
+@pytest.mark.parametrize("field,value", [("format", "sub"), ("entries", 1),
     ("entries", [{"index": 1, "text": "bad"}]), ("styles", [{"unknown": 1}]),
     ("styles", [{"fontsize": "not a number"}]), ("styles", [{"fontname": 42}]),
     ("styles", [{"scale_x": float("inf")}]),
     ("metadata", []), ("metadata", {"Title": 9}), ("file_path", 5),
-    ("script_info_comments", "not a list")])
+    ("script_info_comments", "not a list"),
+    ("extra_sections", []), ("extra_sections", {"[Fonts]": [123]}),
+    ("encoding", ""), ("encoding", 123)])
 def test_invalid_document_shapes_are_rejected(document, field, value):
     raw = document_to_dict(document)
     raw[field] = value
@@ -177,7 +182,9 @@ def test_invalid_document_shapes_are_rejected(document, field, value):
 
 
 @pytest.mark.parametrize("field,value", [("actor", []), ("effect", 5), ("layer", "2"),
-                                         ("margin_l", None), ("style", {})])
+                                         ("margin_l", None), ("style", {}),
+                                         ("is_comment", "yes"), ("cue_settings", 1),
+                                         ("identifier", [])])
 def test_invalid_entry_metadata_is_rejected(document, field, value):
     raw = document_to_dict(document)
     raw["entries"][0][field] = value
@@ -202,10 +209,29 @@ def test_document_to_dict_matches_asdict_and_copies_containers(document):
     result["script_info_order"].append("Extra")
     result["script_info_comments"].append("; extra")
     result["aegisub_project_garbage"]["Extra"] = "mutated"
+    result["extra_sections"]["[Aegisub Extradata]"].append("mutated")
     assert "Extra" not in document.metadata
     assert "Extra" not in document.script_info_order
     assert "; extra" not in document.script_info_comments
     assert "Extra" not in document.aegisub_project_garbage
+    assert "mutated" not in document.extra_sections["[Aegisub Extradata]"]
+
+
+def test_recovery_backward_compatible_with_legacy_v1_snapshot(document):
+    """Older v1 snapshots lacking v0.9 fields restore cleanly with defaults."""
+    raw = document_to_dict(document)
+    raw.pop("extra_sections", None)
+    raw.pop("encoding", None)
+    for entry in raw["entries"]:
+        entry.pop("is_comment", None)
+        entry.pop("cue_settings", None)
+        entry.pop("identifier", None)
+    restored = document_from_dict(raw)
+    assert restored.extra_sections == {}
+    assert restored.encoding == "utf-8"
+    assert restored.entries[0].is_comment is False
+    assert restored.entries[0].cue_settings == ""
+    assert restored.entries[0].identifier == ""
 
 
 def test_recovery_store_keeps_compact_digest_not_full_content(tmp_path, document):

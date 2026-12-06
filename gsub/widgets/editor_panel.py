@@ -4,7 +4,6 @@ Editor panel widget.
 Provides text and timing editing for the selected subtitle entry.
 """
 
-import gettext
 from dataclasses import dataclass
 
 import gi
@@ -12,17 +11,141 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from gsub.models import SubtitleEntry, SubtitleFormat, TimeCode
-from gsub.parsers.ass_tags import split_override_blocks  # noqa: E402
-from gsub.quality import text_metrics
-from gsub.resources import template_resource_path
+from gsub.parsers.ass_tags import (  # noqa: E402
+    BLOCK_PATTERN,
+    parse_override_block,
+    split_override_blocks,
+)
+from gsub.quality import QualitySettings, text_metrics
+from gsub.resources import get_translator, template_resource_path
+from gsub.search import _visible_source  # noqa: E402
 from gsub.widgets.tag_editor import TagEditorRows  # noqa: E402
 
-# Same translation domain as the package-level gettext.install(); bound
-# explicitly so the `_` alias is visible to static analysis.
-_ = gettext.translation("gsub", fallback=True).gettext
+_ = get_translator()
+
+
+_RESET_TAG_MAP = {
+    'b': 'b0',
+    'i': 'i0',
+    'u': 'u0',
+    's': 's0',
+    'fn': 'fn',
+    'fs': 'fs',
+    'c': 'c',
+    '1c': '1c',
+    '2c': '2c',
+    '3c': '3c',
+    '4c': '4c',
+    'alpha': 'alpha',
+    '1a': '1a',
+    '2a': '2a',
+    '3a': '3a',
+    '4a': '4a',
+    'fsp': 'fsp',
+    'bord': 'bord',
+    'shad': 'shad',
+    'fscx': 'fscx100',
+    'fscy': 'fscy100',
+    'frz': 'frz0',
+    'frx': 'frx0',
+    'fry': 'fry0',
+    'blur': 'blur0',
+}
+
+
+def _closing_tags_body(body: str) -> str:
+    """Derive ASS closing/reset override tags for a wrapped text span."""
+    if not body:
+        return ''
+    pieces = parse_override_block(body)
+    closing = []
+    seen = set()
+    for piece in reversed(pieces):
+        name = piece.name
+        if not name or name == 'r':
+            continue
+        if name in ('b', 'i', 'u', 's'):
+            if piece.args and piece.args[0] == '0':
+                continue
+        reset = _RESET_TAG_MAP.get(name)
+        if reset and name not in seen:
+            seen.add(name)
+            closing.append('\\' + reset)
+    if not closing and any(p.name and p.name != 'r' for p in pieces):
+        return '\\r'
+    return ''.join(closing)
+
+
+def map_match_to_editor_span(
+    entry_text: str,
+    fmt: SubtitleFormat,
+    field: str,
+    start: int,
+    end: int,
+) -> tuple[int, int] | None:
+    """Map a SearchMatch ``(start, end)`` span in ``field`` to EditorPanel buffer offsets.
+
+    Returns ``None`` for non-text metadata fields or when an ASS match falls
+    entirely inside stripped ``{...}`` override blocks.
+    """
+    if field in ("style", "actor", "effect") or field not in ("visible", "raw"):
+        return None
+    text = entry_text or ""
+    if start >= end or end <= 0:
+        return None
+
+    if fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+        raw_to_clean = [0] * (len(text) + 1)
+        clean_pos = 0
+        last = 0
+        for block in BLOCK_PATTERN.finditer(text):
+            for i in range(last, block.start()):
+                raw_to_clean[i] = clean_pos
+                clean_pos += 1
+            for i in range(block.start(), block.end()):
+                raw_to_clean[i] = clean_pos
+            last = block.end()
+        for i in range(last, len(text)):
+            raw_to_clean[i] = clean_pos
+            clean_pos += 1
+        raw_to_clean[len(text)] = clean_pos
+
+        if field == "raw":
+            s = max(0, min(int(start), len(text)))
+            e = max(s, min(int(end), len(text)))
+            cs, ce = raw_to_clean[s], raw_to_clean[e]
+            return (cs, ce) if cs < ce else None
+
+        _vis, spans = _visible_source(text, fmt)
+        s = max(0, int(start))
+        e = min(int(end), len(spans))
+        if s >= e:
+            return None
+        rs = spans[s][0]
+        re_ = spans[e - 1][1]
+        cs, ce = raw_to_clean[rs], raw_to_clean[re_]
+        return (cs, ce) if cs < ce else None
+
+    if fmt in (SubtitleFormat.SRT, SubtitleFormat.VTT):
+        if field == "raw":
+            n = len(text)
+            s = max(0, min(int(start), n))
+            e = max(s, min(int(end), n))
+            return (s, e) if s < e else None
+
+        _vis, spans = _visible_source(text, fmt)
+        s = max(0, int(start))
+        e = min(int(end), len(spans))
+        if s >= e:
+            return None
+        rs = spans[s][0]
+        re_ = spans[e - 1][1]
+        return (rs, re_) if rs < re_ else None
+
+    return None
 
 
 @dataclass
@@ -53,11 +176,20 @@ class EditorPanel(Gtk.Box):
         "timing-changed": (GObject.SignalFlags.RUN_FIRST, None, (int, object, object)),
         "style-changed": (GObject.SignalFlags.RUN_FIRST, None, (int, object)),
         "position-changed": (GObject.SignalFlags.RUN_FIRST, None, (int, int, int, int)),
+        "entry-metadata-changed": (GObject.SignalFlags.RUN_FIRST, None, (int, int, str, str)),
+        "multi-style-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, str)),
+        "multi-metadata-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, int, str, str)),
+        "multi-position-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, int, int, int)),
     }
 
     # Template children.
     style_row = Gtk.Template.Child()
     text_expander = Gtk.Template.Child()
+    srt_format_bar = Gtk.Template.Child()
+    srt_bold_btn = Gtk.Template.Child()
+    srt_italic_btn = Gtk.Template.Child()
+    srt_underline_btn = Gtk.Template.Child()
+    srt_color_btn = Gtk.Template.Child()
     text_view = Gtk.Template.Child()
     readability_row = Gtk.Template.Child()
     formatting_expander = Gtk.Template.Child()
@@ -73,16 +205,22 @@ class EditorPanel(Gtk.Box):
     end_second = Gtk.Template.Child()
     end_milli = Gtk.Template.Child()
     duration_row = Gtk.Template.Child()
+    timing_group = Gtk.Template.Child()
     position_group = Gtk.Template.Child()
     margin_l_spin = Gtk.Template.Child()
     margin_r_spin = Gtk.Template.Child()
     margin_v_spin = Gtk.Template.Child()
+    metadata_group = Gtk.Template.Child()
+    layer_spin = Gtk.Template.Child()
+    actor_row = Gtk.Template.Child()
+    effect_row = Gtk.Template.Child()
 
     def __init__(self):
         super().__init__()
 
         self.current_entry: SubtitleEntry = None
         self.current_position = -1
+        self._multi_positions: list[int] = []
         self._updating = False  # Flag to prevent signal loops
         self._text_change_timeout_id = None  # For debouncing text changes
         self._pending_text = None
@@ -91,6 +229,11 @@ class EditorPanel(Gtk.Box):
         self._pending_timing_values = None
         self._position_changed_id = None  # For debouncing position changes
         self._pending_position_values = None
+        self._metadata_changed_id = None  # For debouncing ASS metadata changes
+        self._pending_metadata_values = None
+
+        self._quality_settings = QualitySettings()
+        self._highlight_quality_live = True
 
         # Style dropdown model (ASS/SSA only; the row is hidden by default in
         # the template).
@@ -102,6 +245,16 @@ class EditorPanel(Gtk.Box):
         # It always holds the clean text (every {...} override block is edited
         # through the Formatting rows, including mid-line ones).
         self.text_buffer = Gtk.TextBuffer()
+        self._anchor_tag = self.text_buffer.create_tag(
+            "tag-anchor",
+            underline=Pango.Underline.LOW,
+            background_rgba=Gdk.RGBA(0.35, 0.55, 0.85, 0.22),
+        )
+        self._match_tag = self.text_buffer.create_tag(
+            "search-match",
+            background_rgba=Gdk.RGBA(0.95, 0.75, 0.20, 0.45),
+        )
+        self._anchor_marks: list[Gtk.TextMark] = []
         self.text_buffer.connect("changed", self._on_text_buffer_changed)
         # Shift the tracked block offsets as the user edits the text; they
         # never emit text-changed themselves (the debounced changed path
@@ -177,6 +330,11 @@ class EditorPanel(Gtk.Box):
         self.margin_r_spin.connect("value-changed", self._on_position_changed)
         self.margin_v_spin.connect("value-changed", self._on_position_changed)
 
+        # ASS metadata fields (layer, actor, effect).
+        self.layer_spin.connect("notify::value", self._on_metadata_changed)
+        self.actor_row.connect("notify::text", self._on_metadata_changed)
+        self.effect_row.connect("notify::text", self._on_metadata_changed)
+
         # Initially disabled
         self.set_sensitive(False)
 
@@ -217,6 +375,12 @@ class EditorPanel(Gtk.Box):
         spin.set_numeric(True)
         spin.set_width_chars(5)
 
+    def set_quality_settings(self, settings: QualitySettings, *, highlight_live: bool = True):
+        """Update quality thresholds used to highlight readability_row."""
+        self._quality_settings = settings or QualitySettings()
+        self._highlight_quality_live = bool(highlight_live)
+        self._update_readability()
+
     def set_document_context(self, fmt: SubtitleFormat, style_names: list[str]):
         """Provide document format and styles for style dropdown."""
         self._format = fmt
@@ -225,8 +389,19 @@ class EditorPanel(Gtk.Box):
         # Update style dropdown
         self.style_model.splice(0, self.style_model.get_n_items(), self._styles)
         is_ass = fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+        is_srt_vtt = fmt in (SubtitleFormat.SRT, SubtitleFormat.VTT)
         self.style_row.set_visible(is_ass)
         self.position_group.set_visible(is_ass)
+        self.metadata_group.set_visible(is_ass)
+        self.srt_format_bar.set_visible(is_srt_vtt)
+
+        # 10 ms millisecond step for ASS/SSA (centisecond format), 1 ms for SRT/VTT.
+        step = 10 if is_ass else 1
+        page = 100 if is_ass else 10
+        for spin in (self.start_milli, self.end_milli):
+            adj = spin.get_adjustment()
+            adj.set_step_increment(step)
+            adj.set_page_increment(page)
 
         # Context menu: append Add Formatting Here only where tags exist.
         self._inline_menu.remove_all()
@@ -237,29 +412,40 @@ class EditorPanel(Gtk.Box):
         """Set the current entry to edit."""
         self.flush_pending_changes()
 
+        self._multi_positions = []
         self.current_entry = entry
         self.current_position = position
         self._updating = True
 
-        # Update style (ASS/SSA)
-        if self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+        self.text_view.set_sensitive(True)
+        self.text_expander.set_sensitive(True)
+        self.text_expander.set_subtitle(_("Edit the subtitle text"))
+        self.timing_group.set_sensitive(True)
+
+        # Update style, margins, and ASS metadata (ASS/SSA)
+        is_ass = self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+        if is_ass:
             try:
                 idx = self._styles.index(entry.style or "Default")
             except ValueError:
                 idx = 0
             self.style_row.set_selected(idx)
-            
+
             # Update position margins
             self.margin_l_spin.set_value(getattr(entry, 'margin_l', 0))
             self.margin_r_spin.set_value(getattr(entry, 'margin_r', 0))
             self.margin_v_spin.set_value(getattr(entry, 'margin_v', 0))
+
+            # Update ASS metadata
+            self.layer_spin.set_value(getattr(entry, 'layer', 0))
+            self.actor_row.set_text(getattr(entry, 'actor', '') or '')
+            self.effect_row.set_text(getattr(entry, 'effect', '') or '')
 
         # Update text. For ASS/SSA every {...} block is edited through the
         # Formatting rows: the block at offset 0 (if any) through the
         # leading rows, every other block — line-start or mid-line —
         # through its own "Line N tags" group, so the buffer holds clean
         # text only.
-        is_ass = self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
         if is_ass:
             self._load_tagged_text(entry.text)
         else:
@@ -267,7 +453,11 @@ class EditorPanel(Gtk.Box):
             self.text_buffer.set_text(entry.text)
             self.tag_editor.load_body(None)
             self._leading_row_count = 0
+            self._refresh_anchor_highlights()
         self.formatting_expander.set_visible(is_ass)
+        self.srt_format_bar.set_visible(
+            self._format in (SubtitleFormat.SRT, SubtitleFormat.VTT)
+        )
         self._update_formatting_subtitle()
 
         # Update start time
@@ -288,12 +478,14 @@ class EditorPanel(Gtk.Box):
         self._updating = False
         self.set_sensitive(True)
 
-    def clear(self):
-        """Clear the editor."""
-        # A cleared editor can belong to a document that was just replaced.
-        # Cancel all old sources; callers flush before replacing a document.
-        self._cancel_pending_changes()
+    def set_multi_entries(self, entries: list[SubtitleEntry], positions: list[int]):
+        """Enter multi-cue edit mode: ASS style/metadata/margins remain editable."""
+        self.flush_pending_changes()
+        if not entries or len(positions) <= 1:
+            self.clear()
+            return
 
+        self._multi_positions = list(positions)
         self.current_entry = None
         self.current_position = -1
         self._updating = True
@@ -302,6 +494,58 @@ class EditorPanel(Gtk.Box):
         self.tag_editor.load_body(None)
         self._leading_row_count = 0
         self._clear_tag_groups()
+        self._refresh_anchor_highlights()
+
+        self.text_view.set_sensitive(False)
+        self.text_expander.set_sensitive(False)
+        self.text_expander.set_subtitle(_("%d subtitles selected") % len(positions))
+        self.formatting_expander.set_visible(False)
+        self.srt_format_bar.set_visible(False)
+        self.timing_group.set_sensitive(False)
+        self.readability_row.remove_css_class("warning")
+        self.readability_row.remove_css_class("error")
+        self.readability_row.set_subtitle(_("%d subtitles selected") % len(positions))
+
+        is_ass = self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+        if is_ass:
+            first = entries[0]
+            try:
+                idx = self._styles.index(first.style or "Default")
+            except ValueError:
+                idx = 0
+            self.style_row.set_selected(idx)
+            self.margin_l_spin.set_value(getattr(first, 'margin_l', 0))
+            self.margin_r_spin.set_value(getattr(first, 'margin_r', 0))
+            self.margin_v_spin.set_value(getattr(first, 'margin_v', 0))
+            self.layer_spin.set_value(getattr(first, 'layer', 0))
+            self.actor_row.set_text(getattr(first, 'actor', '') or '')
+            self.effect_row.set_text(getattr(first, 'effect', '') or '')
+
+        self._updating = False
+        self.set_sensitive(is_ass)
+
+    def clear(self):
+        """Clear the editor."""
+        # A cleared editor can belong to a document that was just replaced.
+        # Cancel all old sources; callers flush before replacing a document.
+        self._cancel_pending_changes()
+
+        self.current_entry = None
+        self.current_position = -1
+        self._multi_positions = []
+        self._updating = True
+
+        self.text_view.set_sensitive(True)
+        self.text_expander.set_sensitive(True)
+        self.text_expander.set_subtitle(_("Edit the subtitle text"))
+        self.timing_group.set_sensitive(True)
+
+        self.text_buffer.set_text("")
+        self.tag_editor.load_body(None)
+        self._leading_row_count = 0
+        self._clear_tag_groups()
+        self._refresh_anchor_highlights()
+        self.clear_match_highlight()
 
         for spin in [
             self.start_hour,
@@ -315,13 +559,22 @@ class EditorPanel(Gtk.Box):
         ]:
             spin.set_value(0)
 
+        self.margin_l_spin.set_value(0)
+        self.margin_r_spin.set_value(0)
+        self.margin_v_spin.set_value(0)
+        self.layer_spin.set_value(0)
+        self.actor_row.set_text("")
+        self.effect_row.set_text("")
+
         self._updating = False
+        self.readability_row.remove_css_class("warning")
+        self.readability_row.remove_css_class("error")
         self.readability_row.set_subtitle(_("No subtitle selected"))
         self.set_sensitive(False)
 
     def _cancel_pending_changes(self):
         for timer_attr in ("_text_change_timeout_id", "_timing_changed_id",
-                           "_position_changed_id"):
+                           "_position_changed_id", "_metadata_changed_id"):
             source_id = getattr(self, timer_attr)
             if source_id is not None:
                 GLib.source_remove(source_id)
@@ -329,6 +582,7 @@ class EditorPanel(Gtk.Box):
         self._pending_text = None
         self._pending_timing_values = None
         self._pending_position_values = None
+        self._pending_metadata_values = None
 
     def flush_pending_changes(self):
         """Commit debounced edits before a command, save, or entry switch.
@@ -337,10 +591,18 @@ class EditorPanel(Gtk.Box):
         signal handler may change selection or refresh this editor.
         """
         position = self.current_position
+        multi_positions = list(self._multi_positions)
         text = self._pending_text
         timing = self._pending_timing_values
         margins = self._pending_position_values
+        metadata = self._pending_metadata_values
         self._cancel_pending_changes()
+        if multi_positions:
+            if margins is not None:
+                self.emit("multi-position-changed", multi_positions, *margins)
+            if metadata is not None:
+                self.emit("multi-metadata-changed", multi_positions, *metadata)
+            return
         if position < 0:
             return
         if text is not None:
@@ -349,6 +611,8 @@ class EditorPanel(Gtk.Box):
             self.emit("timing-changed", position, *timing)
         if margins is not None:
             self.emit("position-changed", position, *margins)
+        if metadata is not None:
+            self.emit("entry-metadata-changed", position, *metadata)
 
     def get_split_offset(self) -> int:
         """Text cursor offset (clean text for ASS/SSA, source text for SRT)."""
@@ -359,14 +623,18 @@ class EditorPanel(Gtk.Box):
         self.text_view.grab_focus()
 
     def _on_style_selected(self, *args):
-        if self._updating or self.current_position < 0:
+        if self._updating:
             return
         if self._format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             return
-
         idx = int(self.style_row.get_selected())
-        if 0 <= idx < len(self._styles):
-            self.emit("style-changed", self.current_position, self._styles[idx])
+        if not (0 <= idx < len(self._styles)):
+            return
+        style_name = self._styles[idx]
+        if self._multi_positions:
+            self.emit("multi-style-changed", list(self._multi_positions), style_name)
+        elif self.current_position >= 0:
+            self.emit("style-changed", self.current_position, style_name)
 
     def _update_duration(self):
         """Update the duration display and time subtitles."""
@@ -411,12 +679,122 @@ class EditorPanel(Gtk.Box):
                   + self.end_minute.get_value_as_int() * 60000
                   + self.end_second.get_value_as_int() * 1000
                   + self.end_milli.get_value_as_int())
-        metrics = text_metrics(self._compose_text(), end_ms - start_ms, self._format)
+        duration_ms = end_ms - start_ms
+        metrics = text_metrics(self._compose_text(), duration_ms, self._format)
         speed = (_("%.1f characters/s") % metrics.cps if metrics.cps is not None
                  else _("Reading speed unavailable"))
         lengths = ", ".join(str(n) for n in metrics.line_lengths)
         self.readability_row.set_subtitle(
-            _("%s · Characters per line: %s") % (speed, lengths))
+            _("%(speed)s · Characters per line: %(lengths)s")
+            % {"speed": speed, "lengths": lengths})
+
+        self.readability_row.remove_css_class("warning")
+        self.readability_row.remove_css_class("error")
+        if self._highlight_quality_live:
+            qs = self._quality_settings
+            if duration_ms <= 0 or metrics.character_count == 0:
+                self.readability_row.add_css_class("error")
+            elif (
+                (metrics.cps is not None and metrics.cps > qs.max_cps)
+                or metrics.longest_line > qs.max_chars_per_line
+                or metrics.line_count > qs.max_lines
+                or duration_ms < qs.min_duration_ms
+                or duration_ms > qs.max_duration_ms
+            ):
+                self.readability_row.add_css_class("warning")
+
+    def highlight_match(self, start: int, end: int):
+        """Highlight a Find & Replace match span in the clean text buffer."""
+        self.clear_match_highlight()
+        char_count = self.text_buffer.get_char_count()
+        s = max(0, min(int(start), char_count))
+        e = max(s, min(int(end), char_count))
+        if e > s:
+            it_s = self.text_buffer.get_iter_at_offset(s)
+            it_e = self.text_buffer.get_iter_at_offset(e)
+            self.text_buffer.apply_tag(self._match_tag, it_s, it_e)
+            self.text_buffer.select_range(it_s, it_e)
+            self.text_view.scroll_to_iter(it_s, 0.15, False, 0.0, 0.5)
+
+    def clear_match_highlight(self):
+        """Remove any Find & Replace match highlight from the text buffer."""
+        start_it, end_it = self.text_buffer.get_bounds()
+        self.text_buffer.remove_tag(self._match_tag, start_it, end_it)
+
+    def _refresh_anchor_highlights(self):
+        """Mark mid-line ASS override block offsets using non-mutating TextTag + TextMark."""
+        start_it, end_it = self.text_buffer.get_bounds()
+        self.text_buffer.remove_tag(self._anchor_tag, start_it, end_it)
+        for mark in self._anchor_marks:
+            if not mark.get_deleted():
+                self.text_buffer.delete_mark(mark)
+        self._anchor_marks = []
+        if not self._tag_groups:
+            return
+        char_count = self.text_buffer.get_char_count()
+        for group in self._tag_groups:
+            if group.editor.get_block() is None:
+                continue
+            off = max(0, min(group.offset, char_count))
+            it = self.text_buffer.get_iter_at_offset(off)
+            self._anchor_marks.append(self.text_buffer.create_mark(None, it, True))
+            if off < char_count:
+                self.text_buffer.apply_tag(
+                    self._anchor_tag, it, self.text_buffer.get_iter_at_offset(off + 1)
+                )
+            elif off > 0:
+                self.text_buffer.apply_tag(
+                    self._anchor_tag, self.text_buffer.get_iter_at_offset(off - 1), it
+                )
+
+    @Gtk.Template.Callback()
+    def on_srt_bold(self, _button):
+        self._wrap_srt_tag("<b>", "</b>")
+
+    @Gtk.Template.Callback()
+    def on_srt_italic(self, _button):
+        self._wrap_srt_tag("<i>", "</i>")
+
+    @Gtk.Template.Callback()
+    def on_srt_underline(self, _button):
+        self._wrap_srt_tag("<u>", "</u>")
+
+    @Gtk.Template.Callback()
+    def on_srt_color(self, _button):
+        dialog = Gtk.ColorDialog(with_alpha=False)
+        parent = self.get_root()
+
+        def on_chosen(dlg, result):
+            try:
+                rgba = dlg.choose_rgba_finish(result)
+            except Exception:
+                return
+            r = max(0, min(255, int(round(rgba.red * 255))))
+            g = max(0, min(255, int(round(rgba.green * 255))))
+            b = max(0, min(255, int(round(rgba.blue * 255))))
+            self._wrap_srt_tag(f'<font color="#{r:02X}{g:02X}{b:02X}">', "</font>")
+
+        dialog.choose_rgba(parent if isinstance(parent, Gtk.Window) else None, None, None, on_chosen)
+
+    def _wrap_srt_tag(self, open_tag: str, close_tag: str):
+        """Wrap selected text (or insert tag pair at cursor) for SRT/VTT."""
+        if self._format not in (SubtitleFormat.SRT, SubtitleFormat.VTT):
+            return
+        buf = self.text_buffer
+        if buf.get_has_selection():
+            s_it, e_it = buf.get_selection_bounds()
+            selected = buf.get_text(s_it, e_it, False)
+            buf.begin_user_action()
+            buf.delete(s_it, e_it)
+            buf.insert(s_it, f"{open_tag}{selected}{close_tag}")
+            buf.end_user_action()
+        else:
+            ins = buf.get_iter_at_mark(buf.get_insert())
+            offset = ins.get_offset()
+            buf.begin_user_action()
+            buf.insert(ins, f"{open_tag}{close_tag}")
+            buf.end_user_action()
+            buf.place_cursor(buf.get_iter_at_offset(offset + len(open_tag)))
 
     def _on_text_buffer_changed(self, text_buffer):
         """Handle text buffer changes with debouncing."""
@@ -428,6 +806,7 @@ class EditorPanel(Gtk.Box):
         # runs after insert/delete complete, unlike the hook-style
         # insert-text/delete-range handlers that only shift offsets.
         self._refresh_tag_group_headers()
+        self._refresh_anchor_highlights()
         self._queue_text_change()
 
     def _load_tagged_text(self, text: str):
@@ -455,6 +834,7 @@ class EditorPanel(Gtk.Box):
         for offset, body in group_anchors:
             self._insert_tag_group(offset, body)
         self._refresh_tag_group_headers()
+        self._refresh_anchor_highlights()
 
     def _refresh_tag_group_headers(self):
         """Recompute each line group's header from the current buffer text.
@@ -603,6 +983,7 @@ class EditorPanel(Gtk.Box):
         for group in list(self._tag_groups):
             if group.editor.get_block() is None:
                 self._prune_tag_group(group)
+        self._refresh_anchor_highlights()
         self._update_formatting_subtitle()
         self._queue_text_change()
 
@@ -657,13 +1038,17 @@ class EditorPanel(Gtk.Box):
     def _open_inline_tag_editor(self, offset: int):
         """Open the dialog adding a formatting block at ``offset``.
 
-        The new block's rows appear in the Formatting section right away
-        (the target from _inline_add_target) and every dialog change is
-        mirrored into them and the composed text live, through the normal
-        debounced text-changed path (so undo keeps working). Closing
-        without having added a tag drops them again.
+        When text is selected starting at ``offset``, offers span-wrapping mode
+        inserting matching closing/reset tags at selection end.
         """
+        selection_end = None
+        if self.text_buffer.get_has_selection():
+            sel_start, sel_end = self.text_buffer.get_selection_bounds()
+            if sel_start.get_offset() == offset and sel_end.get_offset() > offset:
+                selection_end = sel_end.get_offset()
+
         target_group = self._inline_add_target(offset)
+        closing_group_box: list[_TagGroup | None] = [None]
 
         dialog = Adw.Dialog(title=_("Add Formatting"))
         dialog.set_content_width(420)
@@ -685,6 +1070,18 @@ class EditorPanel(Gtk.Box):
 
         editor_group = Adw.PreferencesGroup()
         page = Adw.PreferencesPage()
+
+        wrap_switch = None
+        if selection_end is not None:
+            wrap_group = Adw.PreferencesGroup()
+            wrap_switch = Adw.SwitchRow(
+                title=_("Wrap selection"),
+                subtitle=_("Insert closing/reset tag at end of selection"),
+                active=True,
+            )
+            wrap_group.add(wrap_switch)
+            page.add(wrap_group)
+
         page.add(editor_group)
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
@@ -693,10 +1090,49 @@ class EditorPanel(Gtk.Box):
 
         editor = TagEditorRows(editor_group)
         editor.setup_add_button(add_button)
-        editor.connect(
-            'changed', lambda *_: self._sync_inline_add(editor, target_group))
-        dialog.connect(
-            'closed', lambda *_: self._finish_inline_add(editor, target_group))
+
+        def sync_all(*_args):
+            self._sync_inline_add(editor, target_group)
+            if selection_end is not None and wrap_switch is not None:
+                block = editor.get_block()
+                close_body = (
+                    _closing_tags_body(block[1:-1])
+                    if (block and wrap_switch.get_active())
+                    else ''
+                )
+                cg = closing_group_box[0]
+                if close_body:
+                    if cg is None:
+                        closing_group_box[0] = self._insert_tag_group(
+                            selection_end, close_body
+                        )
+                    else:
+                        cg.editor.load_body(close_body)
+                elif cg is not None:
+                    self._prune_tag_group(cg)
+                    closing_group_box[0] = None
+                self._refresh_anchor_highlights()
+                self._update_formatting_subtitle()
+                self._queue_text_change()
+
+        def finish_all(*_args):
+            self._finish_inline_add(editor, target_group)
+            cg = closing_group_box[0]
+            if cg is not None and (
+                editor.get_block() is None
+                or cg.editor.get_block() is None
+                or (wrap_switch is not None and not wrap_switch.get_active())
+            ):
+                self._prune_tag_group(cg)
+                closing_group_box[0] = None
+                self._refresh_anchor_highlights()
+                self._update_formatting_subtitle()
+                self._queue_text_change()
+
+        editor.connect('changed', sync_all)
+        if wrap_switch is not None:
+            wrap_switch.connect('notify::active', sync_all)
+        dialog.connect('closed', finish_all)
         dialog.present(self.get_root() or self)
 
     def _sync_inline_add(self, editor: TagEditorRows, target_group):
@@ -713,6 +1149,7 @@ class EditorPanel(Gtk.Box):
             self._on_tag_editor_changed()
         else:
             self._update_formatting_subtitle()
+        self._refresh_anchor_highlights()
         self._queue_text_change()
 
     def _finish_inline_add(self, editor: TagEditorRows, target_group):
@@ -728,6 +1165,7 @@ class EditorPanel(Gtk.Box):
             self._leading_row_count = 0
         else:
             self._prune_tag_group(target_group)
+        self._refresh_anchor_highlights()
         self._update_formatting_subtitle()
         self._queue_text_change()
 
@@ -764,6 +1202,7 @@ class EditorPanel(Gtk.Box):
         self._tag_groups.insert(index, group)
         self._reorder_tag_group_headers()
         self._refresh_tag_group_headers()
+        self._refresh_anchor_highlights()
         self._update_formatting_subtitle()
         # Queue so a group created by the add-formatting dialog recomposes
         # (and cancels any stale pending) as soon as it gains tags; at
@@ -777,6 +1216,7 @@ class EditorPanel(Gtk.Box):
             self.formatting_expander.remove(group.header)
         if group in self._tag_groups:
             self._tag_groups.remove(group)
+        self._refresh_anchor_highlights()
 
     def _reorder_tag_group_headers(self):
         """Re-append every group header in offset order, after other rows.
@@ -816,19 +1256,25 @@ class EditorPanel(Gtk.Box):
         if self._timing_changed_id is not None:
             GLib.source_remove(self._timing_changed_id)
 
+        start_ms = self.start_milli.get_value_as_int()
+        end_ms = self.end_milli.get_value_as_int()
+        if self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+            start_ms = min(990, int(round(start_ms / 10.0)) * 10)
+            end_ms = min(990, int(round(end_ms / 10.0)) * 10)
+
         # Create TimeCode objects
         start_time = TimeCode(
             hours=self.start_hour.get_value_as_int(),
             minutes=self.start_minute.get_value_as_int(),
             seconds=self.start_second.get_value_as_int(),
-            milliseconds=self.start_milli.get_value_as_int(),
+            milliseconds=start_ms,
         )
 
         end_time = TimeCode(
             hours=self.end_hour.get_value_as_int(),
             minutes=self.end_minute.get_value_as_int(),
             seconds=self.end_second.get_value_as_int(),
-            milliseconds=self.end_milli.get_value_as_int(),
+            milliseconds=end_ms,
         )
 
         # Store the pending values
@@ -851,7 +1297,7 @@ class EditorPanel(Gtk.Box):
 
     def _on_position_changed(self, spin_button):
         """Handle position margin changes with debouncing."""
-        if self._updating or self.current_position < 0:
+        if self._updating or (self.current_position < 0 and not self._multi_positions):
             return
         if self._format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             return
@@ -873,17 +1319,67 @@ class EditorPanel(Gtk.Box):
         )
 
     def _emit_position_changed(self):
-        """Emit position-changed signal after debounce delay."""
-        if self._pending_position_values is not None and self.current_position >= 0:
+        """Emit position-changed (or multi-position-changed) signal after debounce delay."""
+        if self._pending_position_values is not None:
             margin_l, margin_r, margin_v = self._pending_position_values
-            self.emit(
-                "position-changed",
-                self.current_position,
-                margin_l,
-                margin_r,
-                margin_v,
-            )
+            if self._multi_positions:
+                self.emit(
+                    "multi-position-changed",
+                    list(self._multi_positions),
+                    margin_l,
+                    margin_r,
+                    margin_v,
+                )
+            elif self.current_position >= 0:
+                self.emit(
+                    "position-changed",
+                    self.current_position,
+                    margin_l,
+                    margin_r,
+                    margin_v,
+                )
             self._pending_position_values = None
 
         self._position_changed_id = None
         return False  # Don't repeat the timeout
+
+    def _on_metadata_changed(self, *_args):
+        """Handle ASS layer/actor/effect changes with debouncing."""
+        if self._updating or (self.current_position < 0 and not self._multi_positions):
+            return
+        if self._format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+            return
+
+        if self._metadata_changed_id is not None:
+            GLib.source_remove(self._metadata_changed_id)
+
+        layer = int(round(self.layer_spin.get_value()))
+        actor = self.actor_row.get_text()
+        effect = self.effect_row.get_text()
+        self._pending_metadata_values = (layer, actor, effect)
+        self._metadata_changed_id = GLib.timeout_add(300, self._emit_metadata_changed)
+
+    def _emit_metadata_changed(self):
+        """Emit entry-metadata-changed (or multi-metadata-changed) after debounce."""
+        if self._pending_metadata_values is not None:
+            layer, actor, effect = self._pending_metadata_values
+            if self._multi_positions:
+                self.emit(
+                    "multi-metadata-changed",
+                    list(self._multi_positions),
+                    layer,
+                    actor,
+                    effect,
+                )
+            elif self.current_position >= 0:
+                self.emit(
+                    "entry-metadata-changed",
+                    self.current_position,
+                    layer,
+                    actor,
+                    effect,
+                )
+            self._pending_metadata_values = None
+
+        self._metadata_changed_id = None
+        return False

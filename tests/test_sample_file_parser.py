@@ -11,11 +11,15 @@ class TestSampleFileParse:
     @pytest.mark.parser
     @pytest.mark.integration
     def test_parse_sample_file(self, sample_ass_file_content):
-        """Test parsing the complete sample ASS file."""
+        """Test parsing the complete sample ASS file (Dialogue + Comment entries)."""
         doc = ASSParser.parse(sample_ass_file_content)
 
         assert doc.format == SubtitleFormat.ASS
-        assert len(doc.entries) == 120
+        dialogues = [e for e in doc.entries if not e.is_comment]
+        comments = [e for e in doc.entries if e.is_comment]
+        assert len(dialogues) == 120
+        assert len(comments) == 13
+        assert len(doc.entries) == 133
         assert len(doc.styles) == 4
         assert doc.modified is False
 
@@ -66,10 +70,12 @@ class TestSampleFileParse:
     @pytest.mark.parser
     @pytest.mark.integration
     def test_parse_aegisub_extradata(self, sample_ass_file_content):
-        """Verify [Aegisub Extradata] is handled gracefully (not stored)."""
+        """Verify [Aegisub Extradata] is preserved in doc.extra_sections."""
         doc = ASSParser.parse(sample_ass_file_content)
         assert doc is not None
         assert not hasattr(doc, 'aegisub_extradata')
+        assert "[Aegisub Extradata]" in doc.extra_sections
+        assert len(doc.extra_sections["[Aegisub Extradata]"]) == 4
 
     @pytest.mark.parser
     @pytest.mark.integration
@@ -123,9 +129,9 @@ class TestSampleFileParse:
     def test_parse_first_entry(self, sample_ass_file_content):
         """Verify the first Dialogue entry is parsed correctly."""
         doc = ASSParser.parse(sample_ass_file_content)
-        entry = doc.entries[0]
+        dialogues = [e for e in doc.entries if not e.is_comment]
+        entry = dialogues[0]
 
-        assert entry.index == 1
         assert entry.start_time.total_milliseconds == 0
         assert entry.end_time.total_milliseconds == 2000
         assert entry.text == "Line 1 - Default style."
@@ -136,9 +142,9 @@ class TestSampleFileParse:
     def test_parse_last_entry(self, sample_ass_file_content):
         """Verify the last Dialogue entry is parsed correctly."""
         doc = ASSParser.parse(sample_ass_file_content)
-        entry = doc.entries[-1]
+        dialogues = [e for e in doc.entries if not e.is_comment]
+        entry = dialogues[-1]
 
-        assert entry.index == 120
         assert entry.start_time.total_milliseconds == 258000
         assert entry.end_time.total_milliseconds == 260000
 
@@ -172,9 +178,14 @@ class TestSampleFileParse:
 
     @pytest.mark.parser
     @pytest.mark.integration
-    def test_comment_entries_not_in_doc_entries(self, sample_ass_file_content):
-        """Verify Comment lines are excluded from doc.entries."""
+    def test_comment_entries_preserved_with_is_comment(self, sample_ass_file_content):
+        """Verify Comment lines are preserved in doc.entries with is_comment=True."""
         doc = ASSParser.parse(sample_ass_file_content)
+        comments = [e for e in doc.entries if e.is_comment]
+        assert len(comments) == 13
+        assert comments[0].text == "=== Start of test file ==="
+        assert comments[-1].text == "=== End of test file ==="
         for entry in doc.entries:
-            assert "===" not in entry.text
-            assert "Block" not in entry.text
+            if not entry.is_comment:
+                assert "===" not in entry.text
+                assert "Block" not in entry.text

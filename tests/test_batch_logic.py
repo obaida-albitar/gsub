@@ -8,13 +8,19 @@ from gsub.batch_logic import (
     apply_font_size,
     apply_resolution,
     apply_style_properties,
+    assign_entry_style,
+    batch_format_label,
     collect_style_font_sizes,
     common_resolution,
+    compatible_batch_formats,
     compute_shared_styles,
+    convert_document_format,
+    count_clamped_entries,
     expand_output_name,
     expand_output_names,
+    replace_extension_for_format,
 )
-from gsub.models import ASSStyle, SubtitleDocument, SubtitleFormat
+from gsub.models import ASSStyle, SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
 
 
 def _ass_doc(styles, playres=None):
@@ -274,3 +280,48 @@ def test_expand_output_names_empty_keeps_originals():
 def test_expand_output_names_sanitizes_base_name():
     names = expand_output_names("a/b", ["ep01.srt"])
     assert names == ["a_b01.srt"]
+
+
+def test_combined_ass_ssa_helpers_and_conversion():
+    ass = _ass_doc([("Default", 20)])
+    ssa = SubtitleDocument(format=SubtitleFormat.SSA, styles=[ASSStyle(name="Default", fontsize=22)])
+    srt = _srt_doc()
+    assert compatible_batch_formats(SubtitleFormat.ASS, SubtitleFormat.SSA) is True
+    assert compatible_batch_formats(SubtitleFormat.ASS, SubtitleFormat.SRT) is False
+    assert batch_format_label([ass, ssa]) == "ASS/SSA"
+    assert batch_format_label([ass]) == "ASS"
+    assert batch_format_label([srt]) == "SRT"
+
+    ass.entries = [
+        SubtitleEntry(1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "Hi", style="Default"),
+        SubtitleEntry(2, TimeCode(0, 0, 0, 200), TimeCode(0, 0, 1, 0), "Two", style="Other"),
+    ]
+    assert assign_entry_style(ass, "Title") is True
+    assert all(e.style == "Title" for e in ass.entries)
+    assert count_clamped_entries(ass, -500) == 1
+    converted = convert_document_format(ass, SubtitleFormat.SRT)
+    assert converted.format == SubtitleFormat.SRT
+    assert len(converted.entries) == 2
+
+
+def test_replace_extension_for_format_and_expand_output_names_with_formats():
+    assert replace_extension_for_format("/tmp/ep01.ass", SubtitleFormat.SRT) == "/tmp/ep01.srt"
+    assert replace_extension_for_format("/tmp/ep01.srt", SubtitleFormat.ASS) == "/tmp/ep01.ass"
+    assert replace_extension_for_format("/tmp/ep01.ass", SubtitleFormat.SSA) == "/tmp/ep01.ssa"
+    assert replace_extension_for_format("/tmp/ep01.srt", SubtitleFormat.VTT) == "/tmp/ep01.vtt"
+    assert replace_extension_for_format("ep01", SubtitleFormat.VTT) == "ep01.vtt"
+    assert replace_extension_for_format(None, SubtitleFormat.SRT) is None
+
+    fmts = [SubtitleFormat.SRT, SubtitleFormat.VTT]
+    assert expand_output_names("", ["ep01.ass", "ep02.ass"], formats=fmts) == [
+        "ep01.srt",
+        "ep02.vtt",
+    ]
+    assert expand_output_names("{name}_conv", ["ep01.ass", "ep02.ass"], formats=fmts) == [
+        "ep01_conv.srt",
+        "ep02_conv.vtt",
+    ]
+    assert expand_output_names("show ", ["ep01.ass", "ep02.ass"], formats=fmts) == [
+        "show 01.srt",
+        "show 02.vtt",
+    ]

@@ -7,7 +7,9 @@ from gi.repository import Adw, GLib
 
 from gsub.logger import get_logger
 from gsub.recovery import RecoveredBatch, RecoveryStore, atomic_write_text
+from gsub.resources import get_translator
 
+_ = get_translator()
 logger = get_logger(__name__)
 
 _HEAVY_RECOVERY_THRESHOLD = 5000
@@ -42,8 +44,21 @@ class SaveWorkflowMixin:
         self._last_autosave_token = None
         self._save_dialog_pending = False
         self.batch_file_list.confirm_removal = self._request_batch_removal
-        self._recovery_timer = GLib.timeout_add_seconds(10, self._autosave_recovery)
+        self._recovery_timer = None
+        self._update_recovery_timer()
         GLib.idle_add(self._offer_recovery)
+
+    def _update_recovery_timer(self):
+        """Start, restart, or stop the periodic autosave recovery timer from preferences."""
+        timer = getattr(self, "_recovery_timer", None)
+        if timer is not None:
+            GLib.source_remove(timer)
+            self._recovery_timer = None
+        prefs = getattr(self, "_preferences", None)
+        enabled = getattr(prefs, "autosave_recovery_enabled", True) if prefs is not None else True
+        interval = max(2, int(getattr(prefs, "autosave_interval_seconds", 10))) if prefs is not None else 10
+        if enabled:
+            self._recovery_timer = GLib.timeout_add_seconds(interval, self._autosave_recovery)
 
     def _dirty_batch_items(self):
         return [item for item in self.batch_file_list.get_all_files()
@@ -61,15 +76,15 @@ class SaveWorkflowMixin:
             return True
         self._snapshot_recovery()
         self._save_guard_active = True
-        names = ([os.path.basename(self.current_file) if self.current_file else "Untitled"]
+        names = ([os.path.basename(self.current_file) if self.current_file else _("Untitled")]
                  if dirty_editor else []) + [item.filename for item in dirty_batch]
-        body = "Save changes before continuing?\n" + "\n".join(names[:8])
+        body = _("Save changes before continuing?\n") + "\n".join(names[:8])
         if len(names) > 8:
-            body += f"\n…and {len(names) - 8} more files"
-        dialog = Adw.MessageDialog.new(self, "Unsaved Changes", body)
-        dialog.add_response("save", "Save All" if len(names) > 1 else "Save")
-        dialog.add_response("discard", "Discard")
-        dialog.add_response("cancel", "Cancel")
+            body += "\n" + _("…and %d more files") % (len(names) - 8)
+        dialog = Adw.MessageDialog.new(self, _("Unsaved Changes"), body)
+        dialog.add_response("save", _("Save All") if len(names) > 1 else _("Save"))
+        dialog.add_response("discard", _("Discard"))
+        dialog.add_response("cancel", _("Cancel"))
         dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("save")
@@ -90,7 +105,7 @@ class SaveWorkflowMixin:
                      for item in self._dirty_batch_items()] if include_batch else []
             if document is not None:
                 document.modified = False
-            for item, _, _ in batch:
+            for item, _item_mod, _doc_mod in batch:
                 item.modified = item.document.modified = False
             self._save_guard_active = False
             result = continuation()
@@ -115,7 +130,7 @@ class SaveWorkflowMixin:
                 self._batch_save_plan(self._dirty_batch_items(), self.document)
             except (OSError, ValueError, TypeError) as error:
                 self._save_guard_active = False
-                self._show_error(f"Cannot save all changes: {error}")
+                self._show_error(_("Cannot save all changes: %s") % error)
                 return
 
         def after_editor(saved):
@@ -144,11 +159,14 @@ class SaveWorkflowMixin:
             return
         self._snapshot_recovery()
         self._save_guard_active = True
-        dialog = Adw.MessageDialog.new(self, "Unsaved Changes",
-            f"Save changes to {len(dirty)} file(s) before removing them?")
-        dialog.add_response("save", "Save")
-        dialog.add_response("discard", "Discard")
-        dialog.add_response("cancel", "Cancel")
+        dialog = Adw.MessageDialog.new(
+            self,
+            _("Unsaved Changes"),
+            _("Save changes to %d file(s) before removing them?") % len(dirty),
+        )
+        dialog.add_response("save", _("Save"))
+        dialog.add_response("discard", _("Discard"))
+        dialog.add_response("cancel", _("Cancel"))
         dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("save")
@@ -165,7 +183,7 @@ class SaveWorkflowMixin:
         self._save_guard_dialog = dialog
         dialog.present()
 
-    def _batch_save_plan(self, items, protected_document=None):
+    def _batch_save_plan(self, items, protected_document=None, target_paths=None):
         """Reject different unsaved versions targeting the same physical file."""
         targets = {}
         if protected_document is None and self.document is not None and self.document.modified:
@@ -177,11 +195,13 @@ class SaveWorkflowMixin:
                 targets[os.path.realpath(path)] = self._batch_content(protected_document)
         plan = []
         for item in items:
-            path, content = os.path.realpath(item.file_path), self._batch_content(item.document)
+            raw_path = (target_paths.get(id(item)) if target_paths else None) or item.file_path
+            path, content = os.path.realpath(raw_path), self._batch_content(item.document)
             if path in targets and targets[path] != content:
                 raise ValueError(
-                    f"Different unsaved versions target {os.path.basename(item.file_path)}. "
-                    "Use Save As to give one version a different destination, then try again.")
+                    _("Different unsaved versions target %s. "
+                      "Use Save As to give one version a different destination, then try again.")
+                    % os.path.basename(raw_path))
             targets[path] = content
             plan.append((item, content))
         return plan
@@ -190,7 +210,7 @@ class SaveWorkflowMixin:
         try:
             plan = self._batch_save_plan(items, protected_document)
         except (OSError, ValueError, TypeError) as error:
-            self._show_error(f"Cannot save batch changes: {error}")
+            self._show_error(_("Cannot save batch changes: %s") % error)
             return False
         success = True
         saved = 0
@@ -201,11 +221,18 @@ class SaveWorkflowMixin:
                 self._batch_saved_content[id(item)] = content
                 saved += 1
             except Exception as error:
-                self._show_error(f"Error saving {item.filename}: {error}")
+                self._show_error(_("Error saving %(name)s: %(error)s") % {
+                    "name": item.filename, "error": error})
                 success = False
         if saved:
-            self._show_toast(f"Saved {saved} file{'s' if saved != 1 else ''}")
+            self._show_toast(
+                _("Saved %d file") % saved if saved == 1 else _("Saved %d files") % saved
+            )
         self._update_batch_status()
+        if hasattr(self, "_update_batch_action_buttons"):
+            self._update_batch_action_buttons()
+        if hasattr(self, "_update_undo_redo_buttons"):
+            self._update_undo_redo_buttons()
         self._mark_recovery_dirty()
         self._snapshot_recovery()
         return success
@@ -307,7 +334,7 @@ class SaveWorkflowMixin:
             self._last_autosave_token = None
             logger.warning("Could not save recovery snapshot: %s", error)
             if not self._recovery_error_reported:
-                self._show_toast("Recovery copy could not be updated. Save your work manually.")
+                self._show_toast(_("Recovery copy could not be updated. Save your work manually."))
                 self._recovery_error_reported = True
             return False
 
@@ -324,19 +351,22 @@ class SaveWorkflowMixin:
                 os.replace(store.path, store.path.with_suffix(".invalid"))
             except OSError:
                 pass
-            self._show_toast("A recovery copy could not be read; it was kept for inspection.")
+            self._show_toast(_("A recovery copy could not be read; it was kept for inspection."))
             GLib.idle_add(self._offer_recovery)
             return GLib.SOURCE_REMOVE
         if session is None:
             GLib.idle_add(self._offer_recovery)
             return GLib.SOURCE_REMOVE
         count = int(session.editor is not None) + len(session.batch)
-        dialog = Adw.MessageDialog.new(self, "Restore Unsaved Work?",
-            f"Recovery copies of {count} unsaved document(s) are available. "
-            "Restoring them will not change the original files.")
-        dialog.add_response("restore", "Restore")
-        dialog.add_response("discard", "Discard Recovery Copies")
-        dialog.add_response("later", "Later")
+        dialog = Adw.MessageDialog.new(
+            self,
+            _("Restore Unsaved Work?"),
+            _("Recovery copies of %d unsaved document(s) are available. "
+              "Restoring them will not change the original files.") % count,
+        )
+        dialog.add_response("restore", _("Restore"))
+        dialog.add_response("discard", _("Discard Recovery Copies"))
+        dialog.add_response("later", _("Later"))
         dialog.set_response_appearance("restore", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("restore")
@@ -360,7 +390,7 @@ class SaveWorkflowMixin:
                     store.clear()
                     self._snapshot_recovery()
                 except OSError as error:
-                    self._show_error(f"Could not discard recovery copies: {error}")
+                    self._show_error(_("Could not discard recovery copies: %s") % error)
             GLib.idle_add(self._offer_recovery)
 
         dialog.connect("response", respond)
@@ -422,7 +452,7 @@ class SaveWorkflowMixin:
                 if session.editor is None:
                     self._navigate_to_batch()
             self._recovery_unresolved = False
-            self._show_toast("Unsaved work restored. Save to keep your changes.")
+            self._show_toast(_("Unsaved work restored. Save to keep your changes."))
             restored = True
         except Exception as error:
             # UI/media failures must never leave half of a recovered session
@@ -464,7 +494,7 @@ class SaveWorkflowMixin:
                 self.video_player.set_document(previous_document)
             except Exception:
                 logger.exception("Could not restore video preview after failed recovery")
-            self._show_error(f"Could not restore recovery copies: {error}")
+            self._show_error(_("Could not restore recovery copies: %s") % error)
         finally:
             self._recovery_restoring = False
         self._mark_recovery_dirty()

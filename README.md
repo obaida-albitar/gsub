@@ -1,9 +1,9 @@
 # Gsub
 
 A modern subtitle editor for the GNOME desktop, built with GTK 4 and
-libadwaita. Gsub makes it easy to edit, transform, and proofread SRT and
-ASS/SSA subtitle files — with a libmpv video preview, a precise timeline
-with an optional audio waveform, and a visual editor for ASS override
+libadwaita. Gsub makes it easy to edit, transform, and proofread SRT, ASS/SSA,
+and WebVTT (`.vtt`) subtitle files — with a libmpv video preview, a precise
+timeline with an optional audio waveform, and a visual editor for ASS override
 tags.
 
 > **Note:** This project was mainly vibe-coded. Contributions, bug reports, and
@@ -20,8 +20,8 @@ retime a line or stretched by their handles to change its duration:
 ![Waveform timeline](screenshots/4.png)
 
 **Visual override-tag editing** — the list shows clean, readable text while
-the leading `{…}` tag block is exposed in the Formatting expander as proper
-controls (font, size, colours, position, …):
+override `{…}` tag blocks are exposed in the Formatting expander as proper
+controls (font, size, alignment, alpha, colours, position, move, fade, …):
 ![Visual tag editing](screenshots/3.png)
 
 **The editor with live video preview** — subtitle list on the left, your
@@ -30,87 +30,135 @@ subtitles rendered over the video by libmpv, and the editing panel below:
 
 ## Features
 
-### Editing
-- **SRT & ASS/SSA support** — full parsing and serialization for both formats,
-  including byte-exact round-trip fidelity for ASS override tags and section
-  metadata.
-- **Undo/redo with feedback** — every edit goes through a command stack; a
-  toast names what was undone or redone.
+### Editing & Formats
+- **SRT, ASS/SSA & WebVTT (`.vtt`) support** — full parsing and serialization
+  for all three formats (including full SSA v4 `[V4 Styles]`, `TertiaryColour`,
+  `AlphaLevel`, `Marked=0`, and alignment mapping), with lossless ASS
+  round-trip preservation of `Comment:` lines, `[Fonts]`, `[Graphics]`,
+  `[Aegisub Extradata]`, high-resolution font sizes, and override tags.
+- **Direct format creation & conversion** — create SRT, ASS, SSA, or WebVTT
+  files directly from the **New Format** menu (`Ctrl+N` defaults to your
+  configured format), or convert between formats via **Convert Format** while
+  translating HTML/ASS styling cleanly.
+- **Encoding auto-detection & manual override** — auto-detects UTF-8 (with or
+  without BOM), UTF-32 LE/BE, UTF-16 LE/BE, and non-Western encodings
+  (Windows-1256 Arabic, Windows-1251 Cyrillic, Shift-JIS, GBK, …) via
+  `charset-normalizer` before `cp1252` fallback. Use **Reopen with Encoding…**
+  or **Export with Encoding…** whenever an explicit encoding is needed.
+- **Undo/redo with feedback** — every edit goes through a command stack with
+  configurable text undo coalescing; a toast names what was undone or redone.
 - **Save protection & recovery** — Save/Discard/Cancel protects unsaved work
   when opening or creating a document, extracting a track, closing the app,
   or removing batch files. Background recovery copies can restore unsaved
   editor and batch documents after an unexpected exit. Subtitle saves use
   atomic replacement to protect the previous file if a write fails.
-- **Subtitle quality checks** — review reading speed, line length/count,
-  empty cues, duration, overlaps, and small gaps for both SRT and ASS/SSA.
-  A persistent proofreading panel stays beside the editor, with issue-type
-  filters, next/previous navigation, and session-local ignored warnings.
-  Limits are configurable and remembered; selecting an issue jumps to its
-  subtitle and seeks the loaded video. Preview and apply an undoable text
-  rebalance fix for line-length/count issues. The editor shows live characters
-  per second and characters per line.
-- **Split, merge, and rebalance** — split at the text cursor, merge adjacent
-  selected cues, or balance text over two lines while preserving formatting.
-  Each operation is one undo step.
-- **Find and replace** — preview literal text replacements, match case or
-  whole words, and restrict changes to selected cues. Replace one or all
-  matches without changing formatting tags; Replace All is one undo step.
-- **Visual ASS override-tag editor** — the subtitle list and text editor show
-  clean text while `{…}` blocks are edited through proper widgets: font, size,
-  bold/italic/underline/strikeout, all five colour tags, `\pos`, blur, border
-  and shadow. Complex tags (`\t`, `\clip`, …) stay editable as raw text.
-- **Semantic style inputs** — Alignment as a 3×3 position grid, BorderStyle
-  and Encoding as named dropdowns (with a custom-value fallback), in both the
-  styles dialog and the batch editor.
-- **Batch operations** — shift timings, change ASS/SSA resolution, and edit
-  style properties across files of the same format. Applying operations has
-  its own undo/redo history, with one step covering all affected files.
-- **Subtitle extraction & conversion** — pull subtitle tracks out of video
-  files (via PyAV, with an ffprobe/ffmpeg fallback) and convert between
-  formats.
-- **Encoding detection** — best-effort auto-detection of non-UTF-8 subtitle
-  encodings (cp1252, Shift-JIS, …) with a stdlib fallback.
-- **Compatibility checks** — a panel flags common ASS problems (invisible
-  text, renderer-dependent tags, `\pos` out of bounds, …) with one-click
-  fixes.
+- **ASS cue metadata & multi-cue editing** — edit ASS `Layer`,
+  `Actor / Speaker`, and `Effect` alongside `Cue Style` and margins; select
+  multiple cues to edit shared style, metadata, and margins together or move
+  selected rows as a group.
+- **Visual ASS override-tag editor & SRT/VTT toolbar** — the subtitle list and
+  text editor show clean text while `{…}` blocks (including nested `\t(...)`
+  tags and case-insensitive tag names) are edited through structured widgets:
+  font, size, bold/italic/underline/strikeout, `\an` alignment grid, all five
+  colour tags, `\alpha`/`\1a`–`\4a` alpha, `\pos`, `\move`, `\fad`, `\fscx`/
+  `\fscy`, `\frx`/`\fry`/`\frz`, blur, border, shadow, and **Custom Tag…**
+  with raw syntax validation. Right-clicking selected text in ASS offers
+  **Wrap selection** mode in **Add Formatting**, and mid-line tag blocks show
+  non-mutating visual anchors in the text buffer. SRT and WebVTT cues expose
+  a compact **Bold (`<b>`)**, **Italic (`<i>`)**, **Underline (`<u>`)**, and
+  **Color (`<font>`)** formatting bar.
+- **Subtitle quality checks & quick-fixes** — review reading speed, line
+  length/count, empty cues, duration, overlaps, and small gaps for SRT,
+  ASS/SSA, and WebVTT. A persistent proofreading panel stays beside the
+  editor with issue-type filters, next/previous navigation, session-local
+  ignored warnings, live threshold warnings on the editor's **Readability**
+  row, and previewable undoable **Preview Fix** / **Apply Fix** actions for
+  all 9 check types.
+- **Split, merge, rebalance & text transforms** — split at the text cursor
+  (`Ctrl+Shift+K`), merge adjacent selected cues (`Ctrl+M`), rebalance text
+  (`Ctrl+Shift+B`, configurable line count), or use the **Transform Text**
+  submenu (`UPPERCASE`, `lowercase`, `Title Case`, `Sentence case`, **Strip
+  Formatting Tags**, **Strip SDH Annotations**).
+- **Timing utilities** — shift timings (`Both`, `Start Only`, or `End Only`),
+  run **Change Framerate / Stretch Time…** (FPS conversion or linear scaling),
+  **Resolve Overlaps**, **Enforce Minimum Gap**, **Snap End to Next Start**,
+  and **Sort by Start Time**.
+- **Find and replace** — search in **Visible Text**, **Raw Text / Tags**,
+  **Style**, **Actor**, or **Effect** with literal or **Regex** patterns
+  (including capture-group backreferences), **Match case**, **Whole words**,
+  live **Selection only** tracking, in-editor match highlighting, and one-step
+  undoable **Replace All**. Quick Find (`Ctrl+F`) uses format-aware visible
+  text and centers snippets around long-line matches.
+- **Semantic style inputs & Styles dialog** — Alignment as a 3×3 position grid,
+  BorderStyle and Encoding as named dropdowns (with custom-value fallback),
+  **Duplicate Style**, inline error banners, live alignment/scale preview, and
+  `PlayResX`/`PlayResY` editing in **Script Info…**.
+- **Compatibility checks** — checks ASS/SSA and SRT/VTT documents (undefined
+  styles, inverted durations, missing `PlayResX`/`PlayResY`, inline colours,
+  `\move` bounds, nested `\t(...)` tags, stray SRT tags, and Pango font
+  coverage respecting bold/italic and inline `\fn`), with click-to-jump
+  navigation, single-click **Fix**, and undoable **Fix All**.
 
-### Video & timing
-- **Video preview** — a libmpv-powered player renders your subtitles over the
-  video so you can check timing and appearance live.
-- **Precise timeline** — click or drag to seek; arrow keys nudge by
-  0.1 s / 5 s; `,` and `.` step one frame; Ctrl+J seeks to the selected
-  line. Ctrl+scroll zooms around the pointer for finer placement. The
-  playhead follows the decoded video frame after seeking.
-- **Go to Timestamp** — click the current-time readout or press Ctrl+G to
-  enter a position as hours/minutes/seconds, minutes/seconds, or decimal
-  seconds. Invalid or out-of-range values leave playback unchanged. Seeking
-  preserves whether playback is running or paused; the readout shows the
-  actual frame position, which may differ slightly from the requested time.
+### Batch Operations & Preferences
+- **Batch operations** — load files of the same format (including combined
+  ASS + SSA batches) with duplicate-path protection, **All** / **None**
+  selection buttons, **Open in Editor** context action, and view-scoped
+  shortcut isolation. Apply **Time Shift**, **Format Conversion** (SRT, ASS,
+  SSA, WebVTT), **Find & Replace…**, **Resolution**, **Assign Style**, and
+  **Style Properties** with multi-file atomic undo/redo (`Ctrl+Z` /
+  `Ctrl+Shift+Z`) and overwrite/conflict-protected **Save Selected** and
+  **Save Selected As…**.
+- **Preferences (`Ctrl+,`)** — unified GNOME Preferences dialog organized into
+  **General**, **Editor & ASS**, **Video & Timeline**, and **Quality** tabs
+  (default new format, default encoding, recent files limit, crash recovery
+  interval, text undo merge window, live quality warnings, ASS defaults,
+  waveform/snap/auto-follow defaults, volume/speed/scale, and quality limits).
+- **Home screen & recent files** — quick **Start** and **Start Batch** cards,
+  **Recent Files** history with **Clear Recent** (also in the Editor menu),
+  drag-and-drop file loading, and **Home Screen** back-navigation
+  (`Ctrl+Shift+H`) without discarding open work.
+
+### Video, Timeline & Extraction
+- **Video preview & controls** — libmpv-powered rendering with click-to-play/
+  pause, visible frame-step buttons, mute toggle (persisted volume/mute),
+  subtitle visibility toggle, speed indicator pill, FPS / resolution / frame
+  readout, inline media error banner, and automatic MKV font attachment
+  extraction (`sub_fonts_dir`) for embedded ASS styles.
+- **Precise timeline** — click or drag to scrub; arrow keys nudge by
+  0.1 s / 5 s; `,` and `.` step one frame; `Ctrl+J` seeks to the selected
+  line; proportional smooth-scroll seeking; visible zoom-out/reset/zoom-in
+  buttons and horizontal scrollbar (`Ctrl + Scroll` zooms around the pointer);
+  playhead auto-follow; edge/playhead snapping (`Shift` temporarily bypasses
+  snapping); cue labels on regions; multi-select highlight and `Ctrl + Drag`
+  group moves; and 10 ms centisecond quantization for ASS/SSA cues.
+- **Go to Timestamp (`Ctrl+G`)** — click the current-time readout or press
+  `Ctrl+G` to jump by `h:m:s`, `m:s`, or decimal seconds.
 - **Optional waveform** — toggle an audio wave under the timeline (off by
-  default); peaks are decoded from the selected audio track in the background
-  and cached for instant reopening.
-- **Retiming on the timeline** — drag a subtitle's region to move it, or grab
-  its edge handles to change its start/end; every drag is one undoable
-  command.
-- **Time from the playhead** — use **Set Start** or **Set End** below the
-  timeline (Ctrl+Alt+S or Ctrl+Alt+E). Each updates the selected cue as one
-  undo step. Invalid durations are rejected and ASS/SSA changes respect
-  centisecond precision.
-- **Cue playback & looping** — Ctrl+Alt+P plays the selected cue once and
-  pauses at its end; Ctrl+Alt+L loops it or stops the loop. The player's cue
-  menu provides adjustable lead-in/out and playback speed, remembered across
-  sessions. Changing the selected cue or document ends the preview.
+  default); peaks decode in the background via PyAV (with an `ffmpeg` fallback),
+  display progress/availability feedback, auto-normalize quiet audio, and
+  enforce bounded memory/disk LRU caches.
+- **Time & create from the playhead** — **Set Start** (`Ctrl+Alt+S`),
+  **Set End** (`Ctrl+Alt+E`), **Create Subtitle at Playhead** (`Ctrl+Alt+N`),
+  or `Shift + Drag` directly on the timeline to draw a new cue.
+- **Cue playback & looping** — `Ctrl+Alt+P` plays the selected cue once with
+  context and pauses at its end; `Ctrl+Alt+L` loops it or stops the loop.
 - **Playback sync** — while the video plays, the subtitle list highlights and
   scrolls to the current line without stealing your selection.
+- **Subtitle track extraction** — extract text subtitle tracks (SRT, ASS/SSA,
+  WebVTT, and MP4 `mov_text`/`tx3g`) via PyAV with an `ffprobe`/`ffmpeg`
+  fallback while filtering out non-extractable bitmap tracks.
 
 ### Integration
-- **Open videos from the file manager** — Gsub registers as a handler for
-  common video types; opening one launches straight into the editor and
-  offers to extract embedded subtitle tracks.
-- **Unified track selection** — one dialog picks audio and subtitle tracks
-  and can extract a subtitle track for editing.
-- **Keyboard-first** — a complete shortcuts dialog (Ctrl+?) driven by a
-  single shortcut table shared with the actual key bindings.
+- **Multi-file launch & file-manager integration** — Gsub registers for SRT,
+  ASS, SSA, WebVTT, and common video formats (`Exec=gsub %F`). Launching with
+  a video + subtitle pairs them in the Editor; launching with multiple
+  subtitles opens them directly in Batch mode.
+- **Unified track selection (`Ctrl+Shift+T`)** — pick audio (including
+  **None / Mute**) and subtitle tracks and extract text subtitle tracks for
+  editing.
+- **Keyboard-first & i18n-ready** — a complete shortcuts dialog (`Ctrl+?`)
+  driven by `gsub/shortcuts.py`, plus full gettext localization support
+  (`po/`).
 
 ## Dependencies
 
@@ -121,6 +169,7 @@ subtitles rendered over the video by libmpv, and the editing panel below:
 - `glib-2.0`
 - `blueprint-compiler` (compiles the `.blp` UI templates)
 - `glib-compile-resources` (bundles the UI into a gresource)
+- `gettext` (`xgettext` / `msgfmt`, for building translations via Meson or `make pot`)
 - `libmpv` (powers video playback and subtitle rendering)
 
 ### Python packages
@@ -143,7 +192,7 @@ Download the latest `gsub-v*.x86_64.flatpak` bundle from the
 it with:
 
 ```bash
-flatpak install --user gsub-v0.8.x86_64.flatpak
+flatpak install --user gsub-v0.9.x86_64.flatpak
 ```
 
 Launch **Gsub** from the app grid, or run `flatpak run io.github.obaidaalbitar.gsub`.
@@ -165,8 +214,8 @@ meson compile -C build
 meson install -C build
 ```
 
-This installs the app, its icon, the desktop file, and refreshes the icon and
-desktop caches.
+This installs the app, compiled translations (`po/`), its icon, the desktop
+file, and refreshes the icon and desktop caches.
 
 ### Option C — Editable install with pip / Makefile
 
@@ -183,18 +232,28 @@ install). After installation, launch **Gsub** from the GNOME app grid or run:
 gsub
 ```
 
-You can also open files directly: `gsub path/to/subtitle.srt` or
-`gsub path/to/video.mkv` (or via **Open With** in your file manager).
+You can also open files directly:
+- `gsub path/to/subtitle.srt` (or `.ass`, `.ssa`, `.vtt`)
+- `gsub path/to/video.mkv`
+- `gsub path/to/video.mkv path/to/subtitle.ass` (video + subtitle in Editor)
+- `gsub sub1.srt sub2.srt` (multiple subtitles in Batch mode)
 
 ## Usage
 
-1. Launch Gsub, press **Start**, and create a new file or open an existing one
-   from the editor (or pass a file path as an argument).
-2. Edit entries, adjust timings, and tweak ASS styles in the editor panel.
-3. Load a video to preview subtitles live, time lines precisely on the
-   timeline, and optionally extract embedded subtitle tracks for editing.
-4. Use the batch operations panel for bulk changes across styles or files.
-5. Save your work — every change is undoable/redoable.
+1. Launch Gsub, press **Start**, or pick a file from **Recent Files** (or drop
+   files onto the window).
+2. Create a new SRT, ASS, SSA, or WebVTT file or open an existing one. Use
+   **Reopen with Encoding…** if a legacy file needs a specific codepage.
+3. Edit cues, ASS `Layer`/`Actor`/`Effect`, styles, and override tags in the
+   editor panel.
+4. Load a video to preview subtitles live (including embedded MKV fonts),
+   time lines on the timeline (`Set Start`, `Set End`, `Ctrl+Alt+N`, or
+   `Shift + Drag`), and optionally extract embedded text subtitle tracks.
+5. Use **Subtitle Quality Check** (`Ctrl+Shift+Q`) and the Compatibility panel
+   for proofreading, quick fixes, and **Fix All**.
+6. Switch to **Batch** for bulk shifts, format conversion, Find & Replace,
+   resolution changes, and style assignment across multiple files.
+7. Open **Preferences…** (`Ctrl+,`) to configure defaults and quality thresholds.
 
 Try the [editing test files and guided exercises](examples/README.md) to test
 quality checks, split/merge/rebalance, replacement, and multi-file undo/redo.
@@ -204,21 +263,22 @@ quality checks, split/merge/rebalance, replacement, and multi-file undo/redo.
 - **Ctrl+Shift+Q** opens **Subtitle Quality Check** in the subtitle-list pane,
   keeping the editor and video available. Close the panel to return to the
   list; reopening it preserves ignored issues for the same document.
-  Expand **Quality Limits** to
-  change the thresholds or disable overlap warnings for intentional overlaps.
-  ASS overlap/gap checks compare events within the same style and layer;
-  drawing-only events are excluded from readability checks.
+  Expand **Quality Limits** (or edit them in **Preferences…**) to change the
+  thresholds or disable overlap warnings for intentional overlaps. ASS
+  overlap/gap checks compare events within the same style and layer; comment
+  and drawing-only events are excluded from readability checks.
 - Filter by issue type and use the arrow buttons to move through issues.
   **Ignore Issue** dismisses that exact warning for this review session;
   editing the cue or changing the relevant limit makes it eligible again.
-  **Reset Ignored** restores ignored warnings. For line-length/count problems,
-  **Preview Rebalance Fix** shows before/after text before **Apply Rebalance**;
-  Ctrl+Z undoes the fix. Very long text may still need manual shortening or
-  splitting, and timed ASS effects are left for manual editing.
-- **Ctrl+H** opens Find and Replace. **Selection only** uses the cues selected
-  when the dialog opens. Search matches literal text, including across inline
-  formatting; replacements use the formatting at the start of the match.
-  ASS replacement text supports `\N`/`\n` line breaks and `\h` nonbreaking spaces.
+  **Reset Ignored** restores ignored warnings. Click **Preview Fix** then
+  **Apply Fix** to preview and undoably fix line length/count, reading speed,
+  overlaps, small gaps, short/long/invalid durations, or empty subtitles.
+- **Ctrl+H** opens Find and Replace. **Selection only** updates dynamically as
+  you select subtitles. Search **Visible Text**, **Raw Text / Tags**,
+  **Style**, **Actor**, or **Effect** using literal text or **Regex** (with
+  backreferences). Replacements in **Visible Text** preserve formatting at the
+  match start; ASS replacement text supports `\N`/`\n` line breaks, `\h`
+  nonbreaking spaces, and balanced `{...}` tag blocks.
 - **Ctrl+Shift+K** splits a cue at the text cursor. A video playhead inside the
   cue supplies the split time; otherwise timing is divided in proportion to
   the text. Place the cursor between nonempty halves.
@@ -231,9 +291,9 @@ quality checks, split/merge/rebalance, replacement, and multi-file undo/redo.
 
 In the batch view, **Ctrl+Z** and **Ctrl+Shift+Z** use the batch history; in
 the editor, they use the editor history. Undo/redo changes documents in memory;
-use **Save Selected** to write the result for checked files. Adding files
-preserves batch history. Removing files clears it so history cannot change
-files no longer in the list.
+use **Save Selected** or **Save Selected As…** to write the result for checked
+files. Adding files preserves batch history, and removing a file only clears
+history if that file was modified by commands in the stack.
 
 ### Saving and recovery
 
@@ -241,16 +301,17 @@ Save prompts wait for a successful save before continuing. Cancelling Save As
 or encountering a write error keeps the document open. When closing the app,
 **Save All** includes every unsaved batch file, including unchecked files.
 Tracks extracted for editing start as unsaved documents, so saving asks for a
-permanent output location.
+permanent output location. Batch **Save Selected As…** also verifies dirty
+editor conflicts and asks before overwriting existing files on disk.
 
 Recovery copies are separate from the original subtitle files. Changes are
-saved to recovery after a short idle delay, with a periodic check every ten
-seconds. On the next launch, choose **Restore** to bring unsaved documents back
-into the editor/batch view, **Discard Recovery Copies** to remove them, or
-**Later** to keep them for another launch. Current work continues to receive
-its own recovery copies when an older session is deferred. Recovery restores
-document content; undo history starts fresh. Use Save or Save As to write the
-restored work to a subtitle file.
+saved to recovery after a short idle delay, with a periodic check configured
+in **Preferences…** (default 10 seconds). On the next launch, choose
+**Restore** to bring unsaved documents back into the editor/batch view,
+**Discard Recovery Copies** to remove them, or **Later** to keep them for
+another launch. Current work continues to receive its own recovery copies when
+an older session is deferred. Recovery restores document content; undo history
+starts fresh. Use Save or Save As to write the restored work to a subtitle file.
 
 ## Development
 
@@ -272,10 +333,25 @@ Run the application from the source tree:
 python -m gsub.main
 ```
 
+### Translations (`i18n`)
+
+Translatable strings live in Python modules listed in `po/POTFILES.in` and in
+Blueprint templates under `data/blueprints/*.blp`.
+
+To regenerate the translation template `po/gsub.pot`:
+
+```bash
+make pot
+```
+
+To add a translation, add its locale code to `po/LINGUAS`, initialize
+`po/<lang>.po` from `po/gsub.pot` with `msginit`, translate the entries, and
+build/install with Meson (`meson setup build && meson compile -C build`).
+
 ### Running the tests
 
 The test suite uses `pytest` and covers the parsers, models, command stack,
-converters, widgets, and the main window (over 1000 tests).
+converters, extractors, preferences, widgets, and the main window.
 
 ```bash
 pip install -r requirements-dev.txt
@@ -298,15 +374,17 @@ markers, and fixtures.
 gsub/
 ├── data/                 # desktop file, icon, gresource manifest, blueprints
 │   └── blueprints/       # GTK Blueprint UI templates (.blp)
+├── po/                   # gettext translation template, POTFILES.in, LINGUAS
 ├── screenshots/          # screenshots used in this README
-├── gsub/      # application source
+├── gsub/                 # application source
 │   ├── commands/         # undo/redo command pattern
-│   ├── converters/       # format conversion
-│   ├── extractors/       # subtitle extraction from video
+│   ├── converters/       # format conversion (SRT, ASS/SSA, WebVTT)
+│   ├── extractors/       # subtitle & MKV font extraction from video
 │   ├── models/           # data models (TimeCode, SubtitleEntry, …)
-│   ├── parsers/          # SRT / ASS parsers + encoding detection
+│   ├── parsers/          # SRT / ASS / SSA / WebVTT parsers + encoding detection
 │   └── widgets/          # GTK widget glue
 ├── tests/                # pytest suite
+├── CHANGELOG.md          # release history
 ├── setup.py              # pip/setuptools build
 └── meson.build           # system (meson) build
 ```

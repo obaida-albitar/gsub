@@ -1,12 +1,14 @@
-"""GTK integration checks for proofreading and immediate readability metrics."""
+"""GTK integration checks for immediate EditorPanel readability metrics."""
 
 import pytest
 
-from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
-from gsub.quality import QualitySettings
+from gsub.models import SubtitleEntry, SubtitleFormat, TimeCode
 from gsub.resources import register_resources
 
 try:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
     from gi.repository import Adw, Gdk, Gtk
     register_resources()
     Gtk.init()
@@ -21,75 +23,6 @@ pytestmark = pytest.mark.skipif(not HAS_DISPLAY, reason="no display available fo
 def cue(text="Hello", start=0, end=2000):
     return SubtitleEntry(1, TimeCode.from_milliseconds(start),
                          TimeCode.from_milliseconds(end), text)
-
-
-def make_dialog(*entries, settings=None):
-    from gsub.widgets.quality_dialog import QualityDialog
-
-    window = Gtk.Window()
-    doc = SubtitleDocument(SubtitleFormat.SRT, entries=list(entries))
-    selected, saved = [], []
-    dialog = QualityDialog(window, doc, selected.append, settings=settings,
-                           on_settings_changed=saved.append)
-    return dialog, selected, saved
-
-
-def rows(dialog):
-    result = []
-    child = dialog.issues_box.get_first_child()
-    while child:
-        result.append(child)
-        child = child.get_next_sibling()
-    return result
-
-
-def test_empty_quality_dialog_shows_clear_result():
-    dialog, _, saved = make_dialog(cue())
-    assert dialog.issues == []
-    assert rows(dialog) == []
-    assert dialog.status_label.get_label() == "No quality issues found"
-    assert not dialog.issues_box.get_visible()
-    assert saved == []
-
-
-def test_issues_activate_selection_callback(monkeypatch):
-    dialog, selected, _ = make_dialog(cue(end=100))
-    closed = []
-    monkeypatch.setattr(dialog, "close", lambda: closed.append(True))
-    rows(dialog)[0].emit("activated")
-    assert selected == [0]
-    assert closed == [True]
-
-
-def test_configuration_updates_rescan_and_persist():
-    dialog, _, saved = make_dialog(cue("Hello", end=1000),
-                                   settings=QualitySettings(max_cps=2))
-    assert any(i.code == "text.reading_speed" for i in dialog.issues)
-    dialog.max_cps_row.set_value(20)
-    assert not dialog.issues
-    assert saved[-1].max_cps == 20
-
-
-def test_overlap_switch_and_refresh_use_current_document():
-    dialog, _, saved = make_dialog(cue(), cue(start=1000, end=3000))
-    assert any(i.code == "timing.overlap" for i in dialog.issues)
-    dialog.overlap_row.set_active(False)
-    assert not dialog.issues
-    assert saved[-1].check_overlaps is False
-    dialog.document.entries[0].text = ""
-    dialog.refresh()
-    assert any(i.code == "text.empty" for i in dialog.issues)
-
-
-def test_invalid_duration_settings_do_not_replace_last_valid_settings():
-    dialog, _, saved = make_dialog(cue())
-    dialog.min_duration_row.set_value(8000)
-    assert dialog.settings.min_duration_ms == 1000
-    assert "Maximum duration" in dialog.status_label.get_label()
-    assert saved == []
-    dialog.max_duration_row.set_value(9000)
-    assert dialog.settings.min_duration_ms == 8000
-    assert saved[-1].max_duration_ms == 9000
 
 
 @pytest.fixture

@@ -10,6 +10,7 @@ Resource base path: /io/github/obaidaalbitar/gsub
 Template resource paths follow the convention  /io/github/obaidaalbitar/gsub/<name>.ui
 """
 
+import gettext
 import os
 
 import gi
@@ -19,7 +20,13 @@ gi.require_version("Adw", "1")
 gi.require_version("Gio", "2.0")
 gi.require_version("Gdk", "4.0")
 
-from gi.repository import Gio, Gtk, Gdk
+from gi.repository import Gio, Gtk, Gdk  # noqa: E402
+from gsub import find_locale_dir  # noqa: E402
+
+
+def get_translator():
+    """Return the gettext translation function bound to the discovered locale dir."""
+    return gettext.translation("gsub", localedir=find_locale_dir(), fallback=True).gettext
 
 RESOURCE_BASE_PATH = "/io/github/obaidaalbitar/gsub"
 

@@ -110,7 +110,9 @@ def test_set_start_is_one_undo_step_and_preserves_content_and_ass_fields(fmt):
     window = WindowHarness(fmt)
     window._on_set_start_here()
     entry = window.document.entries[0]
-    assert entry.start_time.total_milliseconds == (1240 if fmt == SubtitleFormat.SRT else 1230)
+    assert entry.start_time.total_milliseconds == (
+        1240 if fmt in (SubtitleFormat.SRT, SubtitleFormat.VTT) else 1230
+    )
     assert entry.end_time.total_milliseconds == 3000
     assert (entry.text, entry.actor, entry.layer) == ("{\\i1}Keep this", "Ana", 2)
     assert window.command_manager.undo()
@@ -148,3 +150,41 @@ def test_timing_action_waits_for_player_to_be_ready(attribute, value):
     window._on_set_start_here()
     assert not window.command_manager.can_undo()
     assert "loading" in window.messages[-1]
+
+
+def test_timing_at_playhead_preserve_duration_shifts_end_when_needed():
+    entry = cue(start=1000, end=3000)
+    assert timing_at_playhead(entry, 5.0, "start", SubtitleFormat.ASS, preserve_duration=True) == (5000, 7000)
+    # Default preserve_duration=False still rejects start >= end
+    with pytest.raises(ValueError, match="Start time"):
+        timing_at_playhead(entry, 5.0, "start", SubtitleFormat.ASS)
+
+
+def test_timing_operations_scale_overlap_gap_and_snap():
+    from gsub.timing_operations import (
+        enforce_min_gap,
+        fps_scale_factor,
+        resolve_overlaps,
+        scale_times,
+        snap_to_next,
+    )
+
+    factor = fps_scale_factor(24.0, 25.0)
+    assert abs(factor - 0.96) < 1e-6
+
+    entries = [
+        cue(start=1000, end=3000),
+        cue(start=2500, end=4500),
+        cue(start=4520, end=6000),
+    ]
+    scaled = scale_times(entries, 2.0, pivot_ms=1000, step_ms=10)
+    assert scaled[0] == (1000, 5000)
+
+    resolved = resolve_overlaps(entries, min_gap_ms=80, step_ms=10, is_ass=True)
+    assert resolved[0][1] <= resolved[1][0] - 80
+
+    gapped = enforce_min_gap([cue(1000, 2000), cue(2030, 3000)], min_gap_ms=80, step_ms=10, is_ass=True)
+    assert gapped[1][0] - gapped[0][1] >= 80
+
+    snapped = snap_to_next([cue(1000, 2000), cue(2500, 3500)], positions=[0], step_ms=10)
+    assert snapped[0] == (1000, 2500)

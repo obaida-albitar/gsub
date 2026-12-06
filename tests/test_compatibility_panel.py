@@ -238,3 +238,53 @@ class TestPagination:
         assert len(children) == total
         last_label = _row_widgets(children[-1])[1]
         assert last_label.get_label() == f"<b>Dialogue entry {total}</b>\nm{total - 1}"
+
+
+@pytest.mark.integration
+class TestNavigationAndFixAll:
+    def test_fix_all_button_visibility_sensitivity_and_callback(self):
+        panel, _ = _make_panel()
+        called = []
+        panel.on_fix_all = lambda: called.append(True)
+
+        panel.set_issues([_issue(CompatSeverity.INFO)])
+        assert panel.fix_all_button.get_visible() is False
+        assert panel.fix_all_button.get_sensitive() is False
+
+        panel.set_issues([
+            _issue(CompatSeverity.WARNING, fix={"kind": "blur", "entry_index": 1}),
+        ])
+        assert panel.fix_all_button.get_visible() is True
+        assert panel.fix_all_button.get_sensitive() is True
+
+        panel.fix_all_button.emit("clicked")
+        assert called == [True]
+
+    def test_entry_level_row_release_invokes_on_select_zero_based(self):
+        panel, _ = _make_panel()
+        selected = []
+        panel.on_select = selected.append
+        issue = CompatIssue(
+            severity=CompatSeverity.WARNING,
+            code="tags.blur",
+            message="Excessive blur",
+            location="Dialogue entry 4",
+            fix={"kind": "blur", "entry_index": 4},
+            entry_index=4,
+        )
+        panel.set_issues([issue])
+        row = _rows(panel)[0]
+        fix_button = _row_widgets(row)[2]
+        panel._on_row_released(None, 1, 5.0, 5.0, row, fix_button, issue)
+        assert selected == [3]
+
+    def test_document_level_issue_without_entry_index_does_not_call_on_select(self):
+        panel, _ = _make_panel()
+        selected = []
+        panel.on_select = selected.append
+        issue = _issue(CompatSeverity.INFO)
+        panel.set_issues([issue])
+        row = _rows(panel)[0]
+        fix_button = _row_widgets(row)[2]
+        panel._on_row_released(None, 1, 5.0, 5.0, row, fix_button, issue)
+        assert selected == []

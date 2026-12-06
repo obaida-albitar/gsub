@@ -347,7 +347,9 @@ def test_quality_settings_update_is_shared_with_subsequent_rebalance_commands(wi
     select_review_issue(panel, "text.line_length", 14)
     panel._preview_rebalance()
     preview = panel.preview
-    assert preview is not None and preview.max_line_length == 32
+    assert preview is not None
+    assert preview.settings_snapshot[1] == 32
+    assert panel.review.command_for_fix_preview(preview)._max_line_length == 32
     panel.max_chars_row.set_value(30)
     assert panel.preview is None
     assert panel.document.format == SubtitleFormat.SRT

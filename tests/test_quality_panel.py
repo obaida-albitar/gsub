@@ -270,3 +270,43 @@ def test_pagination_caps_initial_rows_and_loads_more(panel_factory):
     expanded_rows = rows(panel)
     assert len(expanded_rows) == total
     assert expanded_rows[-1].get_title() == f"Subtitle {total}"
+
+
+def test_quick_fixes_support_timing_and_empty_issues(panel_factory):
+    # Empty subtitle -> Remove Empty Subtitle
+    panel, _, _, manager = panel_factory(cue("", 1000, 3000), cue("Keep", 4000, 6000))
+    assert panel.issues[0].code == "text.empty"
+    assert panel.preview_button.get_sensitive() is True
+    panel.preview_button.emit("clicked")
+    assert panel.preview_box.get_visible() is True
+    panel.apply_preview_button.emit("clicked")
+    assert len(panel.document.entries) == 1
+    assert panel.document.entries[0].text == "Keep"
+    manager.undo()
+    assert len(panel.document.entries) == 2
+
+    # Too short duration -> Extend duration
+    short_limits = QualitySettings(
+        max_chars_per_line=42,
+        max_cps=100,
+        min_duration_ms=1000,
+        max_duration_ms=7000,
+        min_gap_ms=80,
+    )
+    from gsub.widgets.quality_panel import QualityPanel
+
+    window = Gtk.Window()
+    doc = SubtitleDocument(SubtitleFormat.SRT, entries=[cue("Short", 1000, 1200)])
+    mgr = CommandManager()
+    p2 = QualityPanel(window, doc, lambda _p: None, settings=short_limits, on_apply=mgr.execute)
+    try:
+        assert p2.issues[0].code == "timing.too_short"
+        assert p2.preview_button.get_sensitive() is True
+        p2.preview_button.emit("clicked")
+        assert p2.preview_box.get_visible() is True
+        p2.apply_preview_button.emit("clicked")
+        assert doc.entries[0].duration_ms == 1000
+        mgr.undo()
+        assert doc.entries[0].duration_ms == 200
+    finally:
+        window.destroy()

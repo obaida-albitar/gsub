@@ -9,7 +9,7 @@ import re
 from typing import List, Dict, Optional, Tuple
 from gsub.models import (
     SubtitleEntry, SubtitleDocument, SubtitleFormat,
-    TimeCode, ASSStyle
+    TimeCode, ASSStyle, sanitize_ass_field,
 )
 from gsub.parsers.ass_tags import has_unbalanced_braces
 
@@ -19,6 +19,13 @@ logger = logging.getLogger(__name__)
 _ONE_DIGIT: Dict[str, int] = {str(i): i for i in range(10)}
 _TWO_DIGITS: Dict[str, int] = {f'{i:02d}': i for i in range(100)}
 _TWO_DIGITS_MS: Dict[str, int] = {f'{i:02d}': i * 10 for i in range(100)}
+_KNOWN_SECTIONS = frozenset({
+    '[script info]',
+    '[aegisub project garbage]',
+    '[v4+ styles]',
+    '[v4 styles]',
+    '[events]',
+})
 
 
 class ASSParser:
@@ -94,15 +101,7 @@ class ASSParser:
                 content = content.replace('\r', '\n')
         lines = content.split('\n')
 
-        # Detect format (ASS or SSA)
-        format_type = SubtitleFormat.ASS
-        for line in lines[:10]:
-            if 'ScriptType:' in line:
-                stype = line.split(':', 1)[1].strip()
-                if stype == 'v4.00':
-                    format_type = SubtitleFormat.SSA
-
-        document = SubtitleDocument(format=format_type)
+        document = SubtitleDocument(format=SubtitleFormat.ASS)
         entries = document.entries
         entries_append = entries.append
         start_idx = -1
@@ -125,8 +124,12 @@ class ASSParser:
         tc_cls = TimeCode
         check_braces = has_unbalanced_braces
         has_warnings = warnings is not None
+        known_sections = _KNOWN_SECTIONS
 
-        current_section = None
+        current_section: Optional[str] = None
+        current_section_raw: Optional[str] = None
+        saw_v4_styles = False
+        saw_v4_plus_styles = False
         style_format: List[str] = []
 
         for raw_line in lines:
@@ -135,9 +138,25 @@ class ASSParser:
                 continue
 
             first = line[0]
-            # Section headers
-            if first == '[':
+            # Section headers (must end with ']' so ASS uuencoded '[' lines
+            # inside [Fonts]/[Graphics] cannot hijack current_section).
+            if first == '[' and line.endswith(']'):
+                current_section_raw = line
                 current_section = line.lower()
+                if current_section == '[v4 styles]':
+                    saw_v4_styles = True
+                elif current_section == '[v4+ styles]':
+                    saw_v4_plus_styles = True
+                elif current_section not in known_sections:
+                    document.extra_sections.setdefault(current_section_raw, [])
+                continue
+
+            # Unknown/raw sections ([Fonts], [Graphics], [Aegisub Extradata], etc.)
+            # are preserved verbatim, including lines starting with ';'.
+            if current_section is not None and current_section not in known_sections:
+                document.extra_sections[current_section_raw].append(
+                    raw_line.rstrip('\r\n')
+                )
                 continue
 
             if first == ';':
@@ -149,8 +168,10 @@ class ASSParser:
             # Parse based on current section ([events] checked first as the
             # hot path for large subtitle files).
             if current_section == '[events]':
-                if line.startswith('Dialogue:'):
-                    content_str = line[9:].strip()
+                is_dialogue = line.startswith('Dialogue:')
+                is_comment = (not is_dialogue) and line.startswith('Comment:')
+                if is_dialogue or is_comment:
+                    content_str = (line[9:] if is_dialogue else line[8:]).strip()
                     parts = (
                         content_str.split(',', expected_len - 1)
                         if expected_len > 0
@@ -302,6 +323,7 @@ class ASSParser:
                         layer=layer,
                         actor=actor,
                         effect=effect,
+                        is_comment=is_comment,
                     ))
                 elif line.startswith('Format:'):
                     event_format = [f.strip() for f in line[7:].split(',')]
@@ -329,9 +351,23 @@ class ASSParser:
                 if line.startswith('Format:'):
                     style_format = [f.strip() for f in line[7:].split(',')]
                 elif line.startswith('Style:'):
-                    style = cls._parse_style(line, style_format, warnings)
+                    style = cls._parse_style(
+                        line,
+                        style_format,
+                        warnings,
+                        ssa_v4=(current_section == '[v4 styles]'),
+                    )
                     if style:
                         document.styles.append(style)
+
+        # Infer SSA format if [V4 Styles] was present without [V4+ Styles]
+        # and ScriptType was not explicitly v4.00+.
+        if (
+            saw_v4_styles
+            and not saw_v4_plus_styles
+            and document.metadata.get('ScriptType', '').strip().lower() != 'v4.00+'
+        ):
+            document.format = SubtitleFormat.SSA
 
         # Ensure at least one default style exists
         if not document.styles:
@@ -356,9 +392,16 @@ class ASSParser:
         if ':' in line:
             key, value = line.split(':', 1)
             key = key.strip()
-            document.metadata[key] = value.strip()
+            val = value.strip()
+            document.metadata[key] = val
             if key not in document.script_info_order:
                 document.script_info_order.append(key)
+            if key.lower() == 'scripttype':
+                stype = val.lower()
+                if stype == 'v4.00':
+                    document.format = SubtitleFormat.SSA
+                elif stype == 'v4.00+':
+                    document.format = SubtitleFormat.ASS
 
     @classmethod
     def _parse_aegisub_garbage(cls, line: str, document: SubtitleDocument):
@@ -369,7 +412,8 @@ class ASSParser:
     
     @classmethod
     def _parse_style(cls, line: str, format_list: List[str],
-                     warnings: Optional[List[str]] = None) -> Optional[ASSStyle]:
+                     warnings: Optional[List[str]] = None,
+                     ssa_v4: bool = False) -> Optional[ASSStyle]:
         """Parse a Style line into a sanitized ASSStyle."""
         # Remove 'Style: ' prefix
         content = line[6:].strip()
@@ -395,7 +439,7 @@ class ASSParser:
             fields[field.lower()] = values[i]
 
         try:
-            return ASSStyle.from_fields(fields, warnings=warnings)
+            return ASSStyle.from_fields(fields, warnings=warnings, ssa_v4=ssa_v4)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("Failed to parse style line, skipping: %s (%s)", line, exc)
             return None
@@ -431,8 +475,9 @@ class ASSParser:
             effect_idx,
         ) = compiled_format
 
-        # Remove 'Dialogue:' prefix
-        content = line[9:].strip()
+        # Remove 'Dialogue:' or 'Comment:' prefix
+        is_comment = line.startswith('Comment:')
+        content = (line[8:] if is_comment else line[9:]).strip()
 
         # Split carefully - text may contain commas
         # Format typically: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -537,7 +582,8 @@ class ASSParser:
             margin_v=margin_v,
             layer=layer,
             actor=actor,
-            effect=effect
+            effect=effect,
+            is_comment=is_comment,
         )
 
     @classmethod
@@ -570,23 +616,25 @@ class ASSParser:
     
     @classmethod
     def serialize(cls, document: SubtitleDocument) -> str:
-        """Serialize a SubtitleDocument to ASS format."""
+        """Serialize a SubtitleDocument to ASS or SSA v4 format."""
         lines = []
-        
+        is_ssa = document.format == SubtitleFormat.SSA
+
         # [Script Info] section
         lines.append('[Script Info]')
-        lines.append('; Script generated by Gsub')
-
-        # Re-emit any original ';' comments (e.g. the Aegisub generator line)
-        # so they aren't silently dropped on a re-save.
-        for comment in document.script_info_comments:
-            lines.append(comment)
+        if document.script_info_comments:
+            # Re-emit any original ';' comments verbatim without duplicating
+            # the generator comment on every re-save.
+            for comment in document.script_info_comments:
+                lines.append(comment)
+        else:
+            lines.append('; Script generated by Gsub')
 
         # Common Script Info keys with reasonable defaults. Values already
         # present in document.metadata take precedence.
         defaults = {
             'Title': 'Untitled',
-            'ScriptType': 'v4.00+',
+            'ScriptType': 'v4.00' if is_ssa else 'v4.00+',
             'WrapStyle': '0',
             'ScaledBorderAndShadow': 'yes',
             'YCbCr Matrix': 'None',
@@ -594,6 +642,12 @@ class ASSParser:
 
         merged = dict(defaults)
         merged.update(document.metadata or {})
+        if is_ssa:
+            if merged.get('ScriptType', '').strip().lower() in ('', 'v4.00+'):
+                merged['ScriptType'] = 'v4.00'
+        else:
+            if merged.get('ScriptType', '').strip().lower() in ('', 'v4.00'):
+                merged['ScriptType'] = 'v4.00+'
 
         # Preserve the original [Script Info] key order; only then emit any
         # keys not seen in the source (defaults / newly added) deterministically.
@@ -615,22 +669,40 @@ class ASSParser:
             for key, value in document.aegisub_project_garbage.items():
                 lines.append(f"{key}: {value}")
             lines.append('')
-        
-        # [V4+ Styles] section
-        lines.append('[V4+ Styles]')
-        lines.append('Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, '
-                    'OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, '
-                    'ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, '
-                    'Alignment, MarginL, MarginR, MarginV, Encoding')
-        
-        for style in document.styles:
-            lines.append(style.to_ass_string())
-        
+
+        # Styles section ([V4 Styles] for SSA, [V4+ Styles] for ASS)
+        if is_ssa:
+            lines.append('[V4 Styles]')
+            lines.append(
+                'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, '
+                'TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, '
+                'Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding'
+            )
+            for style in document.styles:
+                lines.append(style.to_ssa_string())
+        else:
+            lines.append('[V4+ Styles]')
+            lines.append(
+                'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, '
+                'OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, '
+                'ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, '
+                'Alignment, MarginL, MarginR, MarginV, Encoding'
+            )
+            for style in document.styles:
+                lines.append(style.to_ass_string())
+
         lines.append('')
-        
+
         # [Events] section
         lines.append('[Events]')
-        lines.append('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
+        if is_ssa:
+            lines.append(
+                'Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+            )
+        else:
+            lines.append(
+                'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+            )
 
         append = lines.append
         for entry in document.entries:
@@ -639,13 +711,24 @@ class ASSParser:
                 text = text.replace('\n', '\\N')
             st = entry.start_time
             et = entry.end_time
+            prefix = 'Comment' if entry.is_comment else 'Dialogue'
+            first_col = 'Marked=0' if is_ssa else str(entry.layer)
+            style_str = sanitize_ass_field(entry.style or 'Default')
+            actor_str = sanitize_ass_field(entry.actor)
+            effect_str = sanitize_ass_field(entry.effect)
             append(
-                f'Dialogue: {entry.layer},'
+                f'{prefix}: {first_col},'
                 f'{st.hours}:{st.minutes:02d}:{st.seconds:02d}.{st.milliseconds // 10:02d},'
                 f'{et.hours}:{et.minutes:02d}:{et.seconds:02d}.{et.milliseconds // 10:02d},'
-                f'{entry.style or "Default"},{entry.actor},'
-                f'{entry.margin_l},{entry.margin_r},{entry.margin_v},{entry.effect},{text}'
+                f'{style_str},{actor_str},'
+                f'{entry.margin_l},{entry.margin_r},{entry.margin_v},{effect_str},{text}'
             )
+
+        if document.extra_sections:
+            for header, section_lines in document.extra_sections.items():
+                lines.append('')
+                lines.append(header)
+                lines.extend(section_lines)
 
         lines.append('')
         return '\n'.join(lines)

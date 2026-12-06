@@ -46,9 +46,12 @@ from gsub.extractors import (
     list_audio_streams,
     list_subtitle_tracks,
 )
+from gsub.extractors.mkv_fonts import cleanup_font_dir, extract_mkv_fonts
 from gsub.models import SubtitleDocument, SubtitleFormat
 from gsub.parsers.ass_parser import ASSParser
 from gsub.parsers.srt_parser import SRTParser
+from gsub.parsers.vtt_parser import VTTParser
+from gsub.quality import visible_text as _visible_text
 from gsub.resources import template_resource_path
 from gsub.timing import PlaybackSettings, cue_playback_bounds
 from gsub.widgets.timeline import TimelineWidget
@@ -70,7 +73,34 @@ _MPV_CODEC_FAMILIES = {
     "srt": "srt",
     "text": "srt",
     "mov_text": "srt",
+    "webvtt": "vtt",
+    "vtt": "vtt",
 }
+
+
+def _extract_end_file_error(event) -> Optional[str]:
+    """Return a human-readable error message if an mpv end-file event failed."""
+    if event is None:
+        return None
+    if isinstance(event, dict):
+        if event.get("reason") in ("error", 4):
+            err = event.get("file_error") or event.get("error")
+            return str(err) if err else "Failed to load or decode media"
+        return None
+    data = getattr(event, "data", None)
+    if data is not None and getattr(data, "reason", None) in ("error", 4):
+        err = getattr(data, "error", None)
+        if isinstance(err, int) and err != 0:
+            return f"Media playback error (mpv error {err})"
+        return str(err) if err else "Failed to load or decode media"
+    try:
+        d = event.as_dict()
+        if isinstance(d, dict) and d.get("reason") in ("error", 4):
+            err = d.get("file_error") or d.get("error")
+            return f"Media playback error: {err}" if err else "Failed to load or decode media"
+    except Exception:
+        pass
+    return None
 
 
 def _mpv_codec_family(codec: Optional[str]) -> Optional[str]:
@@ -185,25 +215,40 @@ class VideoPlayerWidget(Gtk.Box):
         # (entry position + committed whole-ms bounds) or Ctrl+clicked
         # (entry position to select in the subtitle list).
         "region-adjusted": (GObject.SignalFlags.RUN_FIRST, None, (int, int, int)),
+        "regions-adjusted": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
         "region-selected": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
+        "region-created": (GObject.SignalFlags.RUN_FIRST, None, (int, int)),
+        # Emitted when mpv fails to load or decode media.
+        "media-error": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
     }
 
     # Template children.
+    media_error_banner = Gtk.Template.Child()
     video_frame = Gtk.Template.Child()
     video_area = Gtk.Template.Child()
     controls_box = Gtk.Template.Child()
     seek_bar = Gtk.Template.Child()
     play_button = Gtk.Template.Child()
+    frame_back_button = Gtk.Template.Child()
+    frame_forward_button = Gtk.Template.Child()
     time_button = Gtk.Template.Child()
     time_label = Gtk.Template.Child()
     timeline_slot = Gtk.Template.Child()
+    timeline_scrollbar = Gtk.Template.Child()
     duration_label = Gtk.Template.Child()
     options_button = Gtk.Template.Child()
     options_box = Gtk.Template.Child()
     tracks_button = Gtk.Template.Child()
     volume_scale = Gtk.Template.Child()
     waveform_toggle = Gtk.Template.Child()
+    zoom_out_button = Gtk.Template.Child()
+    zoom_reset_button = Gtk.Template.Child()
+    zoom_in_button = Gtk.Template.Child()
     cue_controls_button = Gtk.Template.Child()
+    speed_pill_button = Gtk.Template.Child()
+    sub_visibility_button = Gtk.Template.Child()
+    mute_button = Gtk.Template.Child()
+    video_info_label = Gtk.Template.Child()
 
     def __init__(self):
         super().__init__()
@@ -230,9 +275,21 @@ class VideoPlayerWidget(Gtk.Box):
         self._subtitle_tracks = []
         self._current_audio_track = -1
         self._current_subtitle_track = -1
+        self._audio_muted_explicitly = False
         self._tracks_detected = False
         self._tracks_ready_emitted = False
         self._mpv_track_list = []
+        # Extracted MKV font directory (passed to libass via sub_fonts_dir).
+        self._font_dir: Optional[str] = None
+        # Video stream metadata for readout.
+        self._video_fps = 0.0
+        self._video_width = 0
+        self._video_height = 0
+        self._video_frame_num = 0
+        self._syncing_scrollbar = False
+        self._syncing_volume = False
+        self._volume = 1.0
+        self._muted = False
         # Maps the position in ``_subtitle_tracks`` (mpv's subtitle list) to the
         # matching PyAV ``SubtitleTrack`` so extraction uses the correct
         # container stream index (mpv's own track id is NOT the stream index).
@@ -265,6 +322,9 @@ class VideoPlayerWidget(Gtk.Box):
         # Waveform state (background peak extraction, polled from the UI).
         self._waveform_loader: Optional[WaveformLoader] = None
         self._waveform_poll_id = None
+        self._waveform_cache_max_bytes: Optional[int] = None
+        self._waveform_toggle_wired = False
+        self._syncing_subtitle_scale = False
         # Created in _wire_controls (None when mpv failed to initialise).
         self._timeline: Optional[TimelineWidget] = None
 
@@ -291,12 +351,34 @@ class VideoPlayerWidget(Gtk.Box):
         self._mpv.observe_property("track-list", self._on_mpv_track_list)
         self._mpv.observe_property("sid", self._on_mpv_sid)
         self._mpv.observe_property("seeking", self._on_mpv_seeking)
+        self._mpv.observe_property("container-fps", self._on_mpv_video_info)
+        self._mpv.observe_property("estimated-vf-fps", self._on_mpv_video_info)
+        self._mpv.observe_property("width", self._on_mpv_video_info)
+        self._mpv.observe_property("height", self._on_mpv_video_info)
+        self._mpv.observe_property("estimated-frame-number", self._on_mpv_video_info)
+
+        try:
+            @self._mpv.event_callback("end-file")
+            def _on_end_file(event):
+                if getattr(self, "_disposed", False):
+                    return
+                msg = _extract_end_file_error(event)
+                if msg:
+                    GLib.idle_add(self._report_media_error, msg)
+        except Exception as exc:  # pragma: no cover - depends on python-mpv build
+            logger.debug(f"Could not attach mpv end-file callback: {exc}")
 
         self.video_area.set_auto_render(False)
         self.video_area.connect("realize", self._on_glarea_realize)
         self.video_area.connect("unrealize", self._on_glarea_unrealize)
         self.video_area.connect("render", self._on_glarea_render)
         self.connect("unrealize", self._on_widget_unrealize)
+
+        # Click-to-play/pause on the video display area.
+        video_click = Gtk.GestureClick.new()
+        video_click.set_button(1)
+        video_click.connect("released", self._on_video_area_clicked)
+        self.video_area.add_controller(video_click)
 
         self._wire_controls()
         self._setup_key_controller()
@@ -377,6 +459,18 @@ class VideoPlayerWidget(Gtk.Box):
             self.clear_cue_playback(pause=True)
         self._selected_position = -1
         self.document = document
+        timeline = getattr(self, "_timeline", None)
+        if timeline is not None:
+            if hasattr(timeline, "set_time_step_ms"):
+                step_ms = (
+                    10
+                    if document is not None
+                    and document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+                    else 1
+                )
+                timeline.set_time_step_ms(step_ms)
+            if hasattr(timeline, "set_selected_positions"):
+                timeline.set_selected_positions([])
         # Drop any previously-added editor track (and its temp file) so a fresh
         # one is created on the next sync. This also clears the preview when an
         # empty document is set (e.g. "New File").
@@ -385,6 +479,67 @@ class VideoPlayerWidget(Gtk.Box):
         self.refresh_timeline_regions()
         if self._mpv is not None:
             GLib.idle_add(self.video_area.queue_render)
+
+    def _clear_media_error(self):
+        banner = getattr(self, "media_error_banner", None)
+        if banner is not None:
+            banner.set_revealed(False)
+
+    def _report_media_error(self, message: str):
+        if getattr(self, "_disposed", False):
+            return
+        banner = getattr(self, "media_error_banner", None)
+        if banner is not None:
+            banner.set_title(message)
+            banner.set_revealed(True)
+        emit = getattr(self, "emit", None)
+        if emit is not None:
+            emit("media-error", message)
+
+    def _cleanup_fonts(self):
+        font_dir = getattr(self, "_font_dir", None)
+        if font_dir:
+            cleanup_font_dir(font_dir)
+            self._font_dir = None
+        if self._mpv is not None:
+            try:
+                self._mpv.sub_fonts_dir = ""
+            except Exception:
+                pass
+
+    def _start_font_extraction(self, file_path: str, media_gen: int):
+        if not file_path:
+            return
+
+        def worker():
+            font_dir, extracted = extract_mkv_fonts(file_path)
+            if not font_dir:
+                return
+
+            def apply_fonts():
+                if (
+                    getattr(self, "_disposed", False)
+                    or getattr(self, "_media_generation", 0) != media_gen
+                    or getattr(self, "_video_path", None) != file_path
+                ):
+                    cleanup_font_dir(font_dir)
+                    return False
+                prev_dir = getattr(self, "_font_dir", None)
+                if prev_dir and prev_dir != font_dir:
+                    cleanup_font_dir(prev_dir)
+                self._font_dir = font_dir
+                if self._mpv is not None:
+                    try:
+                        self._mpv.sub_fonts_dir = font_dir
+                    except Exception as exc:
+                        logger.debug(f"Could not set sub_fonts_dir: {exc}")
+                    if extracted:
+                        self._sync_editor_sub()
+                return False
+
+            GLib.idle_add(apply_fonts)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def load_video(self, file_path: str):
         """Load a video file into mpv.
@@ -399,8 +554,11 @@ class VideoPlayerWidget(Gtk.Box):
         if self._mpv is None:
             return
 
+        VideoPlayerWidget._clear_media_error(self)
+        VideoPlayerWidget._cleanup_fonts(self)
         VideoPlayerWidget._cancel_pending_seek(self)
         self._media_generation = getattr(self, "_media_generation", 0) + 1
+        media_gen = self._media_generation
         navigation = getattr(self, "timestamp_popover", None)
         if navigation is not None:
             navigation.popdown()
@@ -408,6 +566,11 @@ class VideoPlayerWidget(Gtk.Box):
         if getattr(self, "_cue_playback", None) is not None:
             self.clear_cue_playback(pause=True)
         self._duration = 0.0
+        self._video_fps = 0.0
+        self._video_width = 0
+        self._video_height = 0
+        self._video_frame_num = 0
+        VideoPlayerWidget._update_video_info_label(self)
         self._seek_hold_end = False
         timeline = getattr(self, "_timeline", None)
         if timeline is not None:
@@ -430,6 +593,7 @@ class VideoPlayerWidget(Gtk.Box):
         # (editor document selected by default, no stale embedded track).
         self._current_audio_track = -1
         self._current_subtitle_track = -1
+        self._audio_muted_explicitly = False
 
         if not self.video_area.get_realized():
             self._pending_load_path = file_path
@@ -440,11 +604,14 @@ class VideoPlayerWidget(Gtk.Box):
         # extraction for the new file when the strip is enabled.
         self._stop_waveform_load()
 
+        VideoPlayerWidget._start_font_extraction(self, file_path, media_gen)
+
         try:
             self._mpv.loadfile(file_path)
             self._mpv.pause = True
         except Exception as exc:
             logger.error(f"mpv loadfile failed: {exc}")
+            VideoPlayerWidget._report_media_error(self, f"Could not load video: {exc}")
 
         try:
             # The preview is editor-centric: do not auto-show an embedded
@@ -557,9 +724,72 @@ class VideoPlayerWidget(Gtk.Box):
         timeline = getattr(self, "_timeline", None)
         if timeline is not None and not getattr(self, "_timeline_scrubbing", False):
             timeline.set_position(position)
+        VideoPlayerWidget._update_video_info_label(self, position)
         emit = getattr(self, "emit", None)
         if emit is not None:
             emit("position-changed", position)
+
+    def _on_mpv_video_info(self, name, value):
+        if getattr(self, "_disposed", False):
+            return
+        GLib.idle_add(self._apply_mpv_video_info, name, value,
+                      getattr(self, "_media_generation", 0), priority=GLib.PRIORITY_DEFAULT)
+
+    def _apply_mpv_video_info(self, name, value, media_generation=None):
+        if (getattr(self, "_disposed", False)
+                or (media_generation is not None
+                    and media_generation != getattr(self, "_media_generation", 0))):
+            return
+        if name in ("container-fps", "estimated-vf-fps") and value is not None:
+            try:
+                fps = float(value)
+                if math.isfinite(fps) and fps > 0:
+                    self._video_fps = fps
+            except (TypeError, ValueError):
+                pass
+        elif name == "width" and value is not None:
+            try:
+                self._video_width = max(0, int(value))
+            except (TypeError, ValueError):
+                pass
+        elif name == "height" and value is not None:
+            try:
+                self._video_height = max(0, int(value))
+            except (TypeError, ValueError):
+                pass
+        elif name == "estimated-frame-number" and value is not None:
+            try:
+                self._video_frame_num = max(0, int(value))
+            except (TypeError, ValueError):
+                pass
+        VideoPlayerWidget._update_video_info_label(self)
+
+    def _update_video_info_label(self, pos=None):
+        label = getattr(self, "video_info_label", None)
+        if label is None:
+            return
+        if not getattr(self, "_video_path", None):
+            label.set_visible(False)
+            return
+        fps = getattr(self, "_video_fps", 0.0) or 0.0
+        w = getattr(self, "_video_width", 0) or 0
+        h = getattr(self, "_video_height", 0) or 0
+        frame_num = getattr(self, "_video_frame_num", 0) or 0
+        if fps <= 0 and (w <= 0 or h <= 0):
+            label.set_visible(False)
+            return
+        parts = []
+        if fps > 0:
+            fps_str = f"{fps:.3f}".rstrip("0").rstrip(".")
+            parts.append(f"{fps_str} fps")
+        if w > 0 and h > 0:
+            parts.append(f"{w}×{h}")
+        if fps > 0:
+            if frame_num <= 0 and pos is not None and pos > 0:
+                frame_num = int(round(pos * fps))
+            parts.append(f"Frame {frame_num}")
+        label.set_text(" • ".join(parts))
+        label.set_visible(True)
 
     def _finish_seek(self, generation, actual):
         if generation != getattr(self, "_seek_generation", 0):
@@ -942,12 +1172,14 @@ class VideoPlayerWidget(Gtk.Box):
                     "codec": t.get("codec"),
                 })
             elif ttype == "sub" and not t.get("external"):
+                codec = t.get("codec")
                 sub.append({
                     "id": t.get("id"),
                     "index": t.get("id"),
                     "title": t.get("title"),
                     "language": t.get("lang"),
-                    "codec": t.get("codec"),
+                    "codec": codec,
+                    "extractable": _mpv_codec_family(codec) is not None,
                 })
         return audio, sub
 
@@ -956,6 +1188,15 @@ class VideoPlayerWidget(Gtk.Box):
             return
         self._mpv_track_list = track_list
         self._audio_tracks, self._subtitle_tracks = self._parse_tracks(track_list)
+        if (
+            getattr(self, "_current_audio_track", -1) < 0
+            and not getattr(self, "_audio_muted_explicitly", False)
+            and self._audio_tracks
+        ):
+            for t in track_list:
+                if t.get("type") == "audio" and t.get("selected") and t.get("id") is not None:
+                    self._current_audio_track = t.get("id")
+                    break
         self._tracks_detected = True
         # Notify once per loaded video as soon as the parsed track lists are
         # non-empty, so the window can react to the real track layout instead
@@ -1068,6 +1309,8 @@ class VideoPlayerWidget(Gtk.Box):
         for pos, ms in enumerate(sub_tracks):
             lang = (ms.get("language") or "").lower()
             fam = _mpv_codec_family(ms.get("codec"))
+            if ms.get("codec") and fam is None:
+                continue
             match = None
             # Primary: same position in both subtitle-only, ordered lists.
             if pos < len(pyav_tracks):
@@ -1134,6 +1377,8 @@ class VideoPlayerWidget(Gtk.Box):
     def _subtitle_suffix(self):
         if self.document and self.document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             return ".ass"
+        if self.document and self.document.format == SubtitleFormat.VTT:
+            return ".vtt"
         return ".srt"
 
     def _rewrite_temp_sub(self):
@@ -1142,6 +1387,8 @@ class VideoPlayerWidget(Gtk.Box):
         try:
             if self.document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
                 text = ASSParser.serialize(self.document)
+            elif self.document.format == SubtitleFormat.VTT:
+                text = VTTParser.serialize(self.document)
             else:
                 text = SRTParser.serialize(self.document)
             with open(self._temp_sub_path, "w", encoding="utf-8") as fh:
@@ -1295,13 +1542,14 @@ class VideoPlayerWidget(Gtk.Box):
 
     def set_audio_track(self, track_index):
         """Select an audio track by mpv track id (-1 disables)."""
+        self._audio_muted_explicitly = track_index is None or track_index < 0
         if self._mpv is not None:
             try:
-                self._mpv.aid = -1 if (track_index is None or track_index < 0) else track_index
+                self._mpv.aid = -1 if self._audio_muted_explicitly else track_index
             except Exception as exc:
                 logger.error(f"set_audio_track failed: {exc}")
             GLib.idle_add(self.video_area.queue_render)
-        self._current_audio_track = track_index
+        self._current_audio_track = -1 if self._audio_muted_explicitly else track_index
         # The waveform must show the audible track: regenerate the peaks for
         # the newly selected stream when the strip is enabled.
         self._on_audio_track_changed()
@@ -1471,18 +1719,52 @@ class VideoPlayerWidget(Gtk.Box):
             ),
         )
         self._timeline.connect(
+            "regions-adjusted",
+            lambda _t, adjustments: self.emit("regions-adjusted", adjustments),
+        )
+        self._timeline.connect(
             "region-selected",
             lambda _t, position: self.emit("region-selected", position),
+        )
+        self._timeline.connect(
+            "region-created",
+            lambda _t, start_ms, end_ms: self.emit("region-created", start_ms, end_ms),
+        )
+        self._timeline.connect("view-changed", lambda _t: self._sync_timeline_scrollbar())
+
+        self._timeline_adjustment = Gtk.Adjustment(
+            value=0.0, lower=0.0, upper=0.0,
+            step_increment=1.0, page_increment=10.0, page_size=0.0,
+        )
+        self.timeline_scrollbar.set_adjustment(self._timeline_adjustment)
+        self._timeline_adjustment.connect(
+            "value-changed", self._on_timeline_scrollbar_changed
         )
 
         waveform_enabled = self._load_waveform_preference()
         self._timeline.set_waveform_enabled(waveform_enabled)
         self.waveform_toggle.set_active(waveform_enabled)
         self.waveform_toggle.connect("toggled", self._on_waveform_toggled)
+        self._waveform_toggle_wired = True
 
-        self.volume_scale.set_range(0, 1)
-        self.volume_scale.set_value(1.0)
+        saved_vol, saved_muted = self._load_volume_preferences()
+        self._volume = saved_vol
+        self._muted = saved_muted
+        self._syncing_volume = True
+        try:
+            self.volume_scale.set_range(0, 1)
+            self.volume_scale.set_value(saved_vol)
+            self.mute_button.set_active(saved_muted)
+            self._update_mute_icon(saved_muted)
+        finally:
+            self._syncing_volume = False
         self.volume_scale.connect("value-changed", self._on_volume_changed)
+        if self._mpv is not None:
+            try:
+                self._mpv.volume = saved_vol * 100
+                self._mpv.mute = saved_muted
+            except Exception:
+                pass
         self.tracks_button.connect("clicked", lambda _button: self.options_button.popdown())
 
         scale_label = Gtk.Label(label="Subtitle Size", xalign=0, margin_top=6)
@@ -1551,8 +1833,101 @@ class VideoPlayerWidget(Gtk.Box):
         self.skip(5000)
 
     @Gtk.Template.Callback()
+    def on_frame_back(self, _button):
+        self.frame_step(back=True)
+
+    @Gtk.Template.Callback()
+    def on_frame_forward(self, _button):
+        self.frame_step(back=False)
+
+    @Gtk.Template.Callback()
     def on_play_pause(self, _button):
         self.toggle_play_pause()
+
+    @Gtk.Template.Callback()
+    def on_dismiss_media_error(self, _banner):
+        self._clear_media_error()
+
+    @Gtk.Template.Callback()
+    def on_zoom_in(self, _button):
+        timeline = getattr(self, "_timeline", None)
+        if timeline is not None:
+            timeline.zoom_by(1.25)
+
+    @Gtk.Template.Callback()
+    def on_zoom_out(self, _button):
+        timeline = getattr(self, "_timeline", None)
+        if timeline is not None:
+            timeline.zoom_by(1.0 / 1.25)
+
+    @Gtk.Template.Callback()
+    def on_zoom_reset(self, _button):
+        timeline = getattr(self, "_timeline", None)
+        if timeline is not None:
+            timeline.reset_zoom()
+
+    @Gtk.Template.Callback()
+    def on_speed_pill_clicked(self, _button):
+        cur = self._playback_settings
+        self.set_playback_settings(
+            PlaybackSettings(
+                speed=1.0,
+                pre_roll_ms=cur.pre_roll_ms,
+                post_roll_ms=cur.post_roll_ms,
+            )
+        )
+
+    @Gtk.Template.Callback()
+    def on_sub_visibility_toggled(self, button):
+        self.set_subtitle_visibility(button.get_active())
+
+    @Gtk.Template.Callback()
+    def on_mute_toggled(self, button):
+        if getattr(self, "_syncing_volume", False):
+            return
+        muted = button.get_active()
+        self.set_muted(muted)
+
+    def _on_video_area_clicked(self, _gesture, _n_press, _x, _y):
+        self.toggle_play_pause()
+
+    def _sync_timeline_scrollbar(self):
+        scrollbar = getattr(self, "timeline_scrollbar", None)
+        adj = getattr(self, "_timeline_adjustment", None)
+        timeline = getattr(self, "_timeline", None)
+        if scrollbar is None or adj is None or timeline is None:
+            return
+        model = timeline.model
+        duration = model.duration
+        window = model.window()
+        if duration <= 0 or window <= 0 or window >= duration - 1e-6:
+            scrollbar.set_visible(False)
+            return
+        self._syncing_scrollbar = True
+        try:
+            adj.set_lower(0.0)
+            adj.set_upper(duration)
+            adj.set_page_size(window)
+            adj.set_step_increment(max(0.05, window * 0.1))
+            adj.set_page_increment(max(0.1, window * 0.9))
+            adj.set_value(model.view_start)
+        finally:
+            self._syncing_scrollbar = False
+        scrollbar.set_visible(True)
+
+    def _on_timeline_scrollbar_changed(self, adj):
+        if getattr(self, "_syncing_scrollbar", False):
+            return
+        timeline = getattr(self, "_timeline", None)
+        if timeline is None:
+            return
+        model = timeline.model
+        window = model.window()
+        if model.duration <= 0 or window <= 0:
+            return
+        start = adj.get_value()
+        model.set_zoom_window(start, start + window)
+        timeline.queue_draw()
 
     def _on_timeline_seek_requested(self, _timeline, seconds):
         # The timeline already throttles drag updates; completion tracking
@@ -1592,7 +1967,8 @@ class VideoPlayerWidget(Gtk.Box):
         return [
             (s / 1000.0, e / 1000.0, pos)
             for pos, entry in enumerate(document.entries)
-            if (
+            if not getattr(entry, "is_comment", False)
+            and (
                 e := (et := entry.end_time).hours * 3600000
                 + et.minutes * 60000
                 + et.seconds * 1000
@@ -1606,6 +1982,20 @@ class VideoPlayerWidget(Gtk.Box):
             )
         ]
 
+    @staticmethod
+    def _entry_labels_from_document(document):
+        if document is None:
+            return {}
+        labels = {}
+        fmt = getattr(document, "format", SubtitleFormat.SRT)
+        for pos, entry in enumerate(document.entries):
+            if getattr(entry, "is_comment", False):
+                continue
+            clean = _visible_text(entry.text, fmt).replace("\n", " ").strip()
+            if clean:
+                labels[pos] = clean[:32]
+        return labels
+
     def refresh_timeline_regions(self):
         """Push the document's regions to the timeline immediately.
 
@@ -1615,17 +2005,37 @@ class VideoPlayerWidget(Gtk.Box):
         if self._disposed or self._timeline is None:
             return
         self._timeline.set_subtitle_regions(self._regions_from_document(self.document))
+        if hasattr(self._timeline, "set_entry_labels"):
+            self._timeline.set_entry_labels(self._entry_labels_from_document(self.document))
         if getattr(self, "_cue_playback", None) is not None:
             self._refresh_cue_bounds()
 
-    def set_selected_position(self, position: int):
-        """Highlight the timeline region of the selected entry (-1 clears)."""
-        if position != getattr(self, "_selected_position", -1):
+    def set_selected_positions(self, positions: list[int]):
+        """Highlight all selected timeline regions (empty list clears)."""
+        clean = [int(p) for p in (positions or ()) if int(p) >= 0]
+        primary = clean[0] if clean else -1
+        if primary != getattr(self, "_selected_position", -1):
             if getattr(self, "_cue_playback", None) is not None:
                 self.clear_cue_playback(pause=True)
-            self._selected_position = position
+            self._selected_position = primary
         if self._timeline is not None:
-            self._timeline.set_selected_position(position)
+            if hasattr(self._timeline, "set_selected_positions"):
+                self._timeline.set_selected_positions(clean)
+            else:
+                self._timeline.set_selected_position(primary)
+
+    def set_selected_position(self, position: int):
+        """Highlight the timeline region of the selected entry (-1 clears)."""
+        self.set_selected_positions([position] if int(position) >= 0 else [])
+
+    def set_timeline_preferences(self, *, snap_enabled: bool = True, auto_follow: bool = True):
+        """Apply timeline snapping and playhead auto-follow preferences."""
+        timeline = getattr(self, "_timeline", None)
+        if timeline is not None:
+            if hasattr(timeline, "set_snap_enabled"):
+                timeline.set_snap_enabled(snap_enabled)
+            if hasattr(timeline, "set_auto_follow"):
+                timeline.set_auto_follow(auto_follow)
 
     def _timestamp_navigation_ready(self):
         return (not self._disposed and self._mpv is not None
@@ -1678,6 +2088,18 @@ class VideoPlayerWidget(Gtk.Box):
                 self._mpv.speed = self._playback_settings.speed
             except Exception as error:
                 logger.warning("Could not restore playback speed: %s", error)
+        self._update_speed_indicator()
+
+    def _update_speed_indicator(self):
+        button = getattr(self, "speed_pill_button", None)
+        if button is None:
+            return
+        speed = self._playback_settings.speed
+        if abs(speed - 1.0) > 1e-3:
+            button.set_label(f"{speed:.2f}×")
+            button.set_visible(True)
+        else:
+            button.set_visible(False)
 
     @staticmethod
     def _load_playback_settings():
@@ -1724,6 +2146,7 @@ class VideoPlayerWidget(Gtk.Box):
             self._updating_playback_settings = updating
         if self._cue_playback is not None:
             self._refresh_cue_bounds()
+        self._update_speed_indicator()
         try:
             prefs = read_preferences()
             prefs.update(settings.to_preferences())
@@ -1735,10 +2158,40 @@ class VideoPlayerWidget(Gtk.Box):
     # ------------------------------------------------------------------ #
     # Waveform
     # ------------------------------------------------------------------ #
+    def set_waveform_cache_max_mb(self, max_mb: int):
+        """Set the maximum disk cache size (in MB) for waveform peak files."""
+        self._waveform_cache_max_bytes = max(10, int(max_mb)) * 1024 * 1024
+
+    def set_waveform_enabled(self, enabled: bool):
+        """Enable or disable waveform display and persist preference."""
+        enabled = bool(enabled)
+        toggle = getattr(self, "waveform_toggle", None)
+        timeline = getattr(self, "_timeline", None)
+        wired = getattr(self, "_waveform_toggle_wired", False)
+        if toggle is not None and toggle.get_active() != enabled:
+            toggle.set_active(enabled)
+            if wired:
+                return
+        if timeline is not None:
+            timeline.set_waveform_enabled(enabled)
+        saver = getattr(
+            self,
+            "_save_waveform_preference",
+            VideoPlayerWidget._save_waveform_preference,
+        )
+        saver(enabled)
+
     def _on_waveform_toggled(self, button):
         enabled = button.get_active()
-        self._save_waveform_preference(enabled)
-        self._timeline.set_waveform_enabled(enabled)
+        saver = getattr(
+            self,
+            "_save_waveform_preference",
+            VideoPlayerWidget._save_waveform_preference,
+        )
+        saver(enabled)
+        timeline = getattr(self, "_timeline", None)
+        if timeline is not None:
+            timeline.set_waveform_enabled(enabled)
         if enabled:
             self._start_waveform_load()
         else:
@@ -1804,8 +2257,16 @@ class VideoPlayerWidget(Gtk.Box):
         """Cancel any running extraction and decode the current audio stream."""
         self._cancel_waveform_loader()
         self._timeline.clear_peaks()
+        if hasattr(self._timeline, "set_waveform_error"):
+            self._timeline.set_waveform_error(None)
+        if hasattr(self._timeline, "set_waveform_progress"):
+            self._timeline.set_waveform_progress(0.0)
 
-        loader = WaveformLoader()
+        max_bytes = getattr(self, "_waveform_cache_max_bytes", None)
+        try:
+            loader = WaveformLoader(max_disk_cache_bytes=max_bytes)
+        except TypeError:
+            loader = WaveformLoader()
         self._waveform_loader = loader
         loader.start(
             self._video_path,
@@ -1822,6 +2283,10 @@ class VideoPlayerWidget(Gtk.Box):
             return
         self._cancel_waveform_loader()
         self._timeline.clear_peaks()
+        if hasattr(self._timeline, "set_waveform_progress"):
+            self._timeline.set_waveform_progress(None)
+        if hasattr(self._timeline, "set_waveform_error"):
+            self._timeline.set_waveform_error(None)
 
     def _cancel_waveform_loader(self):
         if self._waveform_poll_id is not None:
@@ -1835,8 +2300,18 @@ class VideoPlayerWidget(Gtk.Box):
         if self._disposed or self._waveform_loader is not loader:
             return False
         if not loader.is_done():
+            if hasattr(self._timeline, "set_waveform_progress"):
+                self._timeline.set_waveform_progress(loader.get_progress())
             return True
-        self._apply_waveform_result(self._timeline, loader.get_result())
+        if hasattr(self._timeline, "set_waveform_progress"):
+            self._timeline.set_waveform_progress(None)
+        if loader.has_failed():
+            if hasattr(self._timeline, "set_waveform_error"):
+                self._timeline.set_waveform_error("Waveform unavailable")
+        else:
+            if hasattr(self._timeline, "set_waveform_error"):
+                self._timeline.set_waveform_error(None)
+            self._apply_waveform_result(self._timeline, loader.get_result())
         self._waveform_poll_id = None
         self._waveform_loader = None
         return False
@@ -1873,15 +2348,156 @@ class VideoPlayerWidget(Gtk.Box):
         except Exception as e:
             logger.error(f"Error saving waveform preference: {e}")
 
+    def set_volume(self, volume: float, muted: bool | None = None):
+        """Set player volume (0.0..1.0) and optional mute state, persisting preference."""
+        try:
+            vol = float(volume)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(vol):
+            return
+        vol = max(0.0, min(1.0, vol))
+        self._volume = vol
+        if muted is not None:
+            self._muted = bool(muted)
+        current_muted = getattr(self, "_muted", False)
+
+        self._syncing_volume = True
+        try:
+            scale = getattr(self, "volume_scale", None)
+            if scale is not None:
+                scale.set_value(vol)
+            if muted is not None:
+                VideoPlayerWidget._update_mute_icon(self, current_muted)
+                btn = getattr(self, "mute_button", None)
+                if btn is not None and btn.get_active() != current_muted:
+                    btn.set_active(current_muted)
+        finally:
+            self._syncing_volume = False
+
+        mpv = getattr(self, "_mpv", None)
+        if mpv is not None:
+            try:
+                mpv.volume = vol * 100
+                if muted is not None:
+                    mpv.mute = current_muted
+            except Exception:
+                pass
+        saver = getattr(
+            self,
+            "_save_volume_preferences",
+            VideoPlayerWidget._save_volume_preferences,
+        )
+        saver(vol, current_muted)
+
     def _on_volume_changed(self, scale):
         value = scale.get_value()
+        self._volume = value
         if self._mpv is not None:
             try:
                 self._mpv.volume = value * 100
             except Exception:
                 pass
+        if not getattr(self, "_syncing_volume", False):
+            self._save_volume_preferences(self._volume, getattr(self, "_muted", False))
+
+    def set_muted(self, muted: bool):
+        """Mute or unmute player audio and persist preference."""
+        self._muted = bool(muted)
+        self._update_mute_icon(self._muted)
+        btn = getattr(self, "mute_button", None)
+        if btn is not None and btn.get_active() != self._muted:
+            self._syncing_volume = True
+            try:
+                btn.set_active(self._muted)
+            finally:
+                self._syncing_volume = False
+        if self._mpv is not None:
+            try:
+                self._mpv.mute = self._muted
+            except Exception:
+                pass
+        self._save_volume_preferences(getattr(self, "_volume", 1.0), self._muted)
+
+    def _update_mute_icon(self, muted: bool):
+        btn = getattr(self, "mute_button", None)
+        if btn is not None:
+            btn.set_icon_name(
+                "audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic"
+            )
+
+    def set_subtitle_visibility(self, visible: bool):
+        """Show or hide subtitles rendered by mpv."""
+        visible = bool(visible)
+        if self._mpv is not None:
+            try:
+                self._mpv.sub_visibility = visible
+            except Exception:
+                pass
+            area = getattr(self, "video_area", None)
+            if area is not None:
+                GLib.idle_add(area.queue_render)
+
+    @staticmethod
+    def _load_volume_preferences() -> tuple[float, bool]:
+        volume = 1.0
+        muted = False
+        try:
+            prefs = read_preferences()
+            raw_vol = prefs.get("player_volume")
+            if raw_vol is not None:
+                val = float(raw_vol)
+                if math.isfinite(val):
+                    volume = max(0.0, min(1.0, val))
+            raw_muted = prefs.get("player_muted")
+            if raw_muted is not None:
+                muted = raw_muted.strip().lower() == "true"
+        except Exception as e:
+            logger.warning(f"Could not load volume preferences: {e}")
+        return volume, muted
+
+    @staticmethod
+    def _save_volume_preferences(volume: float, muted: bool):
+        try:
+            prefs = read_preferences()
+            prefs["player_volume"] = f"{max(0.0, min(1.0, float(volume))):.2f}"
+            prefs["player_muted"] = "true" if muted else "false"
+            write_preferences(prefs)
+        except Exception as e:
+            logger.error(f"Error saving volume preferences: {e}")
+
+    def set_subtitle_scale(self, scale: float):
+        """Set subtitle overlay scale (clamped to 0.5..1.5) and persist."""
+        try:
+            value = float(scale)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(value):
+            return
+        value = max(0.5, min(1.5, value))
+        self._syncing_subtitle_scale = True
+        try:
+            slider = getattr(self, "subtitle_scale_slider", None)
+            if slider is not None:
+                slider.set_value(value)
+        finally:
+            self._syncing_subtitle_scale = False
+        mpv = getattr(self, "_mpv", None)
+        if mpv is not None:
+            try:
+                mpv.sub_scale = value
+            except Exception:
+                pass
+        saver = getattr(
+            self,
+            "_save_subtitle_scale_preference",
+            VideoPlayerWidget._save_subtitle_scale_preference,
+        )
+        saver(value)
 
     def _on_subtitle_scale_changed(self, scale):
+        if getattr(self, "_syncing_subtitle_scale", False):
+            return
         value = scale.get_value()
         if self._mpv is not None:
             try:
@@ -1969,3 +2585,4 @@ class VideoPlayerWidget(Gtk.Box):
             except OSError:  # pragma: no cover
                 pass
             self._temp_sub_path = None
+        VideoPlayerWidget._cleanup_fonts(self)

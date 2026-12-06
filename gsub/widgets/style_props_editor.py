@@ -15,7 +15,6 @@ Hosts read the selection with :meth:`get_target_styles` and
 """
 
 import copy
-import gettext
 
 import gi
 gi.require_version('Gtk', '4.0')
@@ -25,7 +24,7 @@ gi.require_version('PangoCairo', '1.0')
 from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango, PangoCairo
 
 from gsub.models import ASSStyle
-from gsub.resources import template_resource_path
+from gsub.resources import get_translator, template_resource_path
 from gsub.utils import (
     merge_font_families,
     parse_ass_color,
@@ -40,9 +39,7 @@ from gsub.widgets.style_widgets import (  # noqa: E402
     ChoiceRow,
 )
 
-# Same translation domain as the package-level gettext.install(); bound
-# explicitly so the `_` alias is visible to static analysis.
-_ = gettext.translation('gsub', fallback=True).gettext
+_ = get_translator()
 
 # The editable ASS preview sample: the key under which the user's custom
 # text is persisted in preferences.conf.
@@ -141,10 +138,36 @@ def update_ass_preview(label: Gtk.Label, css_provider: Gtk.CssProvider, style: A
         outline_col = ass_color_to_rgba(getattr(style, 'outline_color', None) or '') or Gdk.RGBA(0, 0, 0, 1)
 
         border_style = int(getattr(style, 'border_style', 1) or 1)
+        alignment = int(getattr(style, 'alignment', 2) or 2)
+        if alignment in (1, 4, 7):
+            label.set_xalign(0.0)
+            label.set_justify(Gtk.Justification.LEFT)
+        elif alignment in (3, 6, 9):
+            label.set_xalign(1.0)
+            label.set_justify(Gtk.Justification.RIGHT)
+        else:
+            label.set_xalign(0.5)
+            label.set_justify(Gtk.Justification.CENTER)
+
+        if alignment in (7, 8, 9):
+            label.set_valign(Gtk.Align.START)
+        elif alignment in (4, 5, 6):
+            label.set_valign(Gtk.Align.CENTER)
+        else:
+            label.set_valign(Gtk.Align.END)
+
         try:
             angle = float(getattr(style, 'angle', 0.0) or 0.0)
         except Exception:
             angle = 0.0
+        try:
+            scale_x = float(getattr(style, 'scale_x', 100.0) or 100.0) / 100.0
+        except Exception:
+            scale_x = 1.0
+        try:
+            scale_y = float(getattr(style, 'scale_y', 100.0) or 100.0) / 100.0
+        except Exception:
+            scale_y = 1.0
 
         css = ""
 
@@ -152,9 +175,14 @@ def update_ass_preview(label: Gtk.Label, css_provider: Gtk.CssProvider, style: A
         if fg is not None:
             label_props.append(f"color: {rgba_to_css(fg)}")
 
+        transforms = []
+        if abs(scale_x - 1.0) > 1e-4 or abs(scale_y - 1.0) > 1e-4:
+            transforms.append(f"scale({scale_x:.3f}, {scale_y:.3f})")
         if angle:
+            transforms.append(f"rotate({angle:.1f}deg)")
+        if transforms:
             label_props.append(
-                f"transform: rotate({angle:.1f}deg); transform-origin: center;")
+                f"transform: {' '.join(transforms)}; transform-origin: center")
 
         # The preview frame is meant to fill the viewport. We intentionally do
         # NOT apply the style's real MarginL/MarginR/MarginV here — that would

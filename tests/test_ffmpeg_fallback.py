@@ -92,12 +92,12 @@ class TestListSubtitleTracks:
         ffprobe_stub.responses = lambda cmd: _ffprobe_json([
             {"index": i, "codec_name": name, "codec_type": "subtitle"}
             for i, name in enumerate(
-                ("ass", "ssa", "subrip", "srt", "mov_text", "text"))
+                ("ass", "ssa", "subrip", "srt", "mov_text", "tx3g", "text", "webvtt"))
         ])
 
         tracks = list_subtitle_tracks("x")
         assert [t.codec_family for t in tracks] == [
-            "ass", "ssa", "srt", "srt", "srt", "srt"]
+            "ass", "ssa", "srt", "srt", "srt", "srt", "srt", "vtt"]
 
     def test_unknown_subtitle_codec_is_skipped(self, ffprobe_stub):
         # Image-based subtitle codecs cannot be copied to a text format.
@@ -213,6 +213,53 @@ class TestExtractTrack:
         with pytest.raises(ExtractionError, match="ffmpeg not found"):
             extract_track("x", 2, "out.ass")
 
+    def test_mov_text_transcodes_to_srt_not_copy(self, monkeypatch):
+        def _respond(cmd):
+            if cmd[0] == "ffprobe":
+                return _ffprobe_json([
+                    {"index": 1, "codec_name": "mov_text", "codec_type": "subtitle"}
+                ])
+            return _Completed(returncode=0)
+
+        stub = _SubprocessStub(_respond)
+        monkeypatch.setattr(ffmpeg_fallback, "subprocess", stub)
+
+        family = extract_track("/movie.mp4", 1, "/tmp/out.srt")
+        assert family == "srt"
+        ffmpeg_cmd, _ = stub.commands[1]
+        assert ffmpeg_cmd[ffmpeg_cmd.index("-c:s") + 1] == "srt"
+
+    def test_mov_text_transcodes_to_webvtt_for_vtt_out(self, monkeypatch):
+        def _respond(cmd):
+            if cmd[0] == "ffprobe":
+                return _ffprobe_json([
+                    {"index": 1, "codec_name": "mov_text", "codec_type": "subtitle"}
+                ])
+            return _Completed(returncode=0)
+
+        stub = _SubprocessStub(_respond)
+        monkeypatch.setattr(ffmpeg_fallback, "subprocess", stub)
+
+        extract_track("/movie.mp4", 1, "/tmp/out.vtt")
+        ffmpeg_cmd, _ = stub.commands[1]
+        assert ffmpeg_cmd[ffmpeg_cmd.index("-c:s") + 1] == "webvtt"
+
+    def test_webvtt_copies_when_vtt_out(self, monkeypatch):
+        def _respond(cmd):
+            if cmd[0] == "ffprobe":
+                return _ffprobe_json([
+                    {"index": 1, "codec_name": "webvtt", "codec_type": "subtitle"}
+                ])
+            return _Completed(returncode=0)
+
+        stub = _SubprocessStub(_respond)
+        monkeypatch.setattr(ffmpeg_fallback, "subprocess", stub)
+
+        family = extract_track("/movie.webm", 1, "/tmp/out.vtt")
+        assert family == "vtt"
+        ffmpeg_cmd, _ = stub.commands[1]
+        assert ffmpeg_cmd[ffmpeg_cmd.index("-c:s") + 1] == "copy"
+
 
 @pytest.mark.unit
 class TestFacadeWithFallbackBackend:
@@ -303,12 +350,51 @@ class TestFacadeTrackMatching:
         gst = {"index": 1, "language": None, "codec": None}
         assert extractors.detect_format("x.mkv", gst) == "srt"
 
-    def test_detect_format_single_track_fallback(self, monkeypatch):
+    def test_detect_format_no_single_track_fallback(self, monkeypatch, tmp_path):
         monkeypatch.setattr(_FakeBackend, "tracks", [
             extractors.SubtitleTrack(index=3, codec="ass", codec_family="ass"),
         ])
         gst = {"index": 9, "language": "zzz", "codec": None}
-        assert extractors.detect_format("x.mkv", gst) == "ass"
+        assert extractors.detect_format("x.mkv", gst) is None
+        with pytest.raises(extractors.UnsupportedSubtitleCodec):
+            extractors.extract_track_by_gst("x.mkv", gst, str(tmp_path / "o"))
+
+    @pytest.mark.parametrize(
+        "bitmap_codec",
+        [
+            "hdmv_pgs_subtitle",
+            "dvd_subtitle",
+            "dvb_subtitle",
+            "xsub",
+            "vobsub",
+            "pgs",
+        ],
+    )
+    def test_bitmap_codecs_rejected_without_fallback(
+        self, bitmap_codec, monkeypatch, tmp_path
+    ):
+        # Even when language matches or index=0 matches an ASS/SRT track, a
+        # bitmap/unsupported codec must return None / raise UnsupportedSubtitleCodec.
+        monkeypatch.setattr(_FakeBackend, "tracks", [
+            extractors.SubtitleTrack(
+                index=1, codec="ass", codec_family="ass", language="eng"
+            ),
+        ])
+        gst = {"index": 0, "language": "eng", "codec": bitmap_codec}
+        assert extractors.detect_format("x.mkv", gst) is None
+        with pytest.raises(extractors.UnsupportedSubtitleCodec):
+            extractors.extract_track_by_gst("x.mkv", gst, str(tmp_path / "o"))
+
+    def test_webvtt_detected_before_text(self, monkeypatch):
+        monkeypatch.setattr(_FakeBackend, "tracks", [
+            extractors.SubtitleTrack(
+                index=1, codec="webvtt", codec_family="vtt", language="eng"
+            ),
+        ])
+        gst = {"index": 0, "language": "eng", "codec": "text/vtt"}
+        assert extractors.detect_format("x.webm", gst) == "vtt"
+        assert extractors._gst_family("webvtt") == "vtt"
+        assert extractors._gst_family("text/plain") == "srt"
 
     def test_detect_format_no_match_returns_none(self):
         gst = {"index": 9, "language": "zzz", "codec": None}

@@ -16,25 +16,44 @@ def _finite(value, name):
     return result
 
 
-def timing_at_playhead(entry, seconds, endpoint, fmt, duration_seconds=None):
+def timing_at_playhead(
+    entry,
+    seconds,
+    endpoint,
+    fmt,
+    duration_seconds=None,
+    *,
+    preserve_duration: bool = False,
+):
     """Change one endpoint, preserving the other and ASS's 10 ms precision.
 
-    A playhead outside the video is clamped to its bounds. Invalid cue
-    durations are rejected instead of silently moving the other endpoint.
+    A playhead outside the video is clamped to its bounds. When
+    ``preserve_duration=True`` and moving ``start`` at or past ``end``, the
+    end time shifts forward to keep the cue's duration instead of failing.
     """
     if endpoint not in ("start", "end"):
         raise ValueError("Choose the start or end time")
     seconds = max(0.0, _finite(seconds, "Playhead"))
+    duration_ms = None
     if duration_seconds is not None:
         duration = _finite(duration_seconds, "Video duration")
         if duration > 0:
             seconds = min(seconds, duration)
+            duration_ms = int(round(duration * 1000))
+            if fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+                duration_ms = int(math.floor(duration * 100 + 1e-8)) * 10
     value = int(round(seconds * 1000))
-    if fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+    step_ms = 10 if fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA) else 1
+    if step_ms == 10:
         value = int(math.floor(seconds * 100 + 1e-8)) * 10
     start = entry.start_time.total_milliseconds
     end = entry.end_time.total_milliseconds
     if endpoint == "start":
+        if preserve_duration and value >= end:
+            old_dur = max(step_ms, end - start)
+            end = value + old_dur
+            if duration_ms is not None and end > duration_ms:
+                end = duration_ms
         start = value
     else:
         end = value

@@ -1,6 +1,6 @@
 project(
   'gsub',
-  version: '0.8',
+  version: '0.9',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.63.0',
   default_options: [
@@ -14,6 +14,7 @@ dependency('gtk4', version: '>= 4.14')
 dependency('glib-2.0')
 
 gnome = import('gnome')
+i18n = import('i18n')
 
 # --- Python -----------------------------------------------------------------
 python = import('python').find_installation('python3')
@@ -53,6 +54,7 @@ blueprint_names = [
   'style-props-editor',
   'batch-style-props',
   'batch-rename-dialog',
+  'preferences-dialog',
 ]
 
 compiled_ui = []
@@ -137,6 +139,9 @@ foreach src : package_files
   )
 endforeach
 
+# --- Translations -----------------------------------------------------------
+subdir('po')
+
 # --- Post-install -----------------------------------------------------------
 # Refresh icon and desktop caches after install. No glib_compile_schemas: the
 # app installs no GSettings schemas, and glib-compile-schemas fails when the
@@ -152,4 +157,5 @@ test('pytest',
   args: ['-m', 'pytest', meson.current_source_dir() / 'tests'],
   workdir: meson.current_source_dir(),
   env: {'PYTHONPATH': meson.current_source_dir()},
+  timeout: 180,
 )

@@ -305,3 +305,35 @@ class TestSplitOverrideBlocks:
         assert clean == 'onetwo\nthree\nfourfive'
         assert anchors == [(0, '\\a'), (3, '\\b'), (7, '\\c'), (17, '\\d')]
         assert _recompose(clean, anchors) == text
+
+
+@pytest.mark.unit
+@pytest.mark.parser
+class TestCaseInsensitiveAndRecursiveTags:
+    @pytest.mark.parametrize('seg,expected_name,expected_args,expected_raw', [
+        ('FNGeorgia', 'fn', ['Georgia'], '\\FNGeorgia'),
+        ('RDefault', 'r', ['Default'], '\\RDefault'),
+        ('AN8', 'an', ['8'], '\\AN8'),
+        ('FSCX125', 'fscx', ['125'], '\\FSCX125'),
+        ('K20', 'k', ['20'], '\\K20'),
+        ('Pos(10,20)', 'pos', ['10', '20'], '\\Pos(10,20)'),
+    ])
+    def test_case_insensitive_known_tag_lookup(self, seg, expected_name, expected_args, expected_raw):
+        tag = parse_tag_segment(seg)
+        assert tag is not None
+        assert tag.name == expected_name
+        assert tag.args == expected_args
+        assert tag.raw == expected_raw
+
+    def test_recursive_t_extraction(self):
+        text = r'{\t(0,500,\blur25\fscy50\t(100,200,\frz45))}hello'
+        flat = extract_override_tags(text)
+        assert [t.name for t in flat] == ['t']
+        assert flat[0].children is None
+
+        rec = extract_override_tags(text, recursive=True)
+        assert [t.name for t in rec] == ['t', 'blur', 'fscy', 't', 'frz']
+        assert rec[0].children is not None
+        assert [c.name for c in rec[0].children] == ['blur', 'fscy', 't', 'frz']
+        assert rec[1].args == ['25']
+        assert rec[4].args == ['45']

@@ -77,3 +77,34 @@ def test_batch_icon_is_bundled():
     install_icons()
     theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
     assert theme.has_icon("gsub-documents-symbolic")
+
+
+def test_recent_files_group_visibility_and_activation():
+    view = _make_view()
+    assert view.recent_group.get_visible() is False
+
+    view.set_recent_files([
+        {"path": "/tmp/episode1.ass", "kind": "subtitle", "timestamp": 200.0},
+        {"path": "/tmp/movie.mkv", "kind": "video", "timestamp": 100.0},
+    ])
+    assert view.recent_group.get_visible() is True
+    assert len(view._recent_rows) == 2
+
+    activated = []
+    cleared = []
+    view.connect("recent-file-activated", lambda _v, p, k: activated.append((p, k)))
+    view.connect("clear-recent-requested", lambda _v: cleared.append(True))
+
+    view._recent_rows[0].emit("activated")
+    view._recent_rows[1].emit("activated")
+    view.clear_recent_button.emit("clicked")
+
+    assert activated == [
+        ("/tmp/episode1.ass", "subtitle"),
+        ("/tmp/movie.mkv", "video"),
+    ]
+    assert cleared == [True]
+
+    view.set_recent_files([])
+    assert view.recent_group.get_visible() is False
+    assert view._recent_rows == []

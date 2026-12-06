@@ -134,6 +134,15 @@ class StubPlayer:
     def set_selected_position(self, position):
         self.calls.append(("set_selected_position", position))
 
+    def set_selected_positions(self, positions):
+        self.calls.append(("set_selected_positions", list(positions)))
+
+    def set_timeline_preferences(self, snap_enabled=True, auto_follow=True):
+        self.calls.append(("set_timeline_preferences", snap_enabled, auto_follow))
+
+    def set_playback_settings(self, settings):
+        self.calls.append(("set_playback_settings", settings))
+
     def get_available_tracks(self):
         return self.audio_tracks, self.subtitle_tracks
 
@@ -1160,6 +1169,7 @@ class TestWindowKeyController:
             "win.remove-entry"}
 
     def test_space_toggles_playback_with_a_video(self, window):
+        window._navigate_to_editor()
         window.current_video_file = "/movies/example.mkv"
         window.video_player.calls.clear()
 
@@ -1170,6 +1180,7 @@ class TestWindowKeyController:
         assert window.video_player.named("toggle_play_pause") == [()]
 
     def test_space_without_video_is_consumed_but_silent(self, window):
+        window._navigate_to_editor()
         window.current_video_file = None
         window.video_player.calls.clear()
 
@@ -1182,6 +1193,7 @@ class TestWindowKeyController:
         assert window.video_player.calls == []
 
     def test_period_and_comma_frame_step(self, window):
+        window._navigate_to_editor()
         window.current_video_file = "/movies/example.mkv"
         window.video_player.calls.clear()
 
@@ -1234,6 +1246,7 @@ class TestSelectTracksWithoutDocument:
     """win.select-tracks needs a loaded video, not a subtitle document."""
 
     def test_action_enabled_without_document(self, window):
+        window._navigate_to_editor()
         window.document = None
         window._update_document_actions()
 
@@ -1343,7 +1356,7 @@ class TestCompatibilityFixes:
     def test_srt_documents_have_no_compat_issues(self, window, tmp_path):
         _open(window, tmp_path, "plain.srt", SRT_CONTENT)
         assert window.compat_issues == []
-        assert window.compat_btn.get_sensitive() is False
+        assert window.compat_btn.get_sensitive() is True
 
     def test_style_edit_refreshes_compat(self, window, tmp_path):
         # Regression: fixing a style by hand (e.g. ScaleX in the styles
@@ -1654,6 +1667,7 @@ class TestEditingTools:
         assert window.document.entries[0].start_time.total_milliseconds == 600
         assert window.document.entries[1].text == "Second subtitle"
         assert not window.editor_panel.get_sensitive()
+        assert window.editor_panel._multi_positions == [0, 1]
 
     def test_format_conversion_flushes_draft_and_discards_old_document_history(self, window, tmp_path):
         _open(window, tmp_path, "convert.srt", SRT_CONTENT)
@@ -1838,6 +1852,11 @@ class TestBatchUndoRedo:
         self._apply(window, 2000)
         assert not window.batch_command_manager.can_redo()
         window.batch_file_list.remove_file(items[1])
+        # Removing an untouched file preserves history for the remaining file.
+        assert window.batch_command_manager.can_undo()
+        assert window.lookup_action("undo").get_enabled()
+        # Removing the modified file prunes the command that referenced it.
+        window.batch_file_list.remove_file(items[0])
         assert not window.batch_command_manager.can_undo()
         assert not window.lookup_action("undo").get_enabled()
         window._navigate_to_editor()
@@ -1957,3 +1976,618 @@ class TestBatchRenameDialog:
         other = self._make(window)
         other.on_cancel_clicked(None)
         assert other.is_confirmed() is False
+
+
+@pytest.mark.integration
+class TestM5WindowIntegration:
+    """End-to-end integration tests for Milestone 5 wiring."""
+
+    def test_preferences_live_sync(self, window):
+        from gsub.preferences import AppPreferences
+
+        assert window.lookup_action("preferences") is not None
+        prefs = AppPreferences(
+            timeline_snap_enabled=False,
+            timeline_auto_follow=False,
+            text_undo_coalesce_ms=250,
+            highlight_quality_issues_live=False,
+            default_new_format="vtt",
+        )
+        window._apply_preferences(prefs)
+        assert window._preferences.text_undo_coalesce_ms == 250
+        assert ("set_timeline_preferences", False, False) in window.video_player.calls
+        assert window.editor_panel._highlight_quality_live is False
+
+        window._create_new_document()
+        assert window.document.format == SubtitleFormat.VTT
+
+    def test_recent_files_and_home_action(self, window, tmp_path):
+        from gsub.preferences import get_recent_files
+
+        _open(window, tmp_path, "recent.srt", SRT_CONTENT)
+        assert window.current_view == "editor"
+        items = get_recent_files(config_dir=window._get_config_dir())
+        assert any(it["path"].endswith("recent.srt") and it["kind"] == "subtitle" for it in items)
+
+        window.load_video_path(str(tmp_path / "clip.mkv"))
+        items = get_recent_files(config_dir=window._get_config_dir())
+        assert any(it["path"].endswith("clip.mkv") and it["kind"] == "video" for it in items)
+
+        window.activate_action("win.home", None)
+        assert window.current_view == "home"
+        assert not window.lookup_action("save").get_enabled()
+        assert not window.lookup_action("undo").get_enabled()
+
+        window._on_clear_recent_requested()
+        assert get_recent_files(config_dir=window._get_config_dir()) == []
+        assert len(window.home_screen._recent_rows) == 0
+
+    def test_view_scoped_action_isolation(self, window, tmp_path):
+        window.batch_file_list.clear()
+        _open(window, tmp_path, "scope.srt", SRT_CONTENT)
+        assert window.lookup_action("add-entry").get_enabled()
+        assert window.lookup_action("sort-by-time").get_enabled()
+
+        window._navigate_to_batch()
+        assert not window.lookup_action("add-entry").get_enabled()
+        assert not window.lookup_action("sort-by-time").get_enabled()
+        assert not window.lookup_action("save").get_enabled()
+        assert not window.lookup_action("save-as").get_enabled()
+
+        p = tmp_path / "b.srt"
+        p.write_text(SRT_CONTENT, encoding="utf-8")
+        window._add_batch_files([Gio.File.new_for_path(str(p))])
+        assert window.lookup_action("save-as").get_enabled()
+        assert not window.lookup_action("save").get_enabled()
+        assert window.lookup_action("replace").get_enabled()
+
+        window.batch_file_list.clear()
+        window._navigate_to_editor()
+        assert window.lookup_action("add-entry").get_enabled()
+
+    def test_selection_action_boundaries(self, window, tmp_path):
+        _open(window, tmp_path, "sel.srt", SRT_CONTENT)
+        window.subtitle_list.select_entry(-1)
+        _pump()
+        assert not window.lookup_action("insert-above").get_enabled()
+        assert not window.lookup_action("move-up").get_enabled()
+        assert not window.lookup_action("move-down").get_enabled()
+        assert window.lookup_action("sort-by-time").get_enabled()
+        assert window.lookup_action("time-shift").get_enabled()
+
+        _select(window, 0)
+        assert window.lookup_action("insert-above").get_enabled()
+        assert not window.lookup_action("move-up").get_enabled()
+        assert window.lookup_action("move-down").get_enabled()
+
+        _select(window, 2)
+        assert window.lookup_action("move-up").get_enabled()
+        assert not window.lookup_action("move-down").get_enabled()
+
+    def test_multi_cue_move_and_ass_metadata(self, window, tmp_path):
+        ass_3 = ASS_CONTENT + "\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,Third line\n"
+        _open(window, tmp_path, "meta.ass", ass_3)
+        _select(window, 0)
+        window._on_entry_metadata_changed(None, 0, 3, "Alice", "Scroll")
+        assert window.document.entries[0].layer == 3
+        assert window.document.entries[0].actor == "Alice"
+        assert window.document.entries[0].effect == "Scroll"
+
+        window.subtitle_list.select_entry(1, clear_others=False)
+        _pump()
+        assert window.editor_panel.get_sensitive()
+        window._on_multi_metadata_changed(None, [0, 1], 2, "Bob", "")
+        assert window.document.entries[0].actor == "Bob"
+        assert window.document.entries[1].actor == "Bob"
+
+        window.activate_action("win.move-down", None)
+        assert [e.text for e in window.document.entries] == [
+            "Third line",
+            "{\\blur(99)}Hello there",
+            "Second line",
+        ]
+        window._on_undo(None, None)
+        assert [e.text for e in window.document.entries] == [
+            "{\\blur(99)}Hello there",
+            "Second line",
+            "Third line",
+        ]
+
+    def test_timing_tools_and_text_transforms(self, window, tmp_path):
+        overlapping = (
+            "1\n00:00:01,000 --> 00:00:03,000\nhello world\n\n"
+            "2\n00:00:02,000 --> 00:00:04,000\n<i>(SIGH)</i> second\n"
+        )
+        _open(window, tmp_path, "tools.srt", overlapping)
+        window.activate_action("win.resolve-overlaps", None)
+        assert window.document.entries[0].end_time.total_milliseconds <= 2000
+
+        window.subtitle_list.select_entry(0)
+        _pump()
+        window.activate_action("win.transform-case-upper", None)
+        assert window.document.entries[0].text == "HELLO WORLD"
+
+        window.subtitle_list.select_entry(1)
+        _pump()
+        window.activate_action("win.strip-tags", None)
+        window.activate_action("win.strip-sdh", None)
+        assert window.document.entries[1].text.strip() == "second"
+
+    def test_timeline_multi_adjust_create_and_playhead_cue(self, window, tmp_path):
+        _open(window, tmp_path, "tl.srt", SRT_CONTENT)
+        window.current_video_file = str(tmp_path / "v.mkv")
+        window.video_player.position = 5.0
+        window._update_document_actions()
+
+        window._on_regions_adjusted(None, [(0, 600, 2100), (1, 3100, 4600)])
+        assert window.document.entries[0].start_time.total_milliseconds == 600
+        assert window.document.entries[1].end_time.total_milliseconds == 4600
+        window._on_undo(None, None)
+        assert window.document.entries[0].start_time.total_milliseconds == 500
+
+        window._on_region_created(None, 2200, 2900)
+        assert len(window.document.entries) == 4
+        window.activate_action("win.create-cue-at-playhead", None)
+        assert len(window.document.entries) == 5
+        assert any(e.start_time.total_milliseconds == 5000 for e in window.document.entries)
+
+    def test_vtt_save_and_encoding_reopen(self, window, tmp_path):
+        _open(window, tmp_path, "sample.vtt", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello VTT\n")
+        assert window.document.format == SubtitleFormat.VTT
+
+        out_vtt = tmp_path / "out.vtt"
+        assert window._save_document(str(out_vtt))
+        assert "WEBVTT" in out_vtt.read_text(encoding="utf-8")
+
+        cp_path = tmp_path / "cp1252.srt"
+        cp_path.write_bytes("1\n00:00:01,000 --> 00:00:02,000\nCafé\n".encode("cp1252"))
+        window.document.modified = False
+        window.open_file(Gio.File.new_for_path(str(cp_path)))
+        assert window._reopen_with_encoding("cp1252")
+        assert "Café" in window.document.entries[0].text
+
+    def test_track_selection_indices_and_media_error(self, window, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        dialog = SimpleNamespace(
+            get_extract_selected=lambda: False,
+            close=lambda: None,
+        )
+        window._on_tracks_selected(dialog, 0, -1)
+        assert ("set_audio_track", 0) in window.video_player.calls
+        window._on_tracks_selected(dialog, -1, -1)
+        assert ("set_audio_track", -1) in window.video_player.calls
+
+        errors = []
+        monkeypatch.setattr(window, "_show_error", errors.append)
+        window._on_media_error(None, "Broken video")
+        assert errors == ["Broken video"]
+
+    def test_compat_fix_all_and_srt_validation(self, window, tmp_path):
+        bad_srt = "1\n00:00:01,000 --> 00:00:02,000\n<i>Unclosed tag in SRT\n"
+        _open(window, tmp_path, "tags.srt", bad_srt)
+        assert any(i.code == "srt.unbalanced_tags" for i in window.compat_issues)
+
+        bad_ass = (
+            ASS_CONTENT
+            .replace("100.0,100.0,0.0,0.0", "100.0,100.0,5.0,0.0")
+            .replace("Second line", "مرحبا")
+        )
+        _open(window, tmp_path, "fixall.ass", bad_ass)
+        assert any(i.fix and i.fix.get("kind") == "spacing" for i in window.compat_issues)
+        assert any(i.fix and i.fix.get("kind") == "color" for i in window.compat_issues)
+        assert any(i.fix and i.fix.get("kind") == "blur" for i in window.compat_issues)
+        window._apply_all_compat_fixes()
+        assert not any(i.fix for i in window.compat_issues)
+
+    def test_batch_combined_ass_ssa_and_target_paths_conflict(self, window, tmp_path):
+        ass_file = tmp_path / "a.ass"
+        ssa_file = tmp_path / "b.ssa"
+        ass_file.write_text(ASS_CONTENT, encoding="utf-8")
+        ssa_file.write_text(ASS_CONTENT, encoding="utf-8")
+        window._navigate_to_batch()
+        added = window._add_batch_files([
+            Gio.File.new_for_path(str(ass_file)),
+            Gio.File.new_for_path(str(ssa_file)),
+        ])
+        assert added == 2
+
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        target_a = out_dir / "a.ass"
+        _open(window, tmp_path, str(target_a), ASS_CONTENT)
+        window.document.entries[0].text = "Editor dirty copy"
+        window.document.modified = True
+        items = window.batch_file_list.get_all_files()
+        with pytest.raises(ValueError):
+            window._batch_save_plan(items, target_paths={id(items[0]): str(target_a)})
+        window.batch_file_list.clear()
+        assert window.batch_format is None
+
+    def test_find_replace_live_selection_tracking_across_select_entry(self, window, tmp_path):
+        _open(window, tmp_path, "fr_live.srt", SRT_CONTENT)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        window._on_replace(None, None)
+        dialog = window._replace_dialog
+        assert dialog is not None
+        try:
+            dialog.search_entry.set_text("subtitle")
+            dialog.selection_only.set_active(True)
+            _pump()
+            assert [m.position for m in dialog.matches] == [0]
+
+            window.subtitle_list.select_entry(1)
+            _pump()
+            assert dialog.selection_only.get_active() is True
+            assert [m.position for m in dialog.matches] == [1]
+        finally:
+            dialog.close()
+
+    def test_save_selected_as_overwrite_dialog_and_row_updates(
+        self, window, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from gsub.widgets.batch_file_list import BatchFileRow
+
+        window.batch_file_list.clear()
+        window.batch_operations.reset()
+        window.batch_command_manager.clear()
+
+        src_dir = tmp_path / "src"
+        out_dir = tmp_path / "out"
+        src_dir.mkdir()
+        out_dir.mkdir()
+        src = src_dir / "ep01.srt"
+        src.write_text(SRT_CONTENT, encoding="utf-8")
+        existing = out_dir / "ep01.srt"
+        existing.write_text("stale content", encoding="utf-8")
+
+        window._add_batch_files([Gio.File.new_for_path(str(src))])
+        window._navigate_to_batch()
+        item = window.batch_file_list.get_all_files()[0]
+        row = BatchFileRow()
+        row.bind(item, lambda _it: None)
+
+        window.batch_operations.offset_row.set_value(500)
+        window._on_batch_confirm_closed(
+            SimpleNamespace(is_confirmed=lambda: True), [item]
+        )
+        assert item.modified is True
+        assert window.batch_save_btn.get_sensitive() is True
+        assert window.batch_undo_button.get_sensitive() is True
+
+        rename_dialogs = []
+        alerts = []
+
+        class FakeAlert:
+            def __init__(self, heading, body):
+                self.heading = heading
+                self.body = body
+                self.responses = {}
+                alerts.append(self)
+
+            def add_response(self, rid, label):
+                self.responses[rid] = label
+
+            def set_response_appearance(self, *args):
+                pass
+
+            def set_default_response(self, *args):
+                pass
+
+            def set_close_response(self, *args):
+                pass
+
+            def choose(self, parent, cancellable, cb):
+                self._cb = cb
+
+            def choose_finish(self, task):
+                return task
+
+        monkeypatch.setattr(window_module.Adw.AlertDialog, "new", FakeAlert)
+        orig_rename_cls = window_module.BatchRenameDialog
+
+        def capture_rename(*args, **kwargs):
+            dlg = orig_rename_cls(*args, **kwargs)
+            rename_dialogs.append(dlg)
+            return dlg
+
+        monkeypatch.setattr(orig_rename_cls, "present", lambda self, *a: None)
+        monkeypatch.setattr(orig_rename_cls, "close", lambda self: self.emit("closed"))
+        monkeypatch.setattr(window_module, "BatchRenameDialog", capture_rename)
+
+        folder_dialog = SimpleNamespace(
+            select_folder_finish=lambda _res: Gio.File.new_for_path(str(out_dir))
+        )
+        window._on_batch_save_dir_selected(folder_dialog, None, [item])
+        assert len(rename_dialogs) == 1
+        rename_dlg = rename_dialogs[0]
+        assert rename_dlg.get_disk_collisions() == ["ep01.srt"]
+
+        rename_dlg.on_save(None)
+        _pump()
+        assert len(alerts) == 1
+        assert "ep01.srt" in alerts[0].body
+        assert existing.read_text(encoding="utf-8") == "stale content"
+
+        # Cancel leaves file untouched and modified state intact.
+        alerts[0]._cb(alerts[0], "cancel")
+        assert existing.read_text(encoding="utf-8") == "stale content"
+        assert item.modified is True
+
+        # Re-open and confirm Overwrite writes new destination and updates BatchFileRow.
+        window._on_batch_save_dir_selected(folder_dialog, None, [item])
+        rename_dialogs[-1].on_save(None)
+        _pump()
+        alerts[-1]._cb(alerts[-1], "overwrite")
+        assert item.modified is False
+        assert item.file_path == str(existing)
+        assert row.get_title() == "ep01.srt"
+        assert row.get_subtitle() == str(existing)
+        assert "00:00:01,000" in existing.read_text(encoding="utf-8")
+        assert window.batch_save_btn.get_sensitive() is False
+        assert window.batch_undo_button.get_sensitive() is True
+        row.unbind()
+        window.batch_file_list.clear()
+
+    def test_batch_format_conversion_updates_extension_and_undo_restores(
+        self, window, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from gsub.widgets.batch_file_list import BatchFileRow
+
+        window.batch_file_list.clear()
+        window.batch_operations.reset()
+        window.batch_command_manager.clear()
+
+        src = tmp_path / "episode.srt"
+        src.write_text(SRT_CONTENT, encoding="utf-8")
+        window._add_batch_files([Gio.File.new_for_path(str(src))])
+        window._navigate_to_batch()
+        item = window.batch_file_list.get_all_files()[0]
+        row = BatchFileRow()
+        row.bind(item, lambda _it: None)
+
+        # Select ASS (.ass) in target_format_row (index 2).
+        window.batch_operations.target_format_row.set_selected(2)
+        window._on_batch_confirm_closed(
+            SimpleNamespace(is_confirmed=lambda: True), [item]
+        )
+        assert item.document.format == SubtitleFormat.ASS
+        assert item.file_path == str(tmp_path / "episode.ass")
+        assert item.filename == "episode.ass"
+        assert row.get_title() == "episode.ass"
+        assert "ASS format" in window.status_bar.get_text()
+
+        # Save Selected As… defaults to .ass extension.
+        out_dir = tmp_path / "out_ass"
+        out_dir.mkdir()
+        captured_renames = []
+        orig_rename_cls = window_module.BatchRenameDialog
+
+        def capture_rename(*args, **kwargs):
+            dlg = orig_rename_cls(*args, **kwargs)
+            captured_renames.append(dlg)
+            return dlg
+
+        monkeypatch.setattr(orig_rename_cls, "present", lambda self, *a: None)
+        monkeypatch.setattr(orig_rename_cls, "close", lambda self: self.emit("closed"))
+        monkeypatch.setattr(window_module, "BatchRenameDialog", capture_rename)
+        folder_dialog = SimpleNamespace(
+            select_folder_finish=lambda _res: Gio.File.new_for_path(str(out_dir))
+        )
+        window._on_batch_save_dir_selected(folder_dialog, None, [item])
+        assert captured_renames[0].get_output_names() == ["episode.ass"]
+
+        # Undo restores .srt path, format, and clean state.
+        window._on_undo(None, None)
+        assert item.document.format == SubtitleFormat.SRT
+        assert item.file_path == str(src)
+        assert row.get_title() == "episode.srt"
+        assert item.modified is False
+        row.unbind()
+        window.batch_file_list.clear()
+
+    def test_utf8_bom_reopen_and_utf16le_bom_export_roundtrip(self, window, tmp_path):
+        import codecs
+
+        bom_ass = codecs.BOM_UTF8 + ASS_CONTENT.encode("utf-8")
+        bom_path = tmp_path / "bom.ass"
+        bom_path.write_bytes(bom_ass)
+        window._open_file_now(Gio.File.new_for_path(str(bom_path)))
+        assert window._reopen_with_encoding("utf-8") is True
+        assert window.document.format == SubtitleFormat.ASS
+        assert len(window.document.entries) == 2
+
+        utf16_out = tmp_path / "exported_u16.srt"
+        _open(window, tmp_path, "src.srt", SRT_CONTENT)
+        assert window._save_document(str(utf16_out), encoding="utf-16-le") is True
+        raw_out = utf16_out.read_bytes()
+        assert raw_out.startswith(codecs.BOM_UTF16_LE)
+
+        # Reopen with auto-detection cleanly decodes the exported UTF-16-LE BOM file.
+        window._open_file_now(Gio.File.new_for_path(str(utf16_out)), encoding="auto")
+        assert window.document.encoding == "utf-16-le"
+        assert [e.text for e in window.document.entries] == [
+            "First subtitle", "Second subtitle", "Third subtitle"
+        ]
+
+    def test_find_replace_highlight_maps_ass_raw_and_srt_visible(self, window, tmp_path):
+        ass_tagged = ASS_CONTENT.replace("{\\blur(99)}Hello there", "{\\i1}Hello world")
+        _open(window, tmp_path, "hl.ass", ass_tagged)
+        _select(window, 0)
+        window._on_replace(None, None)
+        dialog = window._replace_dialog
+        try:
+            # ASS raw search: "{\i1}" (5 chars) is stripped in EditorPanel buffer.
+            dialog.field_dropdown.set_selected(1)  # "raw"
+            dialog.search_entry.set_text("world")
+            _pump()
+            assert dialog.matches and dialog.matches[0].field == "raw"
+            start_it, end_it = window.editor_panel.text_buffer.get_bounds()
+            assert window.editor_panel.text_buffer.get_text(start_it, end_it, False) == "Hello world"
+            # Verify highlight tag covers "world" at (6, 11) in clean buffer.
+            tag = window.editor_panel._match_tag
+            assert window.editor_panel.text_buffer.get_iter_at_offset(6).starts_tag(tag)
+            assert window.editor_panel.text_buffer.get_iter_at_offset(11).ends_tag(tag)
+
+            # Match inside override tag clears highlight instead of misaligning.
+            dialog.search_entry.set_text("i1")
+            _pump()
+            assert dialog.matches
+            assert not window.editor_panel.text_buffer.get_iter_at_offset(0).has_tag(tag)
+        finally:
+            dialog.close()
+
+        srt_tagged = "1\n00:00:01,000 --> 00:00:02,000\n<i>Hello</i> world\n"
+        _open(window, tmp_path, "hl.srt", srt_tagged)
+        _select(window, 0)
+        window._on_replace(None, None)
+        dialog = window._replace_dialog
+        try:
+            dialog.field_dropdown.set_selected(0)  # "visible"
+            dialog.search_entry.set_text("world")
+            _pump()
+            tag = window.editor_panel._match_tag
+            # In SRT raw buffer "<i>Hello</i> world", "world" is at offsets (13, 18).
+            assert window.editor_panel.text_buffer.get_iter_at_offset(13).starts_tag(tag)
+            assert window.editor_panel.text_buffer.get_iter_at_offset(18).ends_tag(tag)
+        finally:
+            dialog.close()
+
+    def test_compatibility_and_batch_action_isolation(self, window, tmp_path):
+        _open(window, tmp_path, "iso.ass", ASS_CONTENT)
+        window.current_video_file = "/movies/example.mkv"
+        window._update_document_actions()
+        assert window.lookup_action("save").get_enabled() is True
+        assert window.lookup_action("open").get_enabled() is True
+        assert window.lookup_action("seek-nudge-forward").get_enabled() is True
+        assert window.lookup_action("frame-step").get_enabled() is True
+
+        # Entering Compatibility view disables editor/file/timeline actions.
+        window._on_compat_toggle(window.compat_btn)
+        assert window.content_stack.get_visible_child_name() == "compatibility"
+        for name in ("save", "save-as", "open", "new", "add-entry",
+                     "seek-nudge-forward", "frame-step", "seek-to-selection",
+                     "play-pause", "go-to-time", "undo", "redo"):
+            assert window.lookup_action(name).get_enabled() is False, name
+
+        # Leaving Compatibility view restores editor actions.
+        window._on_compat_toggle(window.compat_btn)
+        assert window.content_stack.get_visible_child_name() == "main"
+        assert window.lookup_action("save").get_enabled() is True
+        assert window.lookup_action("seek-nudge-forward").get_enabled() is True
+
+        # Entering Batch view disables editor timeline shortcuts while keeping go-to-time.
+        window._navigate_to_batch()
+        for name in ("seek-nudge-back", "seek-nudge-forward", "frame-step",
+                     "frame-back-step", "seek-to-selection", "play-pause"):
+            assert window.lookup_action(name).get_enabled() is False, name
+        assert window.lookup_action("go-to-time").get_enabled() is True
+
+        window.video_player.calls.clear()
+        assert window._on_window_key_pressed(
+            None, Gdk.keyval_from_name("Left"), 0, 0
+        ) is False
+        assert window._on_window_key_pressed(
+            None, Gdk.keyval_from_name("space"), 0, 0
+        ) is False
+        assert window.video_player.calls == []
+        window.current_video_file = None
+        window._navigate_to_editor()
+
+    def test_preferences_live_sync_preserves_player_conf_and_syncs_widgets(
+        self, window, tmp_path, monkeypatch
+    ):
+        from gsub.preferences import AppPreferences, save_preferences
+        from gsub.quality import QualitySettings
+
+        base = AppPreferences(default_volume=0.8, subtitle_scale=1.0)
+        # Simulate live player adjustments written to preferences.conf.
+        conf_path = tmp_path / "conf_dir"
+        conf_path.mkdir()
+        monkeypatch.setattr(window, "_get_config_dir", lambda: str(conf_path))
+        save_preferences(base, config_dir=str(conf_path))
+        (conf_path / "preferences.conf").write_text(
+            "\n".join([
+                "player_volume=0.35",
+                "player_muted=true",
+                "waveform_enabled=true",
+                "playback_speed=1.25",
+                "cue_pre_roll_ms=200",
+                "cue_post_roll_ms=300",
+                "subtitle_scale=1.2",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # Open PreferencesDialog via _on_preferences (prevent modal present).
+        opened = []
+        orig_prefs_cls = window_module.PreferencesDialog
+
+        def capture_prefs(*args, **kwargs):
+            dlg = orig_prefs_cls(*args, **kwargs)
+            opened.append(dlg)
+            return dlg
+
+        monkeypatch.setattr(orig_prefs_cls, "present", lambda self, *a: None)
+        monkeypatch.setattr(window_module, "PreferencesDialog", capture_prefs)
+        window._on_preferences(None, None)
+        assert len(opened) == 1
+        assert opened[0].preferences.default_volume == pytest.approx(0.35)
+        assert opened[0].preferences.player_muted is True
+        assert opened[0].preferences.default_waveform_enabled is True
+        assert opened[0].preferences.playback_speed == pytest.approx(1.25)
+        assert opened[0].preferences.subtitle_scale == pytest.approx(1.2)
+
+        # Also test _apply_preferences forwards all live settings including open QualityPanel.
+        _open(window, tmp_path, "prefs_q.srt", SRT_CONTENT)
+        window._on_quality_check(None, None)
+        q_panel = window._quality_dialog
+        recorded = []
+
+        class FullPlayer(StubPlayer):
+            def set_waveform_cache_max_mb(self, val):
+                recorded.append(("cache", val))
+
+            def set_volume(self, vol, muted=None):
+                recorded.append(("volume", vol, muted))
+
+            def set_waveform_enabled(self, enabled):
+                recorded.append(("waveform", enabled))
+
+            def set_subtitle_scale(self, scale):
+                recorded.append(("scale", scale))
+
+        orig_player = window.video_player
+        window.video_player = FullPlayer()
+        try:
+            updated = AppPreferences(
+                default_volume=0.45,
+                player_muted=True,
+                default_waveform_enabled=True,
+                waveform_cache_max_mb=350,
+                subtitle_scale=1.3,
+                quality_settings=QualitySettings(max_cps=18.0),
+            )
+            window._apply_preferences(updated, sync_player_prefs=True)
+            assert ("cache", 350) in recorded
+            assert ("volume", 0.45, True) in recorded
+            assert ("waveform", True) in recorded
+            assert ("scale", 1.3) in recorded
+            assert q_panel.settings.max_cps == 18.0
+        finally:
+            window.video_player = orig_player
+            window._close_document_dialogs()
+
+    def test_clean_subtitle_html_preserves_br_as_newlines(self, window, tmp_path):
+        srt_file = tmp_path / "br.srt"
+        srt_file.write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\n<i>Line one</i><br/><b>Line two</b>\n",
+            encoding="utf-8",
+        )
+        window._clean_subtitle_html(str(srt_file))
+        cleaned = srt_file.read_text(encoding="utf-8")
+        assert "Line one\nLine two" in cleaned

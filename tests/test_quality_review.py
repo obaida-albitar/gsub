@@ -242,3 +242,66 @@ def test_line_count_issue_can_preview_rebalance():
     state = review(cue("One\ntwo\nthree"))
     choose(state, "text.line_count")
     assert state.preview_rebalance().after == "One two three"
+
+
+@pytest.mark.parametrize("fmt", [SubtitleFormat.SRT, SubtitleFormat.ASS])
+def test_quick_fixes_cover_all_nine_quality_codes(fmt):
+    settings = QualitySettings(
+        max_cps=10.0,
+        max_chars_per_line=25,
+        max_lines=2,
+        min_duration_ms=1000,
+        max_duration_ms=5000,
+        min_gap_ms=100,
+        check_overlaps=True,
+    )
+    entries = [
+        cue("A" * 10 + " " + "B" * 20, 0, 4000),              # 0: line_length
+        cue("L1\nL2\nL3", 5000, 7000),                          # 1: line_count
+        cue("Prev overlap", 8000, 11000),                      # 2
+        cue("Overlap", 10000, 12000),                          # 3: timing.overlap (with 2)
+        cue("Prev gap", 13000, 15000),                         # 4
+        cue("Small gap", 15040, 17000),                        # 5: timing.small_gap (with 4)
+        cue("Short", 20000, 20400),                            # 6: timing.too_short
+        cue("Long", 25000, 33000),                             # 7: timing.too_long
+        cue("Bad dur", 35000, 35000),                          # 8: timing.invalid_duration
+        cue("Fast reading speed text!", 40000, 41000),         # 9: text.reading_speed (24 chars in 1s)
+        cue("", 50000, 52000),                                 # 10: text.empty
+    ]
+    doc = SubtitleDocument(fmt, entries=entries)
+    doc.reindex()
+    state = QualityReview(doc, settings)
+    manager = CommandManager()
+
+    expected_codes = [
+        "text.line_length",
+        "text.line_count",
+        "timing.overlap",
+        "timing.small_gap",
+        "timing.too_short",
+        "timing.too_long",
+        "timing.invalid_duration",
+        "text.reading_speed",
+        "text.empty",
+    ]
+    for code in expected_codes:
+        choose(state, code)
+        preview = state.preview_fix()
+        cmd = state.command_for_fix_preview(preview)
+        manager.execute(cmd)
+        state.refresh()
+
+    # Check ASS 10ms quantization and resolved outcomes
+    assert "\n" in doc.entries[0].text
+    assert doc.entries[1].text == "L1 L2 L3"
+    assert doc.entries[2].end_time.total_milliseconds <= doc.entries[3].start_time.total_milliseconds - 100
+    assert doc.entries[5].start_time.total_milliseconds - doc.entries[4].end_time.total_milliseconds >= 100
+    assert doc.entries[6].duration_ms >= 1000
+    assert doc.entries[7].duration_ms <= 5000
+    assert doc.entries[8].duration_ms >= 1000
+    assert doc.entries[9].duration_ms >= 2400
+    assert len(doc.entries) == 10  # empty cue removed
+
+    while manager.undo():
+        pass
+    assert len(doc.entries) == 11

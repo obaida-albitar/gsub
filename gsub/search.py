@@ -5,26 +5,27 @@ span, so a match may cross an ASS override block or an SRT formatting tag while
 replacement leaves every tag byte-for-byte intact.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 import html
 import re
 import unicodedata
 
+from gsub.commands.bulk_style_commands import BulkEditStyleCommand
 from gsub.commands.command import CompositeCommand
-from gsub.commands.subtitle_commands import EditTextCommand
+from gsub.commands.subtitle_commands import EditEntryMetadataCommand, EditTextCommand
 from gsub.models import SubtitleFormat
-from gsub.parsers.ass_tags import BLOCK_PATTERN, parse_override_block
+from gsub.parsers.ass_tags import BLOCK_PATTERN, has_unbalanced_braces, parse_override_block
+from gsub.text_operations import SRT_BREAK_RE, SRT_CONTAINER_TAGS, SRT_TAG_RE
 
 
-_SRT_TAG = re.compile(
-    r"</?(?:b|i|u|s|strike|font|span|ruby|rt)(?=[\s/>])"
-    r"(?:[^>\"']|\"[^\"]*\"|'[^']*')*>", re.IGNORECASE,
-)
+SEARCH_FIELDS = ("visible", "raw", "style", "actor", "effect")
+_SRT_TAG = SRT_TAG_RE
 _ENTITY = re.compile(r"&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);")
-_SRT_BREAK = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_SRT_BREAK = SRT_BREAK_RE
+_CONTAINER_ALT = "|".join(sorted(SRT_CONTAINER_TAGS, key=len, reverse=True))
 _SRT_TOKEN = re.compile(
     r"(?P<br>(?i:<br\s*/?>))"
-    r"|(?P<tag>(?i:</?(?:b|i|u|s|strike|font|span|ruby|rt)(?=[\s/>])"
+    rf"|(?P<tag>(?i:</?(?:{_CONTAINER_ALT})(?=[\s/>.])"
     r"(?:[^>\"']|\"[^\"]*\"|'[^']*')*>))"
     r"|(?P<ent>&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);)"
 )
@@ -32,12 +33,21 @@ _DRAWING_MAYBE_RE = re.compile(r"\\(?:[pP](?!os|bo)|[rR])")
 _PAREN_GROUP_RE = re.compile(r"\([^()]*\)")
 _TOP_DRAWING_TAG_RE = re.compile(r"\\(?:([pP])(?!os|bo)([^\\]*)|([rR])([a-zA-Z]?))")
 _ASS_ESCAPE_RE = re.compile(r"\\[Nnh]")
+_ASS_UNESCAPED_N_RE = re.compile(r"(?<!\\)\\N")
+_ASS_UNESCAPED_H_RE = re.compile(r"(?<!\\)\\h")
+_REGEX_EXPAND_TOKEN_RE = re.compile(r"\\(\\|[1-9][0-9]?|g<[^>]*>|g|n)")
 
 
 @dataclass(frozen=True)
 class SearchOptions:
     case_sensitive: bool = False
     whole_words: bool = False
+    regex: bool = False
+    field: str = "visible"
+
+    def __post_init__(self):
+        if self.field not in SEARCH_FIELDS:
+            raise ValueError(f"Unsupported search field: {self.field!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +57,9 @@ class SearchMatch:
     end: int
     source_text: str
     visible_text: str
+    field: str = "visible"
+    groups: tuple[str, ...] = ()
+    _regex_match: object = dataclass_field(default=None, repr=False, compare=False)
 
 
 def _update_ass_drawing(body: str, drawing: bool) -> bool:
@@ -287,12 +300,46 @@ def _match_offsets(text, query, options):
     )
 
 
+def _compile_regex(query: str, case_sensitive: bool) -> re.Pattern:
+    flags = re.MULTILINE if case_sensitive else (re.MULTILINE | re.IGNORECASE)
+    try:
+        return re.compile(query, flags)
+    except re.error as exc:
+        raise ValueError(f"Invalid regular expression: {exc}") from exc
+
+
+def _regex_offsets(text: str, pattern: re.Pattern, whole_words: bool):
+    text_len = len(text)
+    for match in pattern.finditer(text):
+        start, end = match.span()
+        if start == end:
+            continue
+        if whole_words and (
+            (start and _is_word(text[start - 1]))
+            or (end < text_len and _is_word(text[end]))
+        ):
+            continue
+        yield start, end, match
+
+
+def _field_value(entry, field_name: str) -> str:
+    if field_name == "raw":
+        return entry.text or ""
+    if field_name == "style":
+        return entry.style or ""
+    if field_name == "actor":
+        return entry.actor or ""
+    if field_name == "effect":
+        return entry.effect or ""
+    return entry.text or ""
+
+
 def find_matches(document, query, options=None, positions=None):
-    """Find nonoverlapping literal matches in document order.
+    """Find nonoverlapping matches in document order.
 
     ``positions=None`` searches every entry; an empty iterable searches none.
-    Markup and drawing data are never matched. A partial match within an HTML
-    entity expanding into several characters is excluded to protect its bytes.
+    Supports literal and regex search across ``visible``, ``raw``, ``style``,
+    ``actor``, and ``effect`` fields.
     """
     options = options or SearchOptions()
     if not query:
@@ -304,13 +351,57 @@ def find_matches(document, query, options=None, positions=None):
     is_ass = fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA)
     case_sensitive = options.case_sensitive
     whole_words = options.whole_words
+    search_field = options.field
+    compiled = _compile_regex(query, case_sensitive) if options.regex else None
     needle = query if case_sensitive else query.casefold()
     result = []
     result_append = result.append
+
     for position in positions:
         if not 0 <= position < entry_count:
             continue
-        source = entries[position].text
+        entry = entries[position]
+
+        if search_field != "visible":
+            source = _field_value(entry, search_field)
+            if not source:
+                continue
+            if compiled is not None:
+                for start, end, m in _regex_offsets(source, compiled, whole_words):
+                    result_append(SearchMatch(
+                        position, start, end, source, source,
+                        field=search_field, groups=m.groups(), _regex_match=m,
+                    ))
+            else:
+                haystack = source if case_sensitive else source.casefold()
+                if needle not in haystack:
+                    continue
+                for start, end in _match_offsets_prepared(
+                    source, haystack, needle, case_sensitive, whole_words
+                ):
+                    result_append(SearchMatch(
+                        position, start, end, source, source, field=search_field,
+                    ))
+            continue
+
+        source = entry.text
+        if compiled is not None:
+            text, spans = _visible_source(source, fmt)
+            if not text:
+                continue
+            spans_len = len(spans)
+            for start, end, m in _regex_offsets(text, compiled, whole_words):
+                if not is_ass and "&" in source and (
+                    (start and spans[start - 1] == spans[start])
+                    or (end < spans_len and spans[end - 1] == spans[end])
+                ):
+                    continue
+                result_append(SearchMatch(
+                    position, start, end, source, text,
+                    field="visible", groups=m.groups(), _regex_match=m,
+                ))
+            continue
+
         if is_ass:
             if source and source[0] == "{" and source.find("{", 1) == -1:
                 close = source.find("}", 1)
@@ -383,21 +474,49 @@ def find_matches(document, query, options=None, positions=None):
     return result
 
 
-def _encode_replacement(replacement, subtitle_format):
+def _expand_match_replacement(match: SearchMatch, replacement: str, subtitle_format: SubtitleFormat, field_name: str) -> str:
+    if match._regex_match is None:
+        return replacement
+    tpl = replacement
+    if field_name == "visible" and subtitle_format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+        tpl = _ASS_UNESCAPED_N_RE.sub("\n", tpl)
+        tpl = _ASS_UNESCAPED_H_RE.sub("\xa0", tpl)
+    regex_match = match._regex_match
+    try:
+        return _REGEX_EXPAND_TOKEN_RE.sub(
+            lambda tok: regex_match.expand(tok.group(0)),
+            tpl,
+        )
+    except (re.error, IndexError) as exc:
+        raise ValueError(f"Invalid replacement template: {exc}") from exc
+
+
+def _encode_replacement(replacement, subtitle_format, *, field_name: str = "visible"):
+    if field_name in ("style", "actor", "effect"):
+        return replacement.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     replacement = replacement.replace("\r\n", "\n").replace("\r", "\n")
     if subtitle_format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
-        if "{" in replacement or "}" in replacement:
-            raise ValueError("ASS replacements cannot contain braces; use the formatting editor for tags.")
+        if ("{" in replacement or "}" in replacement) and has_unbalanced_braces(replacement):
+            raise ValueError("ASS replacements cannot contain unbalanced braces.")
+        if field_name == "raw":
+            return replacement
         # The model uses actual newlines; the ASS serializer encodes them as
         # \N on disk. Accept the familiar ASS text escapes in the single-line
         # replacement field as well as actual Unicode separators.
         return replacement.replace(r"\N", "\n").replace(r"\n", "\n").replace(r"\h", "\xa0")
+    if field_name == "raw":
+        return replacement
     return html.escape(replacement, quote=False)
 
 
-def replacement_visible_text(replacement, subtitle_format):
+def replacement_visible_text(replacement, subtitle_format, *, field_name: str = "visible", match: SearchMatch | None = None):
     """Text the replacement will display, for previews and match navigation."""
-    return visible_text(_encode_replacement(replacement, subtitle_format), subtitle_format)
+    if match is not None and match._regex_match is not None:
+        replacement = _expand_match_replacement(match, replacement, subtitle_format, field_name)
+    encoded = _encode_replacement(replacement, subtitle_format, field_name=field_name)
+    if field_name != "visible":
+        return encoded
+    return visible_text(encoded, subtitle_format)
 
 
 def build_replace_command(document, matches, replacement):
@@ -406,20 +525,54 @@ def build_replace_command(document, matches, replacement):
     Reject stale previews rather than replacing text at outdated offsets. The
     caller executes the result through its normal CommandManager.
     """
-    encoded = _encode_replacement(replacement, document.format)
-    replacement_text = visible_text(encoded, document.format)
     grouped = {}
     count = 0
     for match in matches:
         if not 0 <= match.position < len(document.entries):
             raise ValueError("The subtitles changed. Refresh the search preview and try again.")
-        source = document.entries[match.position].text
+        source = _field_value(document.entries[match.position], match.field)
         if source != match.source_text:
             raise ValueError("The subtitles changed. Refresh the search preview and try again.")
-        grouped.setdefault(match.position, []).append(match)
+        grouped.setdefault((match.position, match.field), []).append(match)
+
+    # Validate literal replacement upfront even if matches is empty.
+    if not any(m._regex_match is not None for m in matches):
+        sample_field = matches[0].field if matches else "visible"
+        _encode_replacement(replacement, document.format, field_name=sample_field)
+
     commands = []
-    for position, entry_matches in sorted(grouped.items()):
-        source = document.entries[position].text
+    for (position, field_name), entry_matches in sorted(grouped.items()):
+        entry = document.entries[position]
+        source = _field_value(entry, field_name)
+        if field_name != "visible":
+            edits = []
+            previous_end = -1
+            for match in sorted(entry_matches, key=lambda m: m.start):
+                if not 0 <= match.start < match.end <= len(source) or match.start < previous_end:
+                    raise ValueError("Search matches must be valid and nonoverlapping.")
+                previous_end = match.end
+                expanded = _expand_match_replacement(match, replacement, document.format, field_name)
+                encoded = _encode_replacement(expanded, document.format, field_name=field_name)
+                if source[match.start:match.end] == encoded:
+                    continue
+                edits.append((match.start, match.end, encoded))
+                count += 1
+            updated = source
+            for start, end, value in sorted(edits, reverse=True):
+                updated = updated[:start] + value + updated[end:]
+            if updated != source:
+                if field_name == "raw":
+                    if document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA) and has_unbalanced_braces(updated):
+                        raise ValueError("Replacement would produce unbalanced ASS braces.")
+                    commands.append(EditTextCommand(document, position, updated))
+                elif field_name == "style":
+                    commands.append(BulkEditStyleCommand(document, [position], updated))
+                elif field_name == "actor":
+                    commands.append(EditEntryMetadataCommand(document, position, actor=updated))
+                elif field_name == "effect":
+                    commands.append(EditEntryMetadataCommand(document, position, effect=updated))
+            continue
+
         text, spans = _visible_source(source, document.format)
         edits = []
         previous_end = -1
@@ -427,7 +580,10 @@ def build_replace_command(document, matches, replacement):
             if not 0 <= match.start < match.end <= len(text) or match.start < previous_end:
                 raise ValueError("Search matches must be valid and nonoverlapping.")
             previous_end = match.end
-            if text[match.start:match.end] == replacement_text:
+            expanded = _expand_match_replacement(match, replacement, document.format, field_name)
+            encoded = _encode_replacement(expanded, document.format, field_name=field_name)
+            replacement_text = visible_text(encoded, document.format)
+            if text[match.start:match.end] == replacement_text and "{" not in encoded:
                 continue
             raw_spans = list(dict.fromkeys(spans[match.start:match.end]))
             for i, (start, end) in enumerate(raw_spans):

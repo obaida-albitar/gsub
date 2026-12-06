@@ -2,9 +2,15 @@
 Concrete command implementations for subtitle editing operations.
 """
 
-from typing import List
+from typing import Callable, List, Optional, Union
 from gsub.commands.command import Command
-from gsub.models import SubtitleEntry, SubtitleDocument, TimeCode
+from gsub.models import SubtitleEntry, SubtitleDocument, SubtitleFormat, TimeCode
+from gsub.text_operations import (
+    strip_formatting_tags,
+    strip_sdh_annotations,
+    transform_case,
+)
+from gsub.timing_operations import scale_times, step_ms_for_format
 
 
 # Timing used when building a new entry from its future neighbors.
@@ -156,6 +162,21 @@ class EditTextCommand(Command):
     def description(self) -> str:
         return f"Edit text of subtitle #{self.position + 1}"
 
+    def can_merge(self, other: Command) -> bool:
+        return (
+            isinstance(other, EditTextCommand)
+            and other.document is self.document
+            and other.position == self.position
+        )
+
+    def merge(self, other: Command) -> None:
+        if not isinstance(other, EditTextCommand):
+            raise TypeError("Can only merge with another EditTextCommand")
+        self.new_text = other.new_text
+        if 0 <= self.position < len(self.document.entries):
+            self.document.entries[self.position].text = self.new_text
+            self.document.modified = True
+
 
 class EditTimingCommand(Command):
     """Command to edit subtitle timing."""
@@ -234,7 +255,16 @@ class DuplicateEntryCommand(Command):
                 start_time=TimeCode.from_milliseconds(new_start_ms),
                 end_time=TimeCode.from_milliseconds(new_end_ms),
                 text=original.text,
-                style=original.style
+                style=original.style,
+                margin_l=original.margin_l,
+                margin_r=original.margin_r,
+                margin_v=original.margin_v,
+                layer=original.layer,
+                actor=original.actor,
+                effect=original.effect,
+                is_comment=original.is_comment,
+                cue_settings=original.cue_settings,
+                identifier=original.identifier,
             )
             
             self.document.entries.insert(self.new_position, duplicate)
@@ -293,19 +323,32 @@ class MoveEntryCommand(Command):
 class TimeShiftCommand(Command):
     """Command to shift timing of multiple subtitles."""
     
-    def __init__(self, document: SubtitleDocument, offset_ms: int, 
-                 positions: List[int] = None):
+    def __init__(
+        self,
+        document: SubtitleDocument,
+        offset_ms: int,
+        positions: Optional[List[int]] = None,
+        target: str = "both",
+    ):
         """
         Initialize the time shift command.
         
         Args:
             document: The subtitle document
             offset_ms: Time offset in milliseconds (can be negative)
-            positions: List of entry indices to shift (None for all)
+            positions: List of entry indices to shift (None for all; [] shifts 0 entries)
+            target: Which endpoints to shift ("both", "start", or "end")
         """
+        if target not in ("both", "start", "end"):
+            raise ValueError(f"Invalid time shift target: {target!r}")
         self.document = document
         self.offset_ms = offset_ms
-        self.positions = positions if positions else list(range(len(document.entries)))
+        self.target = target
+        self.positions = (
+            list(range(len(document.entries)))
+            if positions is None
+            else list(positions)
+        )
         self._original_times = {
             position: (document.entries[position].start_time.total_milliseconds,
                        document.entries[position].end_time.total_milliseconds)
@@ -314,15 +357,33 @@ class TimeShiftCommand(Command):
     
     def execute(self):
         """Shift the timing of selected entries."""
+        if not self._original_times:
+            return
+        min_dur = (
+            10
+            if self.document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+            else 1
+        )
         for position, (start, end) in self._original_times.items():
             if 0 <= position < len(self.document.entries):
                 entry = self.document.entries[position]
-                entry.start_time = TimeCode.from_milliseconds(max(0, start + self.offset_ms))
-                entry.end_time = TimeCode.from_milliseconds(max(0, end + self.offset_ms))
+                if self.target == "both":
+                    new_start = max(0, start + self.offset_ms)
+                    new_end = max(0, end + self.offset_ms)
+                elif self.target == "start":
+                    new_start = max(0, start + self.offset_ms)
+                    new_end = max(end, new_start + min_dur)
+                else:  # "end"
+                    new_start = start
+                    new_end = max(start + min_dur, end + self.offset_ms)
+                entry.start_time = TimeCode.from_milliseconds(new_start)
+                entry.end_time = TimeCode.from_milliseconds(new_end)
         self.document.modified = True
     
     def undo(self):
         """Restore exact timings, including values clamped to zero on execute."""
+        if not self._original_times:
+            return
         for position, (start, end) in self._original_times.items():
             if 0 <= position < len(self.document.entries):
                 entry = self.document.entries[position]
@@ -331,7 +392,7 @@ class TimeShiftCommand(Command):
         self.document.modified = True
     
     def description(self) -> str:
-        count = len(self.positions)
+        count = len(self._original_times)
         direction = "forward" if self.offset_ms > 0 else "backward"
         return f"Shift {count} subtitle(s) {direction} by {abs(self.offset_ms)}ms"
 
@@ -392,3 +453,256 @@ class SortByTimeCommand(Command):
 
     def description(self) -> str:
         return "Sort subtitles by time"
+
+
+class EditEntryMetadataCommand(Command):
+    """Command to edit ASS entry metadata (layer, actor, effect)."""
+
+    def __init__(
+        self,
+        document: SubtitleDocument,
+        position: int,
+        layer: Optional[int] = None,
+        actor: Optional[str] = None,
+        effect: Optional[str] = None,
+    ):
+        self.document = document
+        self.position = position
+        self.new_layer = layer
+        self.new_actor = actor
+        self.new_effect = effect
+        self._old_layer: Optional[int] = None
+        self._old_actor: Optional[str] = None
+        self._old_effect: Optional[str] = None
+        self._captured = False
+
+    def execute(self):
+        if 0 <= self.position < len(self.document.entries):
+            entry = self.document.entries[self.position]
+            self._old_layer = entry.layer
+            self._old_actor = entry.actor
+            self._old_effect = entry.effect
+            self._captured = True
+            if self.new_layer is not None:
+                entry.layer = int(self.new_layer)
+            if self.new_actor is not None:
+                entry.actor = self.new_actor
+            if self.new_effect is not None:
+                entry.effect = self.new_effect
+            self.document.modified = True
+
+    def undo(self):
+        if self._captured and 0 <= self.position < len(self.document.entries):
+            entry = self.document.entries[self.position]
+            entry.layer = self._old_layer
+            entry.actor = self._old_actor
+            entry.effect = self._old_effect
+            self.document.modified = True
+
+    def description(self) -> str:
+        return f"Edit metadata of subtitle #{self.position + 1}"
+
+
+class BatchTimingFixCommand(Command):
+    """Snapshot-based undoable timing update across multiple cues."""
+
+    def __init__(
+        self,
+        document: SubtitleDocument,
+        new_times: List[tuple[int, int]],
+        fix_description: str = "Fix subtitle timing",
+    ):
+        self.document = document
+        self._description = fix_description
+        self._changes: dict[int, tuple[tuple[int, int], tuple[int, int]]] = {}
+        for pos, (entry, (new_s, new_e)) in enumerate(zip(document.entries, new_times)):
+            old_s = entry.start_time.total_milliseconds
+            old_e = entry.end_time.total_milliseconds
+            if (new_s, new_e) != (old_s, old_e):
+                self._changes[pos] = ((old_s, old_e), (new_s, new_e))
+
+    @property
+    def changed(self) -> bool:
+        return bool(self._changes)
+
+    def execute(self):
+        if not self._changes:
+            return
+        for pos, (_old_pair, (new_s, new_e)) in self._changes.items():
+            if 0 <= pos < len(self.document.entries):
+                entry = self.document.entries[pos]
+                entry.start_time = TimeCode.from_milliseconds(new_s)
+                entry.end_time = TimeCode.from_milliseconds(new_e)
+        self.document.modified = True
+
+    def undo(self):
+        if not self._changes:
+            return
+        for pos, ((old_s, old_e), _new_pair) in self._changes.items():
+            if 0 <= pos < len(self.document.entries):
+                entry = self.document.entries[pos]
+                entry.start_time = TimeCode.from_milliseconds(old_s)
+                entry.end_time = TimeCode.from_milliseconds(old_e)
+        self.document.modified = True
+
+    def description(self) -> str:
+        return self._description
+
+
+class ScaleTimingCommand(BatchTimingFixCommand):
+    """Scale cue timings linearly around ``pivot_ms`` (e.g. FPS conversion)."""
+
+    def __init__(
+        self,
+        document: SubtitleDocument,
+        factor: float,
+        pivot_ms: int = 0,
+        positions: Optional[List[int]] = None,
+    ):
+        self.factor = factor
+        self.pivot_ms = pivot_ms
+        step_ms = step_ms_for_format(document.format)
+        new_times = scale_times(
+            document.entries,
+            factor,
+            pivot_ms=pivot_ms,
+            step_ms=step_ms,
+            positions=positions,
+        )
+        super().__init__(document, new_times, f"Scale timing ({factor:.4g}x)")
+
+
+class TransformTextCommand(Command):
+    """Apply a formatting-aware text transformation to selected cues."""
+
+    _MODE_LABELS = {
+        "upper": "Convert to UPPERCASE",
+        "lower": "Convert to lowercase",
+        "title": "Convert to Title Case",
+        "sentence": "Convert to Sentence case",
+        "strip_tags": "Strip formatting tags",
+        "strip_sdh": "Strip SDH annotations",
+    }
+
+    def __init__(
+        self,
+        document: SubtitleDocument,
+        positions: Optional[List[int]],
+        transform: Union[str, Callable[[str, SubtitleFormat], str]],
+        fix_description: Optional[str] = None,
+    ):
+        self.document = document
+        if isinstance(transform, str):
+            mode = transform
+            if mode in ("upper", "lower", "title", "sentence"):
+                fn = lambda text, fmt, _m=mode: transform_case(text, fmt, _m)  # noqa: E731
+            elif mode == "strip_tags":
+                fn = strip_formatting_tags
+            elif mode == "strip_sdh":
+                fn = strip_sdh_annotations
+            else:
+                raise ValueError(f"Unsupported text transform: {mode!r}")
+            default_desc = self._MODE_LABELS.get(mode, "Transform subtitle text")
+        elif callable(transform):
+            fn = transform
+            default_desc = "Transform subtitle text"
+        else:
+            raise TypeError("transform must be a mode string or callable")
+
+        self._description = fix_description or default_desc
+        target_positions = (
+            list(range(len(document.entries)))
+            if positions is None
+            else sorted(set(positions))
+        )
+        self._changes: dict[int, tuple[str, str]] = {}
+        for pos in target_positions:
+            if 0 <= pos < len(document.entries):
+                old_text = document.entries[pos].text
+                new_text = fn(old_text, document.format)
+                if new_text != old_text:
+                    self._changes[pos] = (old_text, new_text)
+
+    @property
+    def changed(self) -> bool:
+        return bool(self._changes)
+
+    def execute(self):
+        if not self._changes:
+            return
+        for pos, (_old_text, new_text) in self._changes.items():
+            if 0 <= pos < len(self.document.entries):
+                self.document.entries[pos].text = new_text
+        self.document.modified = True
+
+    def undo(self):
+        if not self._changes:
+            return
+        for pos, (old_text, _new_text) in self._changes.items():
+            if 0 <= pos < len(self.document.entries):
+                self.document.entries[pos].text = old_text
+        self.document.modified = True
+
+    def description(self) -> str:
+        return self._description
+
+
+class MoveEntriesCommand(Command):
+    """Move one or more selected subtitle entries up (-1) or down (+1) by 1 row."""
+
+    def __init__(
+        self,
+        document: SubtitleDocument,
+        positions: List[int],
+        direction: int,
+    ):
+        if direction not in (-1, 1):
+            raise ValueError("direction must be -1 (up) or 1 (down)")
+        self.document = document
+        self.direction = direction
+        n = len(document.entries)
+        valid = sorted({p for p in positions if 0 <= p < n})
+        self.positions = valid
+        self.new_positions: List[int] = list(valid)
+        self._old_order = list(document.entries)
+        self._new_order = list(document.entries)
+        self._changed = False
+
+        if not valid:
+            return
+        if direction == -1 and valid[0] > 0:
+            order = list(document.entries)
+            for pos in valid:
+                order[pos - 1], order[pos] = order[pos], order[pos - 1]
+            self._new_order = order
+            self.new_positions = [p - 1 for p in valid]
+            self._changed = True
+        elif direction == 1 and valid[-1] < n - 1:
+            order = list(document.entries)
+            for pos in reversed(valid):
+                order[pos + 1], order[pos] = order[pos], order[pos + 1]
+            self._new_order = order
+            self.new_positions = [p + 1 for p in valid]
+            self._changed = True
+
+    @property
+    def changed(self) -> bool:
+        return self._changed
+
+    def execute(self):
+        if not self._changed:
+            return
+        self.document.entries[:] = self._new_order
+        self.document.reindex()
+        self.document.modified = True
+
+    def undo(self):
+        if not self._changed:
+            return
+        self.document.entries[:] = self._old_order
+        self.document.reindex()
+        self.document.modified = True
+
+    def description(self) -> str:
+        arrow = "up" if self.direction < 0 else "down"
+        return f"Move {len(self.positions)} subtitle(s) {arrow}"

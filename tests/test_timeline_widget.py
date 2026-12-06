@@ -60,7 +60,9 @@ class _Recorder:
             "scrub-started",
             "scrub-ended",
             "region-adjusted",
+            "regions-adjusted",
             "region-selected",
+            "region-created",
         ):
             timeline.connect(name, self._handler(name))
 
@@ -663,3 +665,52 @@ class TestDenseRegionPainting:
         assert painted[0] == ("paint", [(10.0, 49.0, -1)])
         assert painted[1] == ("paint", [(450.0, 470.0, 199)])
         assert painted[2] == ("handles", [(450.0, 470.0, 199)])
+
+
+class TestV9TimelineFeatures:
+    def test_multi_select_ctrl_drag_emits_regions_adjusted(self):
+        timeline = _make_timeline()
+        timeline.set_selected_positions([0, 1])
+        recorder = _Recorder(timeline)
+        gesture = _FakeGesture(timeline, start_x=150.0, state=CTRL)
+
+        timeline._on_drag_begin(gesture, 150.0, 5.0)
+        assert timeline._region_drag is not None
+        assert timeline._region_drag["multi_origins"] == {
+            0: (100.0, 200.0),
+            1: (300.0, 350.0),
+        }
+        timeline._on_drag_update(gesture, 10.0, 0.0)
+        timeline._on_drag_end(gesture, 10.0, 0.0)
+
+        assert recorder.events == [
+            ("regions-adjusted", [(0, 110000, 210000), (1, 310000, 360000)])
+        ]
+
+    def test_shift_drag_creates_new_region(self):
+        timeline = _make_timeline()
+        timeline.set_time_step_ms(10)
+        recorder = _Recorder(timeline)
+        shift = Gdk.ModifierType.SHIFT_MASK
+        gesture = _FakeGesture(timeline, start_x=220.0, state=shift)
+
+        timeline._on_drag_begin(gesture, 220.0, 5.0)
+        timeline._on_drag_update(gesture, 30.0, 0.0)
+        timeline._on_drag_end(gesture, 30.0, 0.0)
+
+        assert recorder.events == [("region-created", 220000, 250000)]
+
+    def test_scaled_smooth_scroll(self):
+        timeline = _make_timeline()
+        timeline.model.set_position(100.0)
+        recorder = _Recorder(timeline)
+        ctrl = _FakeGesture(timeline, state=0)
+        timeline._on_scroll(ctrl, 0.0, -0.25)
+        assert recorder.events == [("seek-requested", 100.25)]
+
+    def test_waveform_progress_and_error_setters(self):
+        timeline = _make_timeline()
+        timeline.set_waveform_progress(0.5)
+        assert timeline._waveform_progress == 0.5
+        timeline.set_waveform_error("Waveform unavailable")
+        assert timeline._waveform_error == "Waveform unavailable"

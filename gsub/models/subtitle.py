@@ -16,6 +16,26 @@ class SubtitleFormat(Enum):
     SRT = "srt"
     ASS = "ass"
     SSA = "ssa"
+    VTT = "vtt"
+
+
+_SSA_TO_ASS_ALIGNMENT = {
+    1: 1,
+    2: 2,
+    3: 3,
+    5: 7,
+    6: 8,
+    7: 9,
+    9: 4,
+    10: 5,
+    11: 6,
+}
+_ASS_TO_SSA_ALIGNMENT = {v: k for k, v in _SSA_TO_ASS_ALIGNMENT.items()}
+
+
+def sanitize_ass_field(value: Optional[str]) -> str:
+    """Sanitize a field value for comma-delimited ASS/SSA lines."""
+    return (value or "").replace(",", ";").replace("\n", " ").replace("\r", "")
 
 
 @dataclass
@@ -130,7 +150,7 @@ class ASSStyle:
         underline_val = -1 if self.underline else 0
         strikeout_val = -1 if self.strikeout else 0
 
-        return (f"Style: {self.name},{self.fontname},{self.fontsize},"
+        return (f"Style: {sanitize_ass_field(self.name)},{sanitize_ass_field(self.fontname)},{self.fontsize},"
                 f"{self.primary_color},{self.secondary_color},"
                 f"{self.outline_color},{self.back_color},"
                 f"{bold_val},{italic_val},{underline_val},{strikeout_val},"
@@ -140,6 +160,25 @@ class ASSStyle:
                 f"{self._fmt_num(self.shadow)},"
                 f"{self.alignment},{self.margin_l},{self.margin_r},{self.margin_v},"
                 f"{self.encoding}")
+
+    def to_ssa_string(self) -> str:
+        """Convert style to SSA v4 (18-column) format string."""
+        from gsub.utils import parse_ass_color
+
+        bold_val = -1 if self.bold else 0
+        italic_val = -1 if self.italic else 0
+        ssa_alignment = _ASS_TO_SSA_ALIGNMENT.get(self.alignment, 2)
+        parsed_primary = parse_ass_color(self.primary_color)
+        alpha_level = parsed_primary[3] if parsed_primary is not None else 0
+
+        return (f"Style: {sanitize_ass_field(self.name)},{sanitize_ass_field(self.fontname)},{self.fontsize},"
+                f"{self.primary_color},{self.secondary_color},"
+                f"{self.outline_color},{self.back_color},"
+                f"{bold_val},{italic_val},"
+                f"{self.border_style},{self._fmt_num(self.outline)},"
+                f"{self._fmt_num(self.shadow)},"
+                f"{ssa_alignment},{self.margin_l},{self.margin_r},{self.margin_v},"
+                f"{alpha_level},{self.encoding}")
 
     # ------------------------------------------------------------------
     # Defensive coercion / sanitization
@@ -193,7 +232,8 @@ class ASSStyle:
 
     @classmethod
     def from_fields(cls, fields: Dict[str, str], *, name_hint: str = "Style",
-                    warnings: Optional[List[str]] = None) -> 'ASSStyle':
+                    warnings: Optional[List[str]] = None,
+                    ssa_v4: bool = False) -> 'ASSStyle':
         """Build an ASSStyle from a mapping of lowercased field name -> raw string.
 
         Every value is coerced and clamped to a valid range; corrections are
@@ -225,14 +265,28 @@ class ASSStyle:
         style.name = name
         style.fontname = fontname
         style.fontsize = cls._coerce_int(
-            raw.get("fontsize"), 20, 1, 200, warnings, label("Font Size"))
+            raw.get("fontsize"), 20, 1, 10000, warnings, label("Font Size"))
 
         # Colours are passed through untouched; the editor degrades gracefully
         # on unparseable colour strings, so we don't risk silent data loss here.
         style.primary_color = (raw.get("primarycolour") or "&H00FFFFFF").strip()
         style.secondary_color = (raw.get("secondarycolour") or "&H00000000").strip()
-        style.outline_color = (raw.get("outlinecolour") or "&H00000000").strip()
+        outline_raw = raw.get("outlinecolour")
+        if ssa_v4 and not outline_raw:
+            outline_raw = raw.get("tertiarycolour")
+        style.outline_color = (outline_raw or "&H00000000").strip()
         style.back_color = (raw.get("backcolour") or "&H00000000").strip()
+
+        if ssa_v4 and raw.get("alphalevel") not in (None, ""):
+            alpha_val = cls._coerce_int(
+                raw.get("alphalevel"), 0, 0, 255, warnings, label("AlphaLevel"))
+            pc_upper = style.primary_color.upper()
+            if pc_upper.startswith("&H"):
+                hex_body = pc_upper[2:]
+                if hex_body.endswith("&"):
+                    hex_body = hex_body[:-1]
+                if len(hex_body) == 6 and all(c in "0123456789ABCDEF" for c in hex_body):
+                    style.primary_color = f"&H{alpha_val:02X}{hex_body}"
 
         # Boolean flags: ASS uses -1/0, but some editors use 1/0. Non-zero = on.
         style.bold = cls._coerce_int(raw.get("bold"), 0, warnings=warnings,
@@ -266,9 +320,18 @@ class ASSStyle:
         style.shadow = cls._coerce_float(
             raw.get("shadow"), 0.0, 0.0, 20.0, warnings, label("Shadow"))
 
-        # Alignment: ASS grid is 1-9.
+        # Alignment: ASS grid is 1-9; map SSA v4 alignments first when requested.
+        raw_align = raw.get("alignment")
+        if ssa_v4 and raw_align not in (None, ""):
+            try:
+                ssa_align = int(round(float(raw_align)))
+            except (ValueError, TypeError):
+                pass
+            else:
+                if ssa_align in _SSA_TO_ASS_ALIGNMENT:
+                    raw_align = str(_SSA_TO_ASS_ALIGNMENT[ssa_align])
         style.alignment = cls._coerce_int(
-            raw.get("alignment"), 2, 1, 9, warnings, label("Alignment"))
+            raw_align, 2, 1, 9, warnings, label("Alignment"))
 
         style.margin_l = cls._coerce_int(
             raw.get("marginl"), 10, 0, 9999, warnings, label("MarginL"))
@@ -298,6 +361,9 @@ class SubtitleEntry:
     layer: int = 0  # ASS layer number
     actor: str = ""  # ASS "Name" field (spec calls it "Actor")
     effect: str = ""  # ASS effect
+    is_comment: bool = False  # ASS/SSA Comment: line (non-rendered)
+    cue_settings: str = ""  # WebVTT cue settings
+    identifier: str = ""  # WebVTT optional cue identifier
     
     def __post_init__(self):
         """Ensure text doesn't have leading/trailing whitespace lines."""
@@ -331,6 +397,8 @@ class SubtitleDocument:
     aegisub_project_garbage: Dict[str, str] = field(default_factory=dict)  # [Aegisub Project Garbage]
     modified: bool = False
     file_path: Optional[str] = None
+    extra_sections: Dict[str, List[str]] = field(default_factory=dict)
+    encoding: str = "utf-8"
     
     def add_entry(self, entry: SubtitleEntry):
         """Add a subtitle entry to the document."""

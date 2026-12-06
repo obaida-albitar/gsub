@@ -18,8 +18,11 @@ import pytest
 from gsub.audio_peaks import (
     BUCKETS_PER_SECOND,
     MAX_BUCKETS,
+    MAX_DISK_CACHE_BYTES,
+    MAX_MEMORY_CACHE_ENTRIES,
     RESAMPLE_RATE,
     WaveformLoader,
+    _MEMORY_CACHE,
     cache_key,
     clear_memory_cache,
     compute_peaks_from_samples,
@@ -652,3 +655,146 @@ class TestHeaderFormat:
         assert _CACHE_MAGIC == b"GSUBWAV2"
         assert _HEADER.size == 16
         assert struct.calcsize("<8sII") == 16
+
+
+class TestCacheLimitsAndFfmpegFallback:
+    def test_memory_cache_lru_eviction(self, fake_av, tmp_path):
+        assert MAX_MEMORY_CACHE_ENTRIES == 8
+        cache_dir = tmp_path / "cache"
+        files = []
+        keys = []
+        fake_av(lambda path: _FakeContainer(
+            [_sine_frame([100, -100] * (RESAMPLE_RATE // 8))],
+            duration_us=250_000,
+        ))
+        for i in range(MAX_MEMORY_CACHE_ENTRIES + 2):
+            media = tmp_path / f"f_{i}.mkv"
+            media.write_bytes(b"x" * (10 + i))
+            files.append(media)
+            st = os.stat(media)
+            keys.append(cache_key(str(media), st.st_size, st.st_mtime))
+            loader = WaveformLoader(cache_dir=str(cache_dir))
+            loader.start(str(media))
+            assert _wait_until(loader.is_done)
+
+        # Total cached entries never exceeds MAX_MEMORY_CACHE_ENTRIES.
+        assert len(_MEMORY_CACHE) == MAX_MEMORY_CACHE_ENTRIES
+        # First two entries were evicted; latest ones remain.
+        assert keys[0] not in _MEMORY_CACHE
+        assert keys[1] not in _MEMORY_CACHE
+        assert keys[-1] in _MEMORY_CACHE
+
+        # Accessing keys[2] promotes it so keys[3] is evicted on the next insert.
+        loader_hit = WaveformLoader(cache_dir=str(cache_dir))
+        loader_hit.start(str(files[2]))
+        assert loader_hit.is_done()
+        extra = tmp_path / "extra.mkv"
+        extra.write_bytes(b"x" * 99)
+        loader_extra = WaveformLoader(cache_dir=str(cache_dir))
+        loader_extra.start(str(extra))
+        assert _wait_until(loader_extra.is_done)
+        assert keys[2] in _MEMORY_CACHE
+        assert keys[3] not in _MEMORY_CACHE
+
+    def test_disk_cache_eviction_deletes_oldest_by_mtime(self, tmp_path):
+        assert MAX_DISK_CACHE_BYTES == 200 * 1024 * 1024
+        peaks = [(i, i + 1) for i in range(20)]  # 16 header + 80 body = 96 bytes
+        assert disk_cache_save(str(tmp_path), "old", peaks, 100.0, max_bytes=200)
+        assert disk_cache_save(str(tmp_path), "mid", peaks, 100.0, max_bytes=200)
+        os.utime(tmp_path / "old.gwf", (1000, 1000))
+        os.utime(tmp_path / "mid.gwf", (2000, 2000))
+
+        # Saving a third 96-byte file puts total at 288 > 200; "old.gwf" must go.
+        assert disk_cache_save(str(tmp_path), "new", peaks, 100.0, max_bytes=200)
+        assert not (tmp_path / "old.gwf").exists()
+        assert (tmp_path / "mid.gwf").exists()
+        assert (tmp_path / "new.gwf").exists()
+
+    def test_waveform_loader_honors_custom_max_disk_cache_bytes(self, fake_av, tmp_path):
+        cache_dir = tmp_path / "cache"
+        fake_av(lambda path: _FakeContainer(
+            [_sine_frame([500, -500] * (RESAMPLE_RATE // 4))] * 4,
+            duration_us=1_000_000,
+        ))
+
+        # Each 2s waveform (4 * RESAMPLE_RATE//4 pairs = 16000 samples) is 1616 bytes
+        # on disk (16 header + 400*4 payload). A 2000-byte limit fits one file,
+        # so saving a second must evict the first.
+        media1 = tmp_path / "m1.mkv"
+        media1.write_bytes(b"a" * 10)
+        loader1 = WaveformLoader(cache_dir=str(cache_dir), max_disk_cache_bytes=2000)
+        loader1.start(str(media1))
+        assert _wait_until(loader1.is_done)
+
+        st1 = os.stat(media1)
+        key1 = cache_key(str(media1), st1.st_size, st1.st_mtime)
+        gwf1 = cache_dir / f"{key1}.gwf"
+        assert gwf1.exists()
+        os.utime(gwf1, (1000, 1000))
+
+        media2 = tmp_path / "m2.mkv"
+        media2.write_bytes(b"b" * 11)
+        loader2 = WaveformLoader(cache_dir=str(cache_dir), max_disk_cache_bytes=2000)
+        loader2.start(str(media2))
+        assert _wait_until(loader2.is_done)
+
+        st2 = os.stat(media2)
+        key2 = cache_key(str(media2), st2.st_size, st2.st_mtime)
+        gwf2 = cache_dir / f"{key2}.gwf"
+        assert not gwf1.exists()
+        assert gwf2.exists()
+
+    def test_ffmpeg_fallback_when_pyav_fails(self, fake_av, monkeypatch, tmp_path):
+        import gsub.audio_peaks as audio_peaks
+
+        media = tmp_path / "fallback.mkv"
+        media.write_bytes(b"x" * 10)
+
+        def boom(_path):
+            raise RuntimeError("pyav cannot decode")
+
+        fake_av(boom)
+
+        pcm = array.array("h", [5000, -5000] * (RESAMPLE_RATE // 4)).tobytes()
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0, stdout=pcm, stderr=b"")
+
+        monkeypatch.setattr(audio_peaks.subprocess, "run", fake_run)
+
+        loader = WaveformLoader(cache_dir=str(tmp_path / "cache"))
+        loader.start(str(media), stream_index=2)
+        assert _wait_until(loader.is_done)
+        assert not loader.has_failed()
+        assert len(calls) == 1
+        cmd = calls[0]
+        assert cmd[0] == "ffmpeg"
+        assert "-map" in cmd and cmd[cmd.index("-map") + 1] == "0:2"
+        assert cmd[cmd.index("-f") + 1] == "s16le"
+        peaks, pps = loader.get_result()
+        assert peaks
+        assert min(p[0] for p in peaks) == -5000
+        assert max(p[1] for p in peaks) == 5000
+        assert pps == pytest.approx(BUCKETS_PER_SECOND, rel=0.01)
+
+    def test_ffmpeg_fallback_failure_marks_failed(self, fake_av, monkeypatch, tmp_path):
+        import gsub.audio_peaks as audio_peaks
+
+        media = tmp_path / "broken.mkv"
+        media.write_bytes(b"x" * 10)
+        fake_av(lambda _p: (_ for _ in ()).throw(RuntimeError("pyav fail")))
+        monkeypatch.setattr(
+            audio_peaks.subprocess,
+            "run",
+            lambda cmd, **kw: types.SimpleNamespace(
+                returncode=1, stdout=b"", stderr=b"invalid stream"
+            ),
+        )
+
+        loader = WaveformLoader(cache_dir=str(tmp_path / "cache"))
+        loader.start(str(media))
+        assert _wait_until(loader.is_done)
+        assert loader.has_failed()
+        assert loader.get_result() is None

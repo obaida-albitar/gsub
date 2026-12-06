@@ -14,7 +14,15 @@ from gsub.commands.text_commands import (
 from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
 from gsub.parsers.ass_parser import ASSParser
 from gsub.parsers.ass_tags import BLOCK_PATTERN, strip_override_blocks
-from gsub.text_operations import merge_texts, rebalance_text, split_text, visible_text
+from gsub.text_operations import (
+    merge_texts,
+    rebalance_text,
+    split_text,
+    strip_formatting_tags,
+    strip_sdh_annotations,
+    transform_case,
+    visible_text,
+)
 
 
 def entry(text, start=1000, end=5000, **metadata):
@@ -372,3 +380,43 @@ def test_localized_commands_preserve_untouched_entries_identity():
     assert doc.entries[3].text == "Fourth cue"
     manager.undo()
     assert doc.entries[3].text == "Fourth\ncue"
+
+
+def test_srt_br_maps_to_newline_in_visible_text():
+    assert visible_text("<i>Hello</i><br/>world<c.red>!</c>", SubtitleFormat.SRT) == "Hello\nworld!"
+
+
+def test_rebalance_max_lines_wraps_up_to_requested_lines():
+    text = "One two three four five six seven eight nine ten eleven twelve"
+    result = rebalance_text(text, SubtitleFormat.SRT, max_line_length=20, max_lines=4)
+    lines = result.splitlines()
+    assert 2 <= len(lines) <= 4
+    assert all(len(line) <= 20 for line in lines)
+    assert result.replace("\n", " ") == text
+
+
+@pytest.mark.parametrize("mode,src,fmt,expected", [
+    ("upper", "{\\i1}Hello\\Nworld", SubtitleFormat.ASS, "{\\i1}HELLO\\NWORLD"),
+    ("lower", "<i>HELLO</i> &amp; WORLD", SubtitleFormat.SRT, "<i>hello</i> &amp; world"),
+    ("title", "{\\b1}don't stop\\Nbelieving", SubtitleFormat.ASS, "{\\b1}Don't Stop\\NBelieving"),
+    ("sentence", "HELLO. how ARE you? fine!", SubtitleFormat.SRT, "Hello. How are you? Fine!"),
+])
+def test_transform_case_preserves_markup_and_escapes(mode, src, fmt, expected):
+    assert transform_case(src, fmt, mode) == expected
+
+
+def test_strip_formatting_tags_and_sdh_annotations():
+    assert strip_formatting_tags(r"{\i1}Hello\N{\b1}world{\b0}", SubtitleFormat.ASS) == r"Hello\Nworld"
+    assert strip_formatting_tags("<i>Hello</i><br/><b>world</b>", SubtitleFormat.SRT) == "Hello\nworld"
+    assert strip_sdh_annotations("[MUSIC PLAYING]\nJOHN: (sighs) Hello  there!", SubtitleFormat.SRT) == "Hello there!"
+    assert strip_sdh_annotations("{\\i1}MAN 1: [coughs] Run!{\\i0}", SubtitleFormat.ASS) == "{\\i1}Run!{\\i0}"
+
+
+def test_rebalance_max_lines_3_picks_optimal_balance():
+    """Regression: 3-line DP must not break early on the first zero-overflow split when a more balanced split exists."""
+    text = "xx x xxxxx xxxx xxxx xxx xx xxxxxxxxx xx xxxxxxx"
+    result = rebalance_text(text, SubtitleFormat.SRT, max_line_length=23, max_lines=3)
+    lengths = [len(line) for line in result.splitlines()]
+    assert len(lengths) == 3
+    assert max(lengths) <= 23
+    assert max(lengths) - min(lengths) <= 9

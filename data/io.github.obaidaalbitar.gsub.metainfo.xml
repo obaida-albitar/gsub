@@ -4,20 +4,24 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0+</project_license>
   <name>Gsub</name>
-  <summary>Edit, transform, and proofread SRT and ASS/SSA subtitles</summary>
+  <summary>Edit, transform, and proofread SRT, ASS/SSA, and WebVTT subtitles</summary>
   <description>
     <p>
       Gsub is a modern subtitle editor for the GNOME desktop, built with GTK 4
-      and libadwaita. It edits, transforms, and proofreads SRT and ASS/SSA
-      subtitle files, with a libmpv video preview, a precise timeline with an
-      optional audio waveform, and a visual editor for ASS override tags.
+      and libadwaita. It edits, transforms, and proofreads SRT, ASS/SSA, and
+      WebVTT (.vtt) subtitle files, with a libmpv video preview, a precise
+      timeline with an optional audio waveform, and a visual editor for ASS
+      override tags.
     </p>
     <p>
-      Highlights: byte-exact SRT/ASS round-trip fidelity, undo/redo for every
-      edit, a visual override-tag editor (font, colours, position), semantic
-      style inputs, batch operations across many files, subtitle-track
-      extraction from video files, encoding auto-detection, and a
-      compatibility checker that flags and fixes common ASS problems.
+      Highlights: byte-exact ASS/SSA and WebVTT round-trip fidelity, undo/redo
+      for every edit, a visual override-tag editor (font, alignment, alpha,
+      colours, position, move, fade, rotations, custom tags), semantic style
+      inputs, a unified Preferences dialog, Home screen with recent files,
+      timeline zoom/snapping/auto-follow, MKV font attachment support, batch
+      format conversion and find/replace across many files, subtitle-track
+      extraction from video files, encoding auto-detection with manual reopen
+      and export, and compatibility and quality checkers with quick fixes.
     </p>
   </description>
   <launchable type="desktop-id">io.github.obaidaalbitar.gsub.desktop</launchable>
@@ -46,6 +50,22 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.9" date="2026-12-06">
+      <description>
+        <p>WebVTT support, unified Preferences, lossless ASS/SSA and encoding fixes, expanded visual tag and timeline tools, and full batch parity.</p>
+        <ul>
+          <li>WebVTT (.vtt) parsing, serialization, conversion, and container extraction, plus Reopen/Export with Encoding and accurate non-Western encoding auto-detection</li>
+          <li>Lossless ASS round-tripping for Comment: lines, [Fonts], [Graphics], [Aegisub Extradata], and high-resolution font sizes, plus complete SSA v4 parsing and serialization</li>
+          <li>Unified Preferences dialog (Ctrl+,), Home screen with Recent Files, back-navigation (Ctrl+Shift+H), drag-and-drop, and multi-file CLI launch</li>
+          <li>ASS Layer, Actor/Speaker, and Effect editing, expanded visual override-tag editor (\an, \alpha, \fad, \move, scales, rotations, custom tags, span wrapping, mid-line anchors), and SRT/VTT formatting toolbar</li>
+          <li>Video player error reporting, track-index and audio mute fixes, frame-step/mute/subtitle toggles, MKV font attachment extraction, and waveform progress, fallback, and cache eviction</li>
+          <li>10 ms ASS timeline quantization, zoom controls, scrollbar, snapping, playhead auto-follow, cue labels, multi-select drag, and Shift+drag or Ctrl+Alt+N cue creation</li>
+          <li>Compatibility jump-to-cue and Fix All, SRT/validator/font-coverage fixes, Quality quick-fixes for all 9 checks, and regex/field Find and Replace with live selection and match highlighting</li>
+          <li>Batch Select All/None, duplicate guard, action isolation, format conversion, style assignment, Batch Find and Replace, combined ASS/SSA batches, and Save Selected As overwrite protection</li>
+          <li>Framerate/stretch scaling, overlap/gap/snap timing tools, case/strip-tags/SDH text transforms, New SRT/ASS/SSA/WebVTT, multi-cue editing, and Meson gettext i18n workflow</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.8" date="2026-11-12">
       <description>
         <p>Safer saving, continuous subtitle review, and precise video navigation.</p>

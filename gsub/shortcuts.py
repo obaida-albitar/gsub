@@ -81,6 +81,7 @@ SHORTCUTS = (
     Shortcut("win.open", ("<Ctrl>O",), "Open…", SECTION_FILE),
     Shortcut("win.save", ("<Ctrl>S",), "Save", SECTION_FILE),
     Shortcut("win.save-as", ("<Ctrl><Shift>S",), "Save As…", SECTION_FILE),
+    Shortcut("win.preferences", ("<Ctrl>comma",), "Preferences…", SECTION_FILE),
     # Editing
     Shortcut("win.undo", ("<Ctrl>Z",), "Undo", SECTION_EDITING),
     Shortcut("win.redo", ("<Ctrl><Shift>Z", "<Ctrl>Y"), "Redo", SECTION_EDITING),
@@ -101,6 +102,7 @@ SHORTCUTS = (
     # Batch: handled by the batch file list's key controller, not action
     # accels. win.remove-entry is a window key (never an accel), and the
     # list's own controller consumes Delete first while it has focus.
+    Shortcut("win.batch-add-files", ("<Ctrl><Shift>A",), "Batch: Add Subtitle Files…", SECTION_BATCH),
     Shortcut(None, ("Delete",), "Batch: Remove Selected File", SECTION_BATCH),
     Shortcut(None, ("<Ctrl><Shift>Delete",), "Batch: Clear All Files", SECTION_BATCH),
     # Video
@@ -134,6 +136,7 @@ SHORTCUTS = (
     Shortcut("win.go-to-time", ("<Ctrl>G",), "Go to Timestamp", SECTION_TIMELINE),
     Shortcut("win.set-start-here", ("<Ctrl><Alt>S",), "Set Subtitle Start at Playhead", SECTION_TIMELINE),
     Shortcut("win.set-end-here", ("<Ctrl><Alt>E",), "Set Subtitle End at Playhead", SECTION_TIMELINE),
+    Shortcut("win.create-cue-at-playhead", ("<Ctrl><Alt>N",), "Create Subtitle at Playhead", SECTION_TIMELINE),
     Shortcut("win.play-cue", ("<Ctrl><Alt>P",), "Play Selected Subtitle with Context", SECTION_VIDEO),
     Shortcut("win.loop-cue", ("<Ctrl><Alt>L",), "Loop / Stop Selected Subtitle", SECTION_VIDEO),
     # Mouse gestures on the timeline widget, documented in the dialog only
@@ -152,7 +155,10 @@ SHORTCUTS = (
              SECTION_TIMELINE, "Drag the selected subtitle's edge handles"),
     Shortcut(None, ("<Ctrl>Pointer_Button1",), "Select Subtitle on Timeline",
              SECTION_TIMELINE, "Ctrl + Click"),
+    Shortcut(None, ("<Shift>Pointer_Button1",), "Create Subtitle on Timeline",
+             SECTION_TIMELINE, "Shift + Drag on timeline"),
     # Navigation
+    Shortcut("win.home", ("<Ctrl><Shift>H",), "Home Screen", SECTION_NAVIGATION),
     Shortcut("win.find", ("<Ctrl>F",), "Find in Subtitles", SECTION_NAVIGATION),
     Shortcut("win.replace", ("<Ctrl>H",), "Find and Replace", SECTION_NAVIGATION),
     # Handled by the search entry's key controller, not an action accel.

@@ -6,6 +6,9 @@ from gsub.commands.command import Command
 from gsub.models import SubtitleDocument
 
 
+_UNSET = object()
+
+
 class EditStyleCommand(Command):
     """Change the style name of a subtitle entry (undoable)."""
 
@@ -13,7 +16,7 @@ class EditStyleCommand(Command):
         self.document = document
         self.position = position
         self.new_style = new_style
-        self.old_style = None
+        self.old_style: str | None | object = _UNSET
 
     def execute(self):
         if 0 <= self.position < len(self.document.entries):
@@ -23,7 +26,7 @@ class EditStyleCommand(Command):
             self.document.modified = True
 
     def undo(self):
-        if self.old_style is not None and 0 <= self.position < len(self.document.entries):
+        if self.old_style is not _UNSET and 0 <= self.position < len(self.document.entries):
             self.document.entries[self.position].style = self.old_style
             self.document.modified = True
 

@@ -74,10 +74,64 @@ class TestAssStyleSanitization:
     @pytest.mark.models
     def test_fontsize_clamped_to_range(self):
         warnings = []
-        big = ASSStyle.from_fields({'fontsize': '9999'}, warnings=warnings)
-        assert big.fontsize == 200
+        hi_res = ASSStyle.from_fields({'fontsize': '500'}, warnings=warnings)
+        assert hi_res.fontsize == 500
+        assert warnings == []
+
+        big = ASSStyle.from_fields({'fontsize': '99999'}, warnings=warnings)
+        assert big.fontsize == 10000
         small = ASSStyle.from_fields({'fontsize': '0'}, warnings=warnings)
         assert small.fontsize == 1
+        assert len(warnings) == 2
+
+    @pytest.mark.unit
+    @pytest.mark.models
+    def test_comma_sanitized_in_ass_and_ssa_strings(self):
+        style = ASSStyle(name="My,Style\nOne", fontname="Arial, Bold\r\nSans")
+        ass_line = style.to_ass_string()
+        assert ass_line.startswith("Style: My;Style One,Arial; Bold Sans,")
+        ssa_line = style.to_ssa_string()
+        assert ssa_line.startswith("Style: My;Style One,Arial; Bold Sans,")
+
+    @pytest.mark.unit
+    @pytest.mark.models
+    @pytest.mark.parametrize("ssa_align,expected_ass", [
+        (1, 1), (2, 2), (3, 3),
+        (5, 7), (6, 8), (7, 9),
+        (9, 4), (10, 5), (11, 6),
+    ])
+    def test_ssa_v4_alignment_mapping(self, ssa_align, expected_ass):
+        warnings = []
+        style = ASSStyle.from_fields(
+            {'alignment': str(ssa_align)}, warnings=warnings, ssa_v4=True
+        )
+        assert style.alignment == expected_ass
+        assert warnings == []
+        parts = style.to_ssa_string().split(',')
+        assert len(parts) == 18
+        assert parts[12] == str(ssa_align)
+
+    @pytest.mark.unit
+    @pytest.mark.models
+    def test_ssa_v4_tertiary_colour_and_alpha_level(self):
+        style = ASSStyle.from_fields(
+            {
+                'name': 'SSAStyle',
+                'primarycolour': '&HFFFFFF',
+                'tertiarycolour': '&H00112233',
+                'alphalevel': '128',
+                'alignment': '10',
+            },
+            ssa_v4=True,
+        )
+        assert style.outline_color == '&H00112233'
+        assert style.primary_color == '&H80FFFFFF'
+        assert style.alignment == 5
+        ssa_parts = style.to_ssa_string().split(',')
+        assert len(ssa_parts) == 18
+        assert ssa_parts[5] == '&H00112233'   # TertiaryColour
+        assert ssa_parts[12] == '10'          # SSA center-middle alignment
+        assert ssa_parts[16] == '128'         # AlphaLevel
 
     @pytest.mark.unit
     @pytest.mark.models

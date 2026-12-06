@@ -12,9 +12,16 @@ import dataclasses
 import os
 from typing import Iterable, Optional
 
+from gsub.converters.format_converter import FormatConverter
 from gsub.models import ASSStyle, SubtitleDocument, SubtitleFormat
 
 _ASS_FORMATS = (SubtitleFormat.ASS, SubtitleFormat.SSA)
+_FORMAT_EXTENSIONS: dict[SubtitleFormat, str] = {
+    SubtitleFormat.SRT: ".srt",
+    SubtitleFormat.ASS: ".ass",
+    SubtitleFormat.SSA: ".ssa",
+    SubtitleFormat.VTT: ".vtt",
+}
 
 # ASSStyle fields that batch property edits may set, derived from the model so
 # it stays in sync. The name is excluded: it identifies the style to match and
@@ -25,6 +32,64 @@ _ASS_STYLE_FIELDS = {f.name for f in dataclasses.fields(ASSStyle)} - {'name'}
 def _ass_docs(docs: Iterable[SubtitleDocument]) -> list[SubtitleDocument]:
     """Filter to ASS/SSA documents only."""
     return [doc for doc in docs if doc.format in _ASS_FORMATS]
+
+
+def is_ass_or_ssa(fmt: SubtitleFormat) -> bool:
+    """Return True if ``fmt`` is ASS or SSA."""
+    return fmt in _ASS_FORMATS
+
+
+def compatible_batch_formats(fmt_a: SubtitleFormat, fmt_b: SubtitleFormat) -> bool:
+    """Return True if two subtitle formats may be loaded into the same batch."""
+    if fmt_a in _ASS_FORMATS and fmt_b in _ASS_FORMATS:
+        return True
+    return fmt_a == fmt_b
+
+
+def batch_format_label(docs: Iterable[SubtitleDocument]) -> str:
+    """Return a concise batch badge label such as 'SRT', 'ASS', 'SSA', 'ASS/SSA', or 'VTT'."""
+    formats = {doc.format for doc in docs}
+    if not formats:
+        return ""
+    if formats <= set(_ASS_FORMATS):
+        if len(formats) == 2:
+            return "ASS/SSA"
+        return next(iter(formats)).value.upper()
+    if len(formats) == 1:
+        return next(iter(formats)).value.upper()
+    return "Mixed"
+
+
+def assign_entry_style(doc: SubtitleDocument, style_name: str) -> bool:
+    """Assign ``style_name`` to every entry in an ASS/SSA document."""
+    if doc.format not in _ASS_FORMATS or not style_name:
+        return False
+    changed = False
+    for entry in doc.entries:
+        if entry.style != style_name:
+            entry.style = style_name
+            changed = True
+    return changed
+
+
+def convert_document_format(
+    doc: SubtitleDocument,
+    target_format: SubtitleFormat,
+) -> SubtitleDocument:
+    """Convert ``doc`` to ``target_format`` using :class:`FormatConverter`."""
+    return FormatConverter.convert(doc, target_format)
+
+
+def count_clamped_entries(doc: SubtitleDocument, offset_ms: int) -> int:
+    """Count entries whose start or end time clamps to 0 under ``offset_ms``."""
+    if offset_ms >= 0:
+        return 0
+    return sum(
+        1
+        for entry in doc.entries
+        if (entry.start_time.total_milliseconds + offset_ms < 0
+            or entry.end_time.total_milliseconds + offset_ms < 0)
+    )
 
 
 def compute_shared_styles(docs: Iterable[SubtitleDocument]) -> list[str]:
@@ -128,6 +193,18 @@ def apply_resolution(doc: SubtitleDocument, width: int, height: int) -> bool:
     return True
 
 
+def replace_extension_for_format(
+    file_path: Optional[str],
+    fmt: SubtitleFormat,
+) -> Optional[str]:
+    """Return ``file_path`` with its extension replaced to match ``fmt``."""
+    if not file_path:
+        return file_path
+    ext = _FORMAT_EXTENSIONS.get(fmt, f".{fmt.value}")
+    stem, _ = os.path.splitext(file_path)
+    return stem + ext
+
+
 def expand_output_name(pattern: str, original_filename: str) -> str:
     """Expand a ``{name}`` naming pattern for a single file name.
 
@@ -151,7 +228,11 @@ def expand_output_name(pattern: str, original_filename: str) -> str:
     return name + ext
 
 
-def expand_output_names(pattern: str, filenames) -> list:
+def expand_output_names(
+    pattern: str,
+    filenames,
+    formats: Optional[list[SubtitleFormat]] = None,
+) -> list:
     """Expand a batch-save naming pattern into one output name per file.
 
     Two modes:
@@ -165,15 +246,25 @@ def expand_output_names(pattern: str, filenames) -> list:
       An empty pattern keeps the original names.
     """
     filenames = list(filenames)
+    if formats is not None:
+        formats_list = list(formats)
+        effective_filenames = [
+            replace_extension_for_format(name, formats_list[i]) or name
+            if i < len(formats_list) and formats_list[i] is not None
+            else name
+            for i, name in enumerate(filenames)
+        ]
+    else:
+        effective_filenames = filenames
     stripped = pattern.strip()
 
     if not stripped or '{name}' in stripped:
-        return [expand_output_name(pattern, name) for name in filenames]
+        return [expand_output_name(pattern, name) for name in effective_filenames]
 
     base = pattern.replace('/', '_')
-    width = max(2, len(str(len(filenames))))
+    width = max(2, len(str(len(effective_filenames))))
     names = []
-    for i, original in enumerate(filenames, start=1):
+    for i, original in enumerate(effective_filenames, start=1):
         ext = os.path.splitext(original)[1]
         names.append(f"{base}{i:0{width}d}{ext}")
     return names

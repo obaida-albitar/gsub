@@ -153,3 +153,25 @@ class TestBulkEditStyleCommand:
         
         # Should not modify anything
         assert sample_ass_document.modified is False
+
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_edit_style_undo_restores_none(self, sample_ass_document):
+        """Regression test (P0.4): undoing EditStyleCommand restores old_style=None."""
+        sample_ass_document.entries[0].style = None
+        cmd = EditStyleCommand(sample_ass_document, 0, "Title")
+
+        cmd.execute()
+        assert sample_ass_document.entries[0].style == "Title"
+
+        cmd.undo()
+        assert sample_ass_document.entries[0].style is None
+
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_edit_style_undo_before_execute_is_noop(self, sample_ass_document):
+        """Undoing before execute must not overwrite entry.style."""
+        sample_ass_document.entries[0].style = "Default"
+        cmd = EditStyleCommand(sample_ass_document, 0, "Title")
+        cmd.undo()
+        assert sample_ass_document.entries[0].style == "Default"

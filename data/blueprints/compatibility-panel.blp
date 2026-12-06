@@ -4,14 +4,28 @@ template $CompatibilityPanel : Gtk.Box {
   orientation: vertical;
   spacing: 0;
 
-  Label count_label {
-    visible: true;
-    xalign: 0;
+  Box header_box {
+    orientation: horizontal;
+    spacing: 8;
     margin-start: 12;
     margin-end: 12;
     margin-top: 8;
     margin-bottom: 4;
-    styles ["dim-label"]
+
+    Label count_label {
+      visible: true;
+      hexpand: true;
+      xalign: 0;
+      styles ["dim-label"]
+    }
+
+    Button fix_all_button {
+      label: _("Fix All");
+      visible: false;
+      sensitive: false;
+      valign: center;
+      styles ["suggested-action"]
+    }
   }
 
   ScrolledWindow scrolled {
@@ -31,7 +45,7 @@ template $CompatibilityPanel : Gtk.Box {
 
   Label empty_label {
     visible: false;
-    label: "No compatibility issues found";
+    label: _("No compatibility issues found");
     styles ["dim-label"]
   }
 }

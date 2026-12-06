@@ -114,3 +114,20 @@ class TestHighlightMarkup:
 
     def test_overlapping_matches_advance_past_match(self):
         assert self.highlight("aaaa", "aa") == "<b>aa</b><b>aa</b>"
+
+    def test_casefold_unicode_match(self):
+        assert self.highlight("Straße", "ss") == "Stra<b>ß</b>e"
+        assert self.highlight("Straße", "STRASSE") == "<b>Straße</b>"
+
+
+class TestSnippetAroundMatch:
+    def test_centers_match_past_display_limit(self):
+        pytest.importorskip("gi")
+        from gsub.widgets.subtitle_list import DISPLAY_TEXT_LIMIT, _snippet_around_match
+
+        prefix = "a" * 150 + " "
+        text = prefix + "TARGET" + " " + "z" * 40
+        snippet = _snippet_around_match(text, "target", DISPLAY_TEXT_LIMIT)
+        assert len(snippet) <= DISPLAY_TEXT_LIMIT
+        assert "TARGET" in snippet
+        assert snippet.startswith("…")

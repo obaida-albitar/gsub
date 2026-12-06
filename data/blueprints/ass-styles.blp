@@ -25,6 +25,11 @@ template $GsubASSStylesDialog : Adw.Dialog {
       }
     }
 
+    [top]
+    Adw.Banner error_banner {
+      revealed: false;
+    }
+
     content: Adw.PreferencesPage prefs_page {
       vexpand: true;
 
@@ -60,7 +65,7 @@ template $GsubASSStylesDialog : Adw.Dialog {
           title: _("Font Size");
           adjustment: Adjustment {
             lower: 1;
-            upper: 200;
+            upper: 10000;
             step-increment: 1;
             page-increment: 10;
           };
@@ -164,7 +169,7 @@ template $GsubASSStylesDialog : Adw.Dialog {
           digits: 1;
           adjustment: Adjustment {
             lower: 1;
-            upper: 1000;
+            upper: 10000;
             step-increment: 1;
             page-increment: 10;
           };
@@ -176,7 +181,7 @@ template $GsubASSStylesDialog : Adw.Dialog {
           digits: 1;
           adjustment: Adjustment {
             lower: 1;
-            upper: 1000;
+            upper: 10000;
             step-increment: 1;
             page-increment: 10;
           };
@@ -342,6 +347,12 @@ template $GsubASSStylesDialog : Adw.Dialog {
         icon-name: "list-add-symbolic";
         tooltip-text: _("Add style");
         clicked => $on_add_style();
+      }
+
+      Button duplicate_style_btn {
+        icon-name: "edit-copy-symbolic";
+        tooltip-text: _("Duplicate style");
+        clicked => $on_duplicate_style();
       }
 
       Button remove_style_btn {

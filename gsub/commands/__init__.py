@@ -8,9 +8,14 @@ from .subtitle_commands import (
     EditTimingCommand,
     DuplicateEntryCommand,
     MoveEntryCommand,
+    MoveEntriesCommand,
     TimeShiftCommand,
     EditMarginsCommand,
+    EditEntryMetadataCommand,
     SortByTimeCommand,
+    BatchTimingFixCommand,
+    ScaleTimingCommand,
+    TransformTextCommand,
 )
 
 from .ass_commands import (
@@ -36,6 +41,7 @@ __all__ = [
     'EditTimingCommand',
     'DuplicateEntryCommand',
     'MoveEntryCommand',
+    'MoveEntriesCommand',
     'TimeShiftCommand',
 
     'ReplaceASSHeaderCommand',
@@ -44,5 +50,9 @@ __all__ = [
     'BulkEditStyleCommand',
     'BulkUpdateStylePropsCommand',
     'EditMarginsCommand',
+    'EditEntryMetadataCommand',
     'SortByTimeCommand',
+    'BatchTimingFixCommand',
+    'ScaleTimingCommand',
+    'TransformTextCommand',
 ]

@@ -19,8 +19,9 @@ import gi
 gi.require_version('Gtk', '4.0')
 
 from gi.repository import Gtk, GObject, Gio, Gdk, GLib
-from gsub.models import SubtitleDocument
+from gsub.models import SubtitleDocument, SubtitleFormat
 from gsub.parsers.ass_tags import parse_override_block
+from gsub.quality import visible_text as _visible_text
 from gsub.resources import template_resource_path
 
 logger = logging.getLogger(__name__)
@@ -133,24 +134,120 @@ def _clean_display_text(text: str) -> tuple[str, bool]:
     return ''.join(chunks), had_drawing
 
 
+def _casefold_with_map(text: str) -> tuple[str, list[int]]:
+    """Return ``(text.casefold(), orig_index_per_folded_char)``."""
+    folded_chars = []
+    index_map = []
+    for orig_idx, ch in enumerate(text):
+        cf = ch.casefold()
+        for fc in cf:
+            folded_chars.append(fc)
+            index_map.append(orig_idx)
+    return "".join(folded_chars), index_map
+
+
+def _snippet_around_match(clean: str, term: str, limit: int) -> str:
+    """Return a display snippet of length <= ``limit`` centered on the first match.
+
+    When ``term`` is empty or matches within the first ``limit`` characters,
+    returns ``clean[:limit]`` unchanged.
+    """
+    if len(clean) <= limit:
+        return clean
+    if not term:
+        return clean[:limit]
+
+    folded = clean.casefold()
+    needle = term.casefold()
+    if not needle:
+        return clean[:limit]
+    if len(folded) == len(clean):
+        pos = folded.find(needle)
+        if pos < 0:
+            return clean[:limit]
+        match_start, match_end = pos, pos + len(needle)
+    else:
+        folded, idx_map = _casefold_with_map(clean)
+        pos = folded.find(needle)
+        if pos < 0:
+            return clean[:limit]
+        match_start = idx_map[pos]
+        match_end = idx_map[pos + len(needle) - 1] + 1
+
+    if match_end <= limit:
+        return clean[:limit]
+
+    match_len = match_end - match_start
+    inner_limit = max(1, limit - 2)
+    if match_len >= inner_limit:
+        win_start = match_start
+        win_end = min(len(clean), win_start + limit - 1)
+        prefix = "…" if win_start > 0 else ""
+        suffix = "…" if win_end < len(clean) else ""
+        max_body = limit - len(prefix) - len(suffix)
+        return f"{prefix}{clean[win_start:win_start + max_body]}{suffix}"
+
+    win_start = max(0, match_start - (inner_limit - match_len) // 2)
+    prefix = "…" if win_start > 0 else ""
+    body_budget = limit - len(prefix)
+    win_end = win_start + body_budget
+    if win_end < len(clean):
+        body_budget = limit - len(prefix) - 1
+        win_end = win_start + body_budget
+        suffix = "…"
+    else:
+        win_end = len(clean)
+        suffix = ""
+        if win_start > 0:
+            win_start = max(0, win_end - (limit - 1))
+            prefix = "…" if win_start > 0 else ""
+    return f"{prefix}{clean[win_start:win_end]}{suffix}"
+
+
 def highlight_markup(text: str, term: str) -> str:
     """Return ``text`` escaped for Pango markup, with case-insensitive
     matches of ``term`` wrapped in <b> tags (search-result highlighting)."""
     if not term:
         return GLib.markup_escape_text(text)
 
-    lower = text.lower()
-    needle = term.lower()
+    folded = text.casefold()
+    needle = term.casefold()
+    if not needle:
+        return GLib.markup_escape_text(text)
+
+    if len(folded) == len(text):
+        parts = []
+        idx = 0
+        tlen = len(needle)
+        while True:
+            found = folded.find(needle, idx)
+            if found < 0:
+                parts.append(GLib.markup_escape_text(text[idx:]))
+                break
+            parts.append(GLib.markup_escape_text(text[idx:found]))
+            parts.append("<b>%s</b>" % GLib.markup_escape_text(text[found:found + tlen]))
+            idx = found + tlen
+        return "".join(parts)
+
+    folded, idx_map = _casefold_with_map(text)
     parts = []
-    idx = 0
+    f_idx = 0
+    orig_cursor = 0
+    nlen = len(needle)
     while True:
-        found = lower.find(needle, idx)
+        found = folded.find(needle, f_idx)
         if found < 0:
-            parts.append(GLib.markup_escape_text(text[idx:]))
+            parts.append(GLib.markup_escape_text(text[orig_cursor:]))
             break
-        parts.append(GLib.markup_escape_text(text[idx:found]))
-        parts.append("<b>%s</b>" % GLib.markup_escape_text(text[found:found + len(term)]))
-        idx = found + len(term)
+        orig_start = idx_map[found]
+        orig_end = idx_map[found + nlen - 1] + 1
+        if orig_start < orig_cursor:
+            f_idx = found + 1
+            continue
+        parts.append(GLib.markup_escape_text(text[orig_cursor:orig_start]))
+        parts.append("<b>%s</b>" % GLib.markup_escape_text(text[orig_start:orig_end]))
+        orig_cursor = orig_end
+        f_idx = found + nlen
     return "".join(parts)
 
 
@@ -173,6 +270,11 @@ class SubtitleListItem(GObject.Object):
     _active_playing = False
     _bound_count = 0
     _search_term = ''
+    _format = None
+    _entry_layer = 0
+    _entry_actor = ''
+    _entry_effect = ''
+    _entry_is_comment = False
     _clean_text_cache = None
     _has_drawing = False
     _entry_text_cache = None
@@ -180,11 +282,13 @@ class SubtitleListItem(GObject.Object):
     _entry_end_cache = None
     _lower_text = None
 
-    def __init__(self, position=0, entry=None, search_term=''):
+    def __init__(self, position=0, entry=None, search_term='', fmt=None):
         super().__init__()
         self._position = position
         if search_term:
             self._search_term = search_term
+        if fmt is not None:
+            self._format = fmt
         # Raw references used by the rebuild diff to detect unchanged items.
         if entry is not None:
             self._entry = entry
@@ -193,6 +297,10 @@ class SubtitleListItem(GObject.Object):
             self._end = entry.end_time
             self._entry_index = entry.index
             self._entry_style = entry.style or ''
+            self._entry_layer = getattr(entry, 'layer', 0) or 0
+            self._entry_actor = getattr(entry, 'actor', '') or ''
+            self._entry_effect = getattr(entry, 'effect', '') or ''
+            self._entry_is_comment = bool(getattr(entry, 'is_comment', False))
         else:
             self._entry = None
             self._text = None
@@ -202,12 +310,22 @@ class SubtitleListItem(GObject.Object):
             self._entry_style = ''
 
     def _ensure_clean_text(self) -> str:
-        """Lazily clean raw text (stripping override blocks & ASS drawings)."""
+        """Lazily clean raw text (stripping override blocks, HTML tags & ASS drawings)."""
         clean = self._clean_text_cache
         if clean is None:
             raw = self._text
             if raw:
-                clean, has_drawing = _clean_display_text(raw)
+                if self._format in (SubtitleFormat.SRT, SubtitleFormat.VTT):
+                    clean = _visible_text(raw, self._format)
+                    has_drawing = False
+                else:
+                    clean, has_drawing = _clean_display_text(raw)
+                    if self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA) and '\\' in clean:
+                        clean = (
+                            clean.replace(r'\N', '\n')
+                            .replace(r'\n', '\n')
+                            .replace(r'\h', '\u00a0')
+                        )
             else:
                 clean, has_drawing = '', False
             self._clean_text_cache = clean
@@ -255,7 +373,7 @@ class SubtitleListItem(GObject.Object):
             if not clean.strip() and self._has_drawing:
                 val = DRAWING_PLACEHOLDER
             elif len(clean) > DISPLAY_TEXT_LIMIT:
-                val = clean[:DISPLAY_TEXT_LIMIT]
+                val = _snippet_around_match(clean, self._search_term, DISPLAY_TEXT_LIMIT)
             else:
                 val = clean
             self._entry_text_cache = val
@@ -310,6 +428,54 @@ class SubtitleListItem(GObject.Object):
                 self.emit('changed')
 
     @property
+    def entry_layer(self) -> int:
+        return self._entry_layer
+
+    @entry_layer.setter
+    def entry_layer(self, value: int):
+        value = int(value)
+        if self._entry_layer != value:
+            self._entry_layer = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def entry_actor(self) -> str:
+        return self._entry_actor
+
+    @entry_actor.setter
+    def entry_actor(self, value: str):
+        value = value or ''
+        if self._entry_actor != value:
+            self._entry_actor = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def entry_effect(self) -> str:
+        return self._entry_effect
+
+    @entry_effect.setter
+    def entry_effect(self, value: str):
+        value = value or ''
+        if self._entry_effect != value:
+            self._entry_effect = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
+    def entry_is_comment(self) -> bool:
+        return self._entry_is_comment
+
+    @entry_is_comment.setter
+    def entry_is_comment(self, value: bool):
+        value = bool(value)
+        if self._entry_is_comment != value:
+            self._entry_is_comment = value
+            if self._bound_count > 0:
+                self.emit('changed')
+
+    @property
     def search_term(self) -> str:
         return self._search_term
 
@@ -317,6 +483,7 @@ class SubtitleListItem(GObject.Object):
     def search_term(self, value: str):
         if self._search_term != value:
             self._search_term = value
+            self._entry_text_cache = None
             if self._bound_count > 0:
                 self.emit('changed')
 
@@ -332,16 +499,22 @@ class SubtitleListItem(GObject.Object):
             if self._bound_count > 0:
                 self.emit('changed')
 
-    def update_from(self, entry, position=None):
+    def update_from(self, entry, position=None, fmt=None):
         """Refresh all displayed fields from the document entry."""
         if position is not None:
             self._position = position
+        if fmt is not None:
+            self._format = fmt
         self._entry = entry
         self._text = entry.text
         self._start = entry.start_time
         self._end = entry.end_time
         self._entry_index = entry.index
         self._entry_style = entry.style or ''
+        self._entry_layer = getattr(entry, 'layer', 0) or 0
+        self._entry_actor = getattr(entry, 'actor', '') or ''
+        self._entry_effect = getattr(entry, 'effect', '') or ''
+        self._entry_is_comment = bool(getattr(entry, 'is_comment', False))
         # Invalidate lazy display/timing/search caches.
         self._clean_text_cache = None
         self._has_drawing = False
@@ -352,18 +525,24 @@ class SubtitleListItem(GObject.Object):
         if self._bound_count > 0:
             self.emit('changed')
 
-    def matches_entry(self, entry) -> bool:
+    def matches_entry(self, entry, fmt=None) -> bool:
         """Whether this item already displays ``entry``.
 
         Commands replace (rather than mutate) the ``str``/``TimeCode`` objects
         they change, so comparing displayed-field identity is a cheap and
         reliable staleness check for the rebuild diff.
         """
+        if fmt is not None and self._format != fmt:
+            return False
         return (self._entry is entry
                 and self._text is entry.text
                 and self._start is entry.start_time
                 and self._end is entry.end_time
-                and self._entry_style == (entry.style or ''))
+                and self._entry_style == (entry.style or '')
+                and self._entry_layer == (getattr(entry, 'layer', 0) or 0)
+                and self._entry_actor == (getattr(entry, 'actor', '') or '')
+                and self._entry_effect == (getattr(entry, 'effect', '') or '')
+                and self._entry_is_comment == bool(getattr(entry, 'is_comment', False)))
 
 
 @Gtk.Template(resource_path=template_resource_path('subtitle-list-row'))
@@ -539,10 +718,12 @@ class SubtitleListView(Gtk.Box):
         n = len(entries)
         position = max(0, min(position, n - count))
         term = self._search_term
+        fmt = getattr(self.document, 'format', None)
         items = [
             SubtitleListItem(position=position + i,
                              entry=entries[position + i],
-                             search_term=term)
+                             search_term=term,
+                             fmt=fmt)
             for i in range(count)
         ]
         self._items[position:position] = items
@@ -619,13 +800,14 @@ class SubtitleListView(Gtk.Box):
         entries = self.document.entries
         n_new = len(entries)
         term = self._search_term
+        fmt = getattr(self.document, 'format', None)
 
         # Fast path: populating an empty store (e.g. initial set_document).
         if n_old == 0:
             if n_new == 0:
                 return
             new_items = [
-                SubtitleListItem(position=i, entry=entry, search_term=term)
+                SubtitleListItem(position=i, entry=entry, search_term=term, fmt=fmt)
                 for i, entry in enumerate(entries)
             ]
             self._items = new_items
@@ -635,7 +817,7 @@ class SubtitleListView(Gtk.Box):
         # Longest identical prefix.
         p = 0
         limit = n_old if n_old < n_new else n_new
-        while p < limit and items[p].matches_entry(entries[p]):
+        while p < limit and items[p].matches_entry(entries[p], fmt=fmt):
             p += 1
 
         # Longest identical suffix (not overlapping the prefix).
@@ -643,7 +825,7 @@ class SubtitleListView(Gtk.Box):
         rem_old = n_old - p
         rem_new = n_new - p
         max_s = rem_old if rem_old < rem_new else rem_new
-        while s < max_s and items[n_old - 1 - s].matches_entry(entries[n_new - 1 - s]):
+        while s < max_s and items[n_old - 1 - s].matches_entry(entries[n_new - 1 - s], fmt=fmt):
             s += 1
 
         removed_count = n_old - s - p
@@ -652,7 +834,7 @@ class SubtitleListView(Gtk.Box):
             return
 
         new_items = [
-            SubtitleListItem(position=i, entry=entries[i], search_term=term)
+            SubtitleListItem(position=i, entry=entries[i], search_term=term, fmt=fmt)
             for i in range(p, n_new - s)
         ]
         if p == 0 and s == 0:
@@ -717,9 +899,10 @@ class SubtitleListView(Gtk.Box):
             items = self._items
             entries = self.document.entries
             n = min(len(items), len(entries))
+            fmt = getattr(self.document, 'format', None)
             for position in self._pending_refresh_positions:
                 if 0 <= position < n:
-                    items[position].update_from(entries[position], position)
+                    items[position].update_from(entries[position], position, fmt=fmt)
 
         self._pending_refresh_positions.clear()
         self._refresh_timeout_id = None
@@ -750,14 +933,15 @@ class SubtitleListView(Gtk.Box):
             self._selected_positions = []
             return
 
-        if clear_others:
+        if position < len(self._items):
+            if clear_others:
+                self._selected_positions = [position]
+            elif position not in self._selected_positions:
+                self._selected_positions.append(position)
+            self.selection_model.select_item(position, bool(clear_others))
+        elif clear_others:
             self.selection_model.unselect_all()
             self._selected_positions = []
-
-        if position < len(self._items):
-            if position not in self._selected_positions:
-                self._selected_positions.append(position)
-            self.selection_model.select_item(position, False)
 
         self._scroll_to(position)
 
@@ -836,8 +1020,14 @@ class SubtitleListView(Gtk.Box):
         row.index_label.set_text(str(item.entry_index))
         row.text_label.set_markup(highlight_markup(item.entry_text, item.search_term))
         timing_text = f"{item.entry_start} → {item.entry_end}"
+        if item.entry_is_comment:
+            timing_text += " • Comment"
         if item.entry_style:
             timing_text += f" • Style: {item.entry_style}"
+        if item.entry_layer:
+            timing_text += f" • L{item.entry_layer}"
+        if item.entry_actor:
+            timing_text += f" • {item.entry_actor}"
         row.timing_label.set_text(timing_text)
         # Playback highlight is presentation-only (never selection).
         if item.active_playing:
@@ -922,13 +1112,13 @@ class SubtitleListView(Gtk.Box):
             # clean text (override blocks and ASS drawing payloads excluded),
             # so keystrokes stay cheap on long documents and matches reflect
             # what the rows actually show.
-            needle = term.lower()
+            needle = term.casefold()
             matches = []
             append = matches.append
             for i, item in enumerate(items):
                 low = item._lower_text
                 if low is None:
-                    low = item._ensure_clean_text().lower()
+                    low = item._ensure_clean_text().casefold()
                     item._lower_text = low
                 if needle in low:
                     append(i)

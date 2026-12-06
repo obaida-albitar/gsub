@@ -131,6 +131,7 @@ class RebalanceTextCommand(Command):
 
     def __init__(self, document: SubtitleDocument, positions, max_line_length: int = 42):
         self.document = document
+        self._max_line_length = max_line_length
         self.positions = sorted(set(positions))
         if not self.positions or any(not 0 <= position < len(document.entries)
                                      for position in self.positions):

@@ -6,7 +6,11 @@ keeping the subtitle mime types, and accepts multiple file arguments.
 """
 
 import configparser
+import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import gsub
 
 DESKTOP_FILE = Path(__file__).parent.parent / "data" / "io.github.obaidaalbitar.gsub.desktop"
 
@@ -25,6 +29,7 @@ SUBTITLE_MIMES = [
     "application/x-subrip",
     "text/x-ass",
     "text/x-ssa",
+    "text/vtt",
 ]
 
 
@@ -77,3 +82,19 @@ def test_every_blueprint_is_listed_in_meson():
     assert blueprints <= listed, (
         f"blueprints absent from meson.build blueprint_names: "
         f"{sorted(blueprints - listed)}")
+
+
+def test_release_version_consistency():
+    repo = DESKTOP_FILE.parent.parent
+    assert gsub.__version__ == "0.9"
+
+    meson_text = (repo / "meson.build").read_text(encoding="utf-8")
+    match = re.search(r"^\s*version:\s*'([^']+)'", meson_text, re.MULTILINE)
+    assert match is not None
+    assert match.group(1) == "0.9"
+
+    metainfo_path = repo / "data" / "io.github.obaidaalbitar.gsub.metainfo.xml"
+    root = ET.parse(metainfo_path).getroot()
+    releases = root.findall("./releases/release")
+    assert releases, "metainfo.xml must contain at least one <release>"
+    assert releases[0].attrib.get("version") == "0.9"

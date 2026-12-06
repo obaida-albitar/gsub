@@ -610,10 +610,9 @@ class TestCommandEdgeCases:
         
         cm = CommandManager()
         cm.execute(TimeShiftCommand(doc, 1000, positions=[]))
-        
-        # TimeShiftCommand treats empty list as "shift all" - this is expected behavior
-        # Entry was at 1000ms, shifted by 1000ms = 2000ms
-        assert doc.entries[0].start_time.total_milliseconds == 2000
+
+        # Empty positions list selects 0 entries, so nothing is shifted
+        assert doc.entries[0].start_time.total_milliseconds == 1000
 
     @pytest.mark.unit
     @pytest.mark.command

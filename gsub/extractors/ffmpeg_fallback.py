@@ -53,8 +53,10 @@ def _probe(path: str, codec_type: str = "subtitle") -> list:
             "subrip": "srt",
             "srt": "srt",
             "mov_text": "srt",
+            "tx3g": "srt",
             "text": "srt",
-        }.get(codec)
+            "webvtt": "vtt",
+        }.get(codec.lower())
         if codec_type == "subtitle" and not family:
             continue
         tags = stream.get("tags", {}) or {}
@@ -95,6 +97,16 @@ def extract_track(path: str, track_index: int, out_path: str) -> str:
         raise ExtractionError(f"No subtitle track with index {track_index}")
     family = match.codec_family
 
+    codec_lower = (match.codec or "").lower()
+    if codec_lower in ("mov_text", "tx3g"):
+        sub_codec = (
+            "webvtt" if (out_path.lower().endswith(".vtt") or family == "vtt") else "srt"
+        )
+    elif codec_lower == "webvtt" and out_path.lower().endswith(".srt"):
+        sub_codec = "srt"
+    else:
+        sub_codec = "copy"
+
     cmd = [
         "ffmpeg",
         "-i",
@@ -102,7 +114,7 @@ def extract_track(path: str, track_index: int, out_path: str) -> str:
         "-map",
         f"0:{track_index}",
         "-c:s",
-        "copy",
+        sub_codec,
         "-y",
         out_path,
     ]

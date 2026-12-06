@@ -42,11 +42,15 @@ _KNOWN_TAG_RE = re.compile(
 _TAG_PATTERN = re.compile(r'^([1-4]?[a-zA-Z]+)(?:\((.*)\))?(.*)$')
 
 # First-character prefix dispatch table for _KNOWN_TAG_NAMES (longest first),
-# avoiding the 51-branch regex alternation on every tag segment.
+# keyed on lowercased first character for case-insensitive dispatch.
 _KNOWN_BY_FIRST: dict[str, Tuple[str, ...]] = {}
 for _tag_name in sorted(_KNOWN_TAG_NAMES, key=lambda n: (-len(n), n)):
-    _first = _tag_name[0]
-    _KNOWN_BY_FIRST[_first] = _KNOWN_BY_FIRST.get(_first, ()) + (_tag_name,)
+    _first = _tag_name[0].lower()
+    _KNOWN_BY_FIRST[_first] = _KNOWN_BY_FIRST.get(_first, ()) + (_tag_name.lower(),)
+# Deduplicate while preserving order (e.g. 'k' and 'K' both lowercase to 'k').
+_KNOWN_BY_FIRST = {
+    k: tuple(dict.fromkeys(v)) for k, v in _KNOWN_BY_FIRST.items()
+}
 
 _PAREN_RE = re.compile(r'[()]')
 
@@ -57,18 +61,48 @@ class OverrideTag:
     args: List[str]
     raw: str
     block_index: int
+    children: Optional[List['OverrideTag']] = None
 
 
 def _parse_paren_args(arg_str: str) -> List[str]:
-    """Split a parenthesized argument string on commas and strip each item."""
+    """Split a parenthesized argument string on top-level commas and strip each item."""
     if not arg_str or not arg_str.strip():
         return []
     if ',' not in arg_str:
         return [arg_str.strip()]
-    return [a.strip() for a in arg_str.split(',')]
+    if '(' not in arg_str:
+        return [a.strip() for a in arg_str.split(',')]
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(arg_str):
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            if depth > 0:
+                depth -= 1
+        elif ch == ',' and depth == 0:
+            parts.append(arg_str[start:i].strip())
+            start = i + 1
+    parts.append(arg_str[start:].strip())
+    return parts
 
 
-def parse_tag_segment(segment: str, block_index: int = 0) -> Optional[OverrideTag]:
+def _parse_t_children(args: List[str], block_index: int) -> List[OverrideTag]:
+    """Parse nested override tags inside a ``\\t(...)`` tag's arguments."""
+    children: List[OverrideTag] = []
+    for arg in args:
+        if '\\' in arg:
+            _append_block_tags(arg, block_index, children, recursive=True)
+    return children
+
+
+def parse_tag_segment(
+    segment: str,
+    block_index: int = 0,
+    *,
+    recursive: bool = False,
+) -> Optional[OverrideTag]:
     """Parse a single tag segment (the text after a ``\\``, e.g. ``fs12``).
 
     Known tag names are tried first so alphabetic arguments split correctly;
@@ -96,33 +130,42 @@ def parse_tag_segment(segment: str, block_index: int = 0) -> Optional[OverrideTa
             trailing = match.group(3) or ''
             args = [trailing] if trailing else []
             raw = '\\' + raw_name + trailing
-        return OverrideTag(name=name, args=args, raw=raw, block_index=block_index)
+        children = _parse_t_children(args, block_index) if (recursive and name == 't') else None
+        return OverrideTag(name=name, args=args, raw=raw, block_index=block_index, children=children)
 
-    # Fast path: longest-first prefix lookup among known ASS tag names.
-    prefixes = _KNOWN_BY_FIRST.get(segment[0])
+    # Fast path: case-insensitive longest-first prefix lookup among known ASS tag names.
+    prefixes = _KNOWN_BY_FIRST.get(segment[0].lower())
     if prefixes is not None:
+        seg_lower = segment.lower()
         for prefix in prefixes:
-            if segment.startswith(prefix):
+            if seg_lower.startswith(prefix):
                 rest = segment[len(prefix):]
                 if rest and rest[0] == '(':
                     close = rest.rfind(')')
                     if close != -1:
                         arg_str = rest[1:close]
                         args = _parse_paren_args(arg_str)
+                        raw_prefix = segment[:len(prefix)]
                         raw = (
                             '\\' + segment
                             if close == len(rest) - 1
-                            else '\\' + prefix + '(' + arg_str + ')'
+                            else '\\' + raw_prefix + '(' + arg_str + ')'
+                        )
+                        children = (
+                            _parse_t_children(args, block_index)
+                            if (recursive and prefix == 't')
+                            else None
                         )
                         return OverrideTag(
-                            name=prefix.lower(),
+                            name=prefix,
                             args=args,
                             raw=raw,
                             block_index=block_index,
+                            children=children,
                         )
                 args = [rest] if rest else []
                 return OverrideTag(
-                    name=prefix.lower(),
+                    name=prefix,
                     args=args,
                     raw='\\' + segment,
                     block_index=block_index,
@@ -141,7 +184,9 @@ def parse_tag_segment(segment: str, block_index: int = 0) -> Optional[OverrideTa
         trailing = match.group(3) or ''
         args = [trailing] if trailing else []
         raw = '\\' + raw_name + trailing
-    return OverrideTag(name=raw_name.lower(), args=args, raw=raw, block_index=block_index)
+    name = raw_name.lower()
+    children = _parse_t_children(args, block_index) if (recursive and name == 't') else None
+    return OverrideTag(name=name, args=args, raw=raw, block_index=block_index, children=children)
 
 
 def _advance_paren_depth(part: str, depth: int) -> int:
@@ -210,7 +255,7 @@ def _opaque_piece(raw: str, block_index: int) -> OverrideTag:
     return OverrideTag(name='', args=[], raw=raw, block_index=block_index)
 
 
-def _parse_block(body: str, block_index: int) -> List[OverrideTag]:
+def _parse_block(body: str, block_index: int, *, recursive: bool = False) -> List[OverrideTag]:
     """Parse a single override block body (without braces) into tags.
 
     Every backslash-separated segment yields a piece: real tags carry their
@@ -230,7 +275,7 @@ def _parse_block(body: str, block_index: int) -> List[OverrideTag]:
             # Doubled backslash; keep it so serialization round-trips.
             pieces.append(_opaque_piece('\\', block_index))
             continue
-        tag = parse_tag_segment(segment, block_index)
+        tag = parse_tag_segment(segment, block_index, recursive=recursive)
         if tag is not None:
             pieces.append(tag)
         else:
@@ -238,7 +283,13 @@ def _parse_block(body: str, block_index: int) -> List[OverrideTag]:
     return pieces
 
 
-def _append_block_tags(body: str, block_index: int, out: List[OverrideTag]) -> None:
+def _append_block_tags(
+    body: str,
+    block_index: int,
+    out: List[OverrideTag],
+    *,
+    recursive: bool = False,
+) -> None:
     """Append only valid (non-opaque) tags from ``body`` to ``out``."""
     if '\\' not in body:
         return
@@ -247,19 +298,21 @@ def _append_block_tags(body: str, block_index: int, out: List[OverrideTag]) -> N
     for segment in segments[1:]:
         if not segment:
             continue
-        tag = parse_tag_segment(segment, block_index)
+        tag = parse_tag_segment(segment, block_index, recursive=recursive)
         if tag is not None:
             append(tag)
+            if recursive and tag.children:
+                out.extend(tag.children)
 
 
-def parse_override_block(body: str) -> List[OverrideTag]:
+def parse_override_block(body: str, *, recursive: bool = False) -> List[OverrideTag]:
     """Parse a block body keeping every piece (round-trip safe).
 
     Unlike :func:`extract_override_tags` this also returns opaque pieces
     (empty ``name``) so the body can be rebuilt exactly; used by the visual
     tag editor.
     """
-    return _parse_block(body, 0)
+    return _parse_block(body, 0, recursive=recursive)
 
 
 def serialize_override_tags(tags: List[OverrideTag]) -> str:
@@ -273,14 +326,18 @@ def serialize_override_tags(tags: List[OverrideTag]) -> str:
     return ''.join(tag.raw for tag in tags)
 
 
-def extract_override_tags(text: str) -> List[OverrideTag]:
-    """Return all override tags found in ``{...}`` blocks within ``text``."""
+def extract_override_tags(text: str, recursive: bool = False) -> List[OverrideTag]:
+    """Return all override tags found in ``{...}`` blocks within ``text``.
+
+    When ``recursive=True``, nested override tags inside ``\\t(...)`` are
+    also populated on ``tag.children`` and included in the returned list.
+    """
     if '{' not in text:
         return []
     tags: List[OverrideTag] = []
     block_index = 0
     for match in BLOCK_PATTERN.finditer(text):
-        _append_block_tags(match.group(1), block_index, tags)
+        _append_block_tags(match.group(1), block_index, tags, recursive=recursive)
         block_index += 1
 
     if not tags:
@@ -288,7 +345,7 @@ def extract_override_tags(text: str) -> List[OverrideTag]:
         close = remainder.find('}')
         if close != -1:
             remainder = remainder[:close]
-        _append_block_tags(remainder, 0, tags)
+        _append_block_tags(remainder, 0, tags, recursive=recursive)
     return tags
 
 

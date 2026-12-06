@@ -741,6 +741,53 @@ class TestEditorPanelTagEditing:
         x_spin.set_value(100)  # touching X commits its (spin) value
         assert editor.get_block() == '{\\pos(100,75)}'
 
+    def test_v9_structured_tag_rows_and_validation(self):
+        from gsub.widgets.tag_editor import ADDABLE_TAGS, TagEditorRows
+        from gsub.widgets.style_widgets import AlignmentGrid
+
+        names = {item[0] for item in ADDABLE_TAGS}
+        assert {'alignment', 'alpha', 'scale-x', 'rot-z', 'fade', 'move', 'custom'} <= names
+
+        editor = TagEditorRows(Adw.PreferencesGroup())
+        editor.load_body('\\an5\\alpha&H40&\\fscx120\\frz45\\fad(100,200)\\move(1,2,3,4)')
+        rows = editor.get_rows()
+        assert len(rows) == 6
+        # \an uses AlignmentGrid suffix, \alpha and \fscx/\frz use Adw.SpinRow
+        assert isinstance(rows[1], Adw.SpinRow)
+        assert isinstance(rows[2], Adw.SpinRow)
+        assert isinstance(rows[3], Adw.SpinRow)
+        assert rows[0].get_title() == 'Alignment'
+        assert isinstance(rows[0].get_first_child(), object)
+        # Find AlignmentGrid inside row 0
+        def _has_grid(w):
+            if isinstance(w, AlignmentGrid):
+                return True
+            c = w.get_first_child()
+            while c is not None:
+                if _has_grid(c):
+                    return True
+                c = c.get_next_sibling()
+            return False
+
+        assert _has_grid(rows[0])
+
+        # Raw row shows 'error' CSS class when invalid, clears when valid
+        editor.load_body('\\t(\\fs20,\\fs30,1)')
+        raw_row = editor.get_rows()[0]
+        raw_row.set_text('\\t(\\fs20')
+        assert raw_row.has_css_class('error')
+        raw_row.set_text('\\t(\\fs20,\\fs30,1)')
+        assert not raw_row.has_css_class('error')
+
+        # Custom tag appends an editable raw row starting in error state until completed
+        editor.add_custom_tag()
+        custom_row = editor.get_rows()[-1]
+        assert isinstance(custom_row, Adw.EntryRow)
+        assert custom_row.has_css_class('error')
+        custom_row.set_text('\\be1')
+        assert not custom_row.has_css_class('error')
+        assert '\\be1' in editor.get_block()
+
 
 class TestSubtitleListCleanDisplay:
     def _make_view(self, texts):

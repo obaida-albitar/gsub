@@ -1,8 +1,15 @@
 using Gtk 4.0;
+using Adw 1;
 
 template $GsubVideoPlayer : Gtk.Box {
   orientation: vertical;
   spacing: 0;
+
+  Adw.Banner media_error_banner {
+    revealed: false;
+    button-label: _("Dismiss");
+    button-clicked => $on_dismiss_media_error();
+  }
 
   // Video display area. mpv (libmpv) renders the video and subtitles directly
   // into this Gtk.GLArea via its OpenGL render context (see video_player.py).
@@ -57,6 +64,36 @@ template $GsubVideoPlayer : Gtk.Box {
       icon-name: "audio-x-generic-symbolic";
       tooltip-text: _("Waveform");
     }
+
+    Box zoom_box {
+      styles ["linked"]
+      valign: center;
+
+      Button zoom_out_button {
+        icon-name: "zoom-out-symbolic";
+        tooltip-text: _("Zoom out timeline");
+        clicked => $on_zoom_out();
+      }
+
+      Button zoom_reset_button {
+        icon-name: "zoom-fit-best-symbolic";
+        tooltip-text: _("Reset timeline zoom");
+        clicked => $on_zoom_reset();
+      }
+
+      Button zoom_in_button {
+        icon-name: "zoom-in-symbolic";
+        tooltip-text: _("Zoom in timeline");
+        clicked => $on_zoom_in();
+      }
+    }
+  }
+
+  Scrollbar timeline_scrollbar {
+    orientation: horizontal;
+    visible: false;
+    margin-start: 6;
+    margin-end: 6;
   }
 
   Box controls_box {
@@ -76,10 +113,22 @@ template $GsubVideoPlayer : Gtk.Box {
         clicked => $on_skip_back();
       }
 
+      Button frame_back_button {
+        icon-name: "media-skip-backward-symbolic";
+        tooltip-text: _("Previous frame (,)");
+        clicked => $on_frame_back();
+      }
+
       Button play_button {
         icon-name: "media-playback-start-symbolic";
         tooltip-text: _("Play/Pause (Space)");
         clicked => $on_play_pause();
+      }
+
+      Button frame_forward_button {
+        icon-name: "media-skip-forward-symbolic";
+        tooltip-text: _("Next frame (.)");
+        clicked => $on_frame_forward();
       }
 
       Button skip_forward_button {
@@ -112,10 +161,43 @@ template $GsubVideoPlayer : Gtk.Box {
       tooltip-text: _("Cue Playback");
     }
 
+    Button speed_pill_button {
+      valign: center;
+      visible: false;
+      styles ["pill", "flat"]
+      tooltip-text: _("Playback speed (click to reset to 1.00×)");
+      clicked => $on_speed_pill_clicked();
+    }
+
+    ToggleButton sub_visibility_button {
+      valign: center;
+      active: true;
+      icon-name: "media-view-subtitles-symbolic";
+      tooltip-text: _("Toggle subtitle visibility");
+      toggled => $on_sub_visibility_toggled();
+    }
+
+    ToggleButton mute_button {
+      valign: center;
+      icon-name: "audio-volume-high-symbolic";
+      tooltip-text: _("Mute / Unmute audio");
+      toggled => $on_mute_toggled();
+    }
+
+    Box {
+      hexpand: true;
+    }
+
+    Label video_info_label {
+      valign: center;
+      visible: false;
+      ellipsize: end;
+      styles ["dim-label", "caption", "numeric"]
+    }
+
     MenuButton options_button {
       valign: center;
       halign: end;
-      hexpand: true;
       icon-name: "emblem-system-symbolic";
       tooltip-text: _("Video Options");
       accessibility { label: _("Video Options"); }

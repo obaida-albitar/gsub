@@ -92,6 +92,9 @@ def document_to_dict(document: SubtitleDocument) -> dict:
                 "layer": entry.layer,
                 "actor": entry.actor,
                 "effect": entry.effect,
+                "is_comment": entry.is_comment,
+                "cue_settings": entry.cue_settings,
+                "identifier": entry.identifier,
             }
             for entry in document.entries
         ]
@@ -133,6 +136,10 @@ def document_to_dict(document: SubtitleDocument) -> dict:
             "aegisub_project_garbage": dict(document.aegisub_project_garbage),
             "modified": document.modified,
             "file_path": document.file_path,
+            "extra_sections": {
+                k: list(v) for k, v in document.extra_sections.items()
+            },
+            "encoding": document.encoding,
         }
     finally:
         if pause_gc:
@@ -159,9 +166,11 @@ def document_from_dict(value: dict) -> SubtitleDocument:
             for key in ("margin_l", "margin_r", "margin_v", "layer"):
                 if key in raw and type(raw[key]) is not int:
                     raise ValueError("Invalid recovered subtitle metadata")
-            for key in ("actor", "effect"):
+            for key in ("actor", "effect", "cue_settings", "identifier"):
                 if key in raw and not isinstance(raw[key], str):
                     raise ValueError("Invalid recovered subtitle metadata")
+            if "is_comment" in raw and type(raw["is_comment"]) is not bool:
+                raise ValueError("Invalid recovered subtitle metadata")
             if raw.get("style") is not None and not isinstance(raw["style"], str):
                 raise ValueError("Invalid recovered subtitle style")
             # SubtitleEntry strips text in __post_init__; restore it exactly.
@@ -197,6 +206,19 @@ def document_from_dict(value: dict) -> SubtitleDocument:
             if not isinstance(value.get(name, []), list) or any(
                     not isinstance(item, str) for item in value.get(name, [])):
                 raise ValueError("Invalid recovered section layout")
+        if "extra_sections" in value:
+            extra = value["extra_sections"]
+            if not isinstance(extra, dict) or any(
+                not isinstance(k, str) or not isinstance(v, list)
+                or any(not isinstance(line, str) for line in v)
+                for k, v in extra.items()
+            ):
+                raise ValueError("Invalid recovered extra sections")
+            value["extra_sections"] = {k: list(v) for k, v in extra.items()}
+        if "encoding" in value:
+            enc = value["encoding"]
+            if not isinstance(enc, str) or not enc.strip():
+                raise ValueError("Invalid recovered encoding")
         if value.get("file_path") is not None and not isinstance(value["file_path"], str):
             raise ValueError("Invalid recovered file path")
         document = SubtitleDocument(**value)

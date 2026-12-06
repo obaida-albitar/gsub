@@ -28,6 +28,7 @@ class _FakeWindow:
         self.presented = 0
         self.opened_files = []
         self.opened_videos = []
+        self.opened_batches = []
 
     def present(self):
         self.presented += 1
@@ -37,6 +38,9 @@ class _FakeWindow:
 
     def open_video(self, gfile):
         self.opened_videos.append(gfile)
+
+    def open_batch_files(self, gfiles):
+        self.opened_batches.append(list(gfiles))
 
 
 class _FakeFileInfo:
@@ -151,7 +155,7 @@ class TestOpenDispatch:
         assert len(app._created_windows) == 1
         assert app.window.opened_files == [subtitle]
 
-    def test_only_first_file_is_opened(self, app):
+    def test_video_and_subtitle_opened_together(self, app):
         app.do_activate()
         first = _FakeFile("text/plain", name="a.srt")
         second = _FakeFile("video/mp4", name="b.mkv")
@@ -159,6 +163,18 @@ class TestOpenDispatch:
         app.do_open([first, second], 2, "")
 
         assert app.window.opened_files == [first]
+        assert app.window.opened_videos == [second]
+        assert app.window.opened_batches == []
+
+    def test_multiple_subtitles_route_to_batch(self, app):
+        app.do_activate()
+        s1 = _FakeFile("application/x-subrip", name="a.srt")
+        s2 = _FakeFile("application/x-subrip", name="b.srt")
+
+        app.do_open([s1, s2], 2, "")
+
+        assert app.window.opened_batches == [[s1, s2]]
+        assert app.window.opened_files == []
         assert app.window.opened_videos == []
 
     def test_empty_file_list_just_activates(self, app):

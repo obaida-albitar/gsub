@@ -66,3 +66,46 @@ def test_style_without_entries_is_skipped():
     doc = _doc([ASSStyle(name="Default", fontname="Adwaita Sans")], [])
     assert collect_glyph_coverage_issues(
         doc, installed_fonts=["Adwaita Sans"]) == []
+
+
+@pytest.mark.unit
+def test_override_blocks_stripped_before_sample_limit_and_none_style_fallback():
+    # Even if override block length exceeds sample_limit, visible text after it is checked.
+    big_block = "{\\pos(100,200)\\3c&H000000&\\an5}"
+    doc = _doc(
+        [ASSStyle(name="Default", fontname="Adwaita Sans", bold=True, italic=True)],
+        [big_block + "Hello\\Nworld\\h!"],
+        style_name=None,
+    )
+    issues = collect_glyph_coverage_issues(
+        doc, installed_fonts=["Adwaita Sans"], sample_limit=20,
+    )
+    assert issues == []
+
+
+@pytest.mark.unit
+def test_bold_italic_and_inline_fn_override(monkeypatch):
+    from gsub import font_coverage
+
+    captured = []
+
+    class _FakeCov:
+        def get(self, cp):
+            return 1 if cp != ord("龍") else font_coverage.COVERAGE_NONE
+
+    class _FakeFontMap:
+        def load_font(self, _ctx, desc):
+            captured.append((desc.get_family(), desc.get_weight(), desc.get_style()))
+            return type("F", (), {"get_coverage": lambda self, _l: _FakeCov()})()
+
+    monkeypatch.setattr(font_coverage, "_fontmap_and_context", lambda: (_FakeFontMap(), None))
+    doc = _doc(
+        [ASSStyle(name="Default", fontname="Arial", bold=True, italic=True)],
+        ["Hello {\\fnNoto Sans}龍{\\r} world"],
+    )
+    issues = collect_glyph_coverage_issues(doc, installed_fonts=["Arial", "Noto Sans"])
+    assert any(f[0] == "Arial" and int(f[1]) >= 700 and int(f[2]) != 0 for f in captured)
+    assert any(f[0] == "Noto Sans" for f in captured)
+    assert len(issues) == 1
+    assert "Noto Sans" in issues[0].message
+    assert "龍" in issues[0].message
