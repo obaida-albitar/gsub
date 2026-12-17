@@ -21,18 +21,25 @@ class Label:
     def __init__(self):
         self.text = ""
         self.width = 0
+        self.visible = False
+        self.history = []
 
     def set_text(self, text):
         self.text = text
+        self.history.append(text)
 
     def set_width_chars(self, width):
         self.width = width
+
+    def set_visible(self, visible):
+        self.visible = bool(visible)
 
 
 class Timeline:
     def __init__(self):
         self.position = 1.0
         self.duration = 10.0
+        self.resumed_auto_follow = 0
 
     def set_position(self, position):
         self.position = position
@@ -40,6 +47,9 @@ class Timeline:
     def set_duration(self, duration):
         self.duration = duration
         self.position = min(self.position, duration)
+
+    def resume_auto_follow(self):
+        self.resumed_auto_follow += 1
 
 
 class Backend:
@@ -70,6 +80,7 @@ class Backend:
 class Harness:
     for name in ("seek", "get_position", "skip", "frame_step", "_on_mpv_time_pos",
                  "_on_mpv_seeking", "_on_seek_state_ui", "_update_position_ui",
+                 "_on_mpv_video_info", "_apply_mpv_video_info", "_update_video_info_label",
                  "_on_timeline_seek_requested", "_on_timeline_position_picked",
                  "_on_timeline_scrub_started", "_on_timeline_scrub_ended",
                  "_on_eof_ui", "_on_mpv_eof", "pause", "_set_duration", "_on_mpv_duration",
@@ -89,6 +100,12 @@ class Harness:
         self._timeline = Timeline()
         self.time_label = Label()
         self.duration_label = Label()
+        self.video_info_label = Label()
+        self._video_fps = 0.0
+        self._video_width = 0
+        self._video_height = 0
+        self._video_frame_num = 0
+        self._displayed_position = 0.0
         self.video_area = SimpleNamespace(queue_render=lambda: None,
                                           get_realized=lambda: False)
         self.events = []
@@ -408,18 +425,24 @@ def test_native_paused_seek_reconciles_to_decoded_frame_and_holds_end(tmp_path):
         while time.monotonic() < deadline:
             while context.pending():
                 context.iteration(False)
-            if player._pending_seek is None:
+            if player._pending_seek is None and not player._mpv.seeking:
                 # Drain already queued post-completion notifications too.
                 for _ in range(10):
                     while context.pending():
                         context.iteration(False)
                     time.sleep(0.005)
-                return
+                if not player._mpv.seeking:
+                    return
             time.sleep(0.005)
         pytest.fail("native seek did not settle")
     try:
         player._mpv.loadfile(str(video))
         player._mpv.wait_for_property("duration", lambda value: value and value > 0, timeout=5)
+        player._mpv.wait_for_property("seeking", lambda value: value is False, timeout=5)
+        for _ in range(5):
+            while context.pending():
+                context.iteration(False)
+            time.sleep(0.005)
         assert player.seek(3.14)
         assert player._timeline.position == 3.14
         settle()
@@ -432,6 +455,213 @@ def test_native_paused_seek_reconciles_to_decoded_frame_and_holds_end(tmp_path):
         settle()
         assert player._mpv.pause
         assert player._timeline.position > 4.9
+    finally:
+        Player._cancel_pending_seek(player)
+        player._disposed = True
+        player._mpv.terminate()
+
+
+def _parse_frame_number(text: str) -> int:
+    assert "Frame " in text
+    return int(text.rsplit("Frame ", 1)[1])
+
+
+def test_frame_counter_never_flickers_to_zero_on_vf_fps_or_stale_events_during_seek(clock):
+    player = Harness()
+    player._video_fps = 30.0
+    player._video_width = 1920
+    player._video_height = 1080
+    player._update_position_ui(1.0)
+    assert _parse_frame_number(player.video_info_label.text) == 30
+
+    # Queue a pre-seek estimated-frame-number callback before seeking.
+    player._on_mpv_video_info("estimated-frame-number", 30)
+    pre_seek_frame_cb = clock.idle.pop()
+
+    player.video_info_label.history.clear()
+    assert player.seek(5.5) is True
+    # Immediately anchored to target frame (5.5 * 30 = 165), never stale 30.
+    assert _parse_frame_number(player.video_info_label.text) == 165
+
+    # Run queued pre-seek frame callback -> must be ignored.
+    pre_seek_frame_cb[0](*pre_seek_frame_cb[1])
+    assert _parse_frame_number(player.video_info_label.text) == 165
+
+    # Simulate libmpv seek noise: estimated-vf-fps -> None, frame -> 0,
+    # keyframe -> 120, estimated-vf-fps -> 30.0 while seeking.
+    player._on_mpv_video_info("estimated-vf-fps", None)
+    player._on_mpv_video_info("estimated-frame-number", 0)
+    player._on_mpv_video_info("estimated-frame-number", 120)
+    player._on_mpv_video_info("estimated-vf-fps", 30.0)
+    while clock.idle:
+        cb, args = clock.idle.pop(0)
+        cb(*args)
+    assert all(_parse_frame_number(t) == 165 for t in player.video_info_label.history)
+
+    # Settle seek to decoded frame at 5.533333s (Frame 166).
+    player._mpv.seeking = False
+    player._mpv.time_pos = 5.5333333
+    player._mpv.estimated_frame_number = 166
+    assert Player._poll_seek_completion(player, player._seek_generation) is False
+    assert _parse_frame_number(player.video_info_label.text) == 166
+
+    # Post-seek estimated-vf-fps update and late transient 0 / keyframe 120 must NOT flicker.
+    player._on_mpv_video_info("estimated-vf-fps", 30.0)
+    player._on_mpv_video_info("estimated-frame-number", 0)
+    player._on_mpv_video_info("estimated-frame-number", 120)
+    while clock.idle:
+        cb, args = clock.idle.pop(0)
+        cb(*args)
+    frames = [_parse_frame_number(t) for t in player.video_info_label.history]
+    assert 0 not in frames
+    assert 30 not in frames
+    assert 120 not in frames
+    assert frames[-1] == 166
+
+
+def test_rapid_seeks_advance_frame_counter_monotonically_and_zero_seek_shows_zero(clock):
+    player = Harness()
+    player._video_fps = 24.0
+    player._video_width = 1280
+    player._video_height = 720
+    player._update_position_ui(1.0)
+    player.video_info_label.history.clear()
+
+    # Rapid forward seeks while earlier seeks emit stale noise.
+    for target in (2.0, 4.0, 6.0, 8.0):
+        assert player.seek(target)
+        player._on_mpv_video_info("estimated-frame-number", 0)
+        player._on_mpv_video_info("estimated-vf-fps", None)
+        player._on_mpv_video_info("estimated-vf-fps", 24.0)
+    while clock.idle:
+        cb, args = clock.idle.pop(0)
+        cb(*args)
+
+    frames = [_parse_frame_number(t) for t in player.video_info_label.history]
+    assert 0 not in frames
+    assert frames == sorted(frames)  # strictly monotonic, never jumps backward
+    assert frames[-1] == 192  # 8.0 * 24
+
+    # Seeking explicitly to 0.0 legitimately displays Frame 0.
+    assert player.seek(0.0)
+    assert _parse_frame_number(player.video_info_label.text) == 0
+
+
+def test_playback_time_pos_advances_frame_counter_without_efn_observer(clock):
+    player = Harness()
+    player._video_fps = 30.0
+    player._video_width = 640
+    player._video_height = 360
+    # Simulate real libmpv: estimated-frame-number fires once at load (0) and
+    # then only time-pos ticks during playback.
+    player._apply_mpv_video_info("estimated-frame-number", 0)
+    for sec, expected in ((1.0, 30), (2.5, 75), (4.0, 120)):
+        player._on_mpv_time_pos("time-pos", sec)
+        cb, args = clock.idle.pop()
+        cb(*args)
+        assert _parse_frame_number(player.video_info_label.text) == expected
+
+
+def test_poll_seek_completion_guards_against_toctou_seeking_transition(clock):
+    """Reading time_pos right as mpv flips seeking=True must not finish early."""
+    player = Harness()
+    player.seek(3.14)
+
+    class _FlappingMpv(Backend):
+        def __init__(self):
+            super().__init__()
+            self._reads = 0
+            self.time_pos = 3.14
+
+        @property
+        def seeking(self):
+            self._reads += 1
+            # First check sees False, second check after time_pos sees True!
+            return self._reads == 2
+
+        @seeking.setter
+        def seeking(self, _v):
+            pass
+
+    player._mpv = _FlappingMpv()
+    assert Player._poll_seek_completion(player, player._seek_generation) is True
+    assert player._pending_seek is not None
+    assert player._pending_seek["saw_seeking"] is True
+
+
+def test_explicit_navigation_resumes_timeline_auto_follow(clock):
+    player = Harness()
+    assert player.seek(4.0) is True
+    assert player._timeline.resumed_auto_follow == 1
+    player.frame_step(back=False)
+    assert player._timeline.resumed_auto_follow == 2
+    assert player.play_selected_cue(loop=False) is True
+    assert player._timeline.resumed_auto_follow == 3
+
+
+def test_native_seeks_never_flicker_frame_counter_to_zero(tmp_path):
+    """Live libmpv seeks must keep the frame readout anchored with zero flicker to 0."""
+    av = pytest.importorskip("av")
+    video = tmp_path / "frame-counter.mp4"
+    with av.open(str(video), "w") as container:
+        stream = container.add_stream("mpeg4", rate=30)
+        stream.width, stream.height, stream.pix_fmt = 64, 64, "yuv420p"
+        for _ in range(180):
+            frame = av.VideoFrame(64, 64, "rgb24")
+            frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+
+    player = Harness()
+    player._mpv = module.MPV(
+        vo="null", ao="null", keep_open="yes", hr_seek="yes", pause=True
+    )
+    player._video_path = str(video)
+    player._duration = 6.0
+    player._mpv.observe_property("time-pos", player._on_mpv_time_pos)
+    player._mpv.observe_property("seeking", player._on_mpv_seeking)
+    player._mpv.observe_property("container-fps", player._on_mpv_video_info)
+    player._mpv.observe_property("estimated-vf-fps", player._on_mpv_video_info)
+    player._mpv.observe_property("width", player._on_mpv_video_info)
+    player._mpv.observe_property("height", player._on_mpv_video_info)
+    player._mpv.observe_property("estimated-frame-number", player._on_mpv_video_info)
+    context = module.GLib.MainContext.default()
+
+    def drain(steps=12):
+        for _ in range(steps):
+            while context.pending():
+                context.iteration(False)
+            time.sleep(0.005)
+
+    def settle():
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            while context.pending():
+                context.iteration(False)
+            if player._pending_seek is None and not player._mpv.seeking:
+                drain(10)
+                if not player._mpv.seeking:
+                    return
+            time.sleep(0.005)
+        pytest.fail("native seek did not settle")
+
+    try:
+        player._mpv.loadfile(str(video))
+        player._mpv.wait_for_property("duration", lambda v: v and v > 0, timeout=5)
+        player._mpv.wait_for_property("seeking", lambda v: v is False, timeout=5)
+        drain(15)
+        assert player._video_fps > 0
+
+        for target in (2.0, 4.5, 1.5, 5.0):
+            player.video_info_label.history.clear()
+            assert player.seek(target)
+            settle()
+            frames = [_parse_frame_number(t) for t in player.video_info_label.history]
+            assert frames, "expected frame readout updates on seek"
+            assert 0 not in frames, f"frame counter flickered to 0 on seek({target}): {frames}"
+            actual = player._mpv.time_pos
+            expected = round(actual * player._video_fps)
+            assert abs(frames[-1] - expected) <= 1
     finally:
         Player._cancel_pending_seek(player)
         player._disposed = True

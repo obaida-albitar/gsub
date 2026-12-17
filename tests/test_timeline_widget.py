@@ -34,10 +34,11 @@ WIDTH = 600  # fixed fake allocation: with duration 600 s, 1 px = 1 s
 class _FakeGesture:
     """The GestureDrag API the timeline handlers touch."""
 
-    def __init__(self, widget, start_x=0.0, state=0):
+    def __init__(self, widget, start_x=0.0, state=0, button=2):
         self._widget = widget
         self._start_x = start_x
         self._state = state
+        self._button = button
 
     def get_start_point(self):
         return (True, self._start_x, 0.0)
@@ -47,6 +48,9 @@ class _FakeGesture:
 
     def get_widget(self):
         return self._widget
+
+    def get_button(self):
+        return self._button
 
 
 class _Recorder:
@@ -714,3 +718,336 @@ class TestV9TimelineFeatures:
         assert timeline._waveform_progress == 0.5
         timeline.set_waveform_error("Waveform unavailable")
         assert timeline._waveform_error == "Waveform unavailable"
+
+
+class TestZoomedPlaybackAutoFollow:
+    """DAW/NLE-style auto-follow: manual scroll/pan away stays put during playback."""
+
+    def test_normal_zoomed_playback_auto_follows_smoothly(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(100.0, 160.0)
+        timeline.set_position(120.0)
+        assert timeline.model.view_start == pytest.approx(100.0)
+        assert timeline.auto_follow_paused is False
+
+        # Playhead crosses right edge -> viewport advances.
+        timeline.set_position(165.0)
+        assert timeline.model.view_start == pytest.approx(159.0)
+        assert timeline.model.view_end == pytest.approx(219.0)
+
+    def test_pan_drag_ahead_and_behind_suspends_auto_follow_during_playback(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(100.0, 160.0)  # 10 px/s
+        timeline.set_position(120.0)
+
+        # Pan ahead so view moves to [170, 230] (playhead 120 is behind view).
+        gesture = _FakeGesture(timeline, start_x=300.0, button=2)
+        timeline._on_pan_begin(gesture, 300.0, 5.0)
+        timeline._on_pan_update(gesture, -700.0, 0.0)  # +70 s -> [170, 230]
+        timeline._on_pan_end(gesture, -700.0, 0.0)
+        assert timeline.model.view_start == pytest.approx(170.0)
+        assert timeline.auto_follow_paused is True
+
+        # Playback ticks while playhead is behind view must NOT snap back.
+        for pos in (121.0, 130.0, 150.0, 169.5):
+            timeline.set_position(pos)
+            assert timeline.model.view_start == pytest.approx(170.0)
+            assert timeline.auto_follow_paused is True
+
+        # Playhead naturally enters the visible window -> auto-follow resumes cleanly!
+        timeline.set_position(175.0)
+        assert timeline.model.view_start == pytest.approx(170.0)
+        assert timeline.auto_follow_paused is False
+
+        # Once playhead crosses the right edge, auto-follow pages forward again.
+        timeline.set_position(235.0)
+        assert timeline.model.view_start == pytest.approx(229.0)
+
+        # Now pan BEHIND the playhead (inspect earlier cues while playing forward).
+        gesture2 = _FakeGesture(timeline, start_x=300.0, button=3)
+        timeline._on_pan_begin(gesture2, 300.0, 5.0)
+        timeline._on_pan_update(gesture2, 1000.0, 0.0)  # -100 s -> [129, 189]
+        timeline._on_pan_end(gesture2, 1000.0, 0.0)
+        assert timeline.model.view_start == pytest.approx(129.0)
+        assert timeline.auto_follow_paused is True
+
+        for pos in (236.0, 240.0, 260.0):
+            timeline.set_position(pos)
+            assert timeline.model.view_start == pytest.approx(129.0)
+            assert timeline.auto_follow_paused is True
+
+    def test_scrollbar_scroll_view_to_suspends_and_resumes_auto_follow(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(100.0, 160.0)
+        timeline.set_position(120.0)
+
+        # Scroll ahead via scrollbar.
+        timeline.scroll_view_to(300.0)
+        assert timeline.model.view_start == pytest.approx(300.0)
+        assert timeline.auto_follow_paused is True
+
+        timeline.set_position(125.0)
+        assert timeline.model.view_start == pytest.approx(300.0)
+
+        # Scroll back so playhead is visible again -> resumes auto-follow.
+        timeline.scroll_view_to(100.0)
+        assert timeline.auto_follow_paused is False
+        timeline.set_position(165.0)
+        assert timeline.model.view_start == pytest.approx(159.0)
+
+    def test_shift_scroll_and_horizontal_wheel_suspend_auto_follow(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(100.0, 160.0)
+        timeline.set_position(105.0)
+
+        # Shift+scroll right moves view ahead past playhead.
+        shift_ctrl = _FakeGesture(timeline, state=Gdk.ModifierType.SHIFT_MASK)
+        timeline._on_scroll(shift_ctrl, 0.0, -2.0)  # +12 s -> [112, 172]
+        assert timeline.model.view_start == pytest.approx(112.0)
+        assert timeline.auto_follow_paused is True
+        timeline.set_position(106.0)
+        assert timeline.model.view_start == pytest.approx(112.0)
+
+        # Horizontal touchpad swipe (with slight vertical wobble dy=0.1) pans and stays put.
+        plain_ctrl = _FakeGesture(timeline, state=0)
+        timeline._on_scroll(plain_ctrl, -2.0, 0.1)  # +12 s -> [124, 184]
+        assert timeline.model.view_start == pytest.approx(124.0)
+        assert timeline.auto_follow_paused is True
+        timeline.set_position(107.0)
+        assert timeline.model.view_start == pytest.approx(124.0)
+
+    def test_explicit_seek_resume_and_reset_zoom_reengage_auto_follow(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(100.0, 160.0)
+        timeline.set_position(120.0)
+        timeline.scroll_view_to(300.0)
+        assert timeline.auto_follow_paused is True
+
+        # Explicit seek resumes auto-follow and scrolls to target.
+        timeline.resume_auto_follow()
+        timeline.set_position(400.0)
+        assert timeline.auto_follow_paused is False
+        assert timeline.model.view_start == pytest.approx(394.0)
+
+        # Scroll away again, then reset_zoom clears paused state.
+        timeline.scroll_view_to(50.0)
+        assert timeline.auto_follow_paused is True
+        timeline.reset_zoom()
+        assert timeline.auto_follow_paused is False
+        assert timeline.model.view_start == pytest.approx(0.0)
+        assert timeline.model.view_end == pytest.approx(600.0)
+
+    def test_auto_follow_preference_disabled_never_scrolls(self):
+        timeline = _make_timeline()
+        timeline.set_auto_follow(False)
+        timeline.model.set_zoom_window(100.0, 160.0)
+        timeline.set_position(300.0)
+        assert timeline.model.view_start == pytest.approx(100.0)
+
+
+class TestRightClickRegionSelection:
+    """Right-clicking a subtitle region selects it; right-dragging still pans."""
+
+    def test_right_click_on_region_selects_and_emits_signal(self):
+        timeline = _make_timeline()
+        recorder = _Recorder(timeline)
+        gesture = _FakeGesture(timeline, start_x=150.0, button=3)
+
+        timeline._on_pan_begin(gesture, 150.0, 5.0)
+        timeline._on_pan_end(gesture, 0.0, 0.0)
+
+        assert timeline._selected_position == 0
+        assert timeline._selected_positions == [0]
+        assert recorder.events == [("region-selected", 0)]
+
+    def test_right_click_with_tiny_jitter_still_selects_without_panning(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(100.0, 160.0)
+        recorder = _Recorder(timeline)
+        # x=300 in [100, 160] -> t=130 s -> region 0.
+        gesture = _FakeGesture(timeline, start_x=300.0, button=3)
+
+        timeline._on_pan_begin(gesture, 300.0, 5.0)
+        timeline._on_pan_update(gesture, 1.5, 1.0)  # ~1.8 px < threshold
+        timeline._on_pan_end(gesture, 1.5, 1.0)
+
+        assert timeline.model.view_start == pytest.approx(100.0)
+        assert timeline._selected_position == 0
+        assert recorder.events == [("region-selected", 0)]
+
+    def test_right_click_on_empty_space_is_noop(self):
+        timeline = _make_timeline()
+        timeline.set_selected_position(1)
+        recorder = _Recorder(timeline)
+        gesture = _FakeGesture(timeline, start_x=250.0, button=3)
+
+        timeline._on_pan_begin(gesture, 250.0, 5.0)
+        timeline._on_pan_end(gesture, 0.0, 0.0)
+
+        assert timeline._selected_position == 1
+        assert recorder.events == []
+
+    def test_right_drag_starting_on_region_pans_without_selecting(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(100.0, 160.0)  # 10 px/s
+        recorder = _Recorder(timeline)
+        gesture = _FakeGesture(timeline, start_x=300.0, button=3)
+
+        timeline._on_pan_begin(gesture, 300.0, 5.0)
+        timeline._on_pan_update(gesture, 20.0, 0.0)
+        timeline._on_pan_end(gesture, 20.0, 0.0)
+
+        assert timeline.model.view_start == pytest.approx(98.0)
+        assert timeline._selected_position == -1
+        assert recorder.events == []
+
+    def test_right_click_respects_overlap_selection_priority(self):
+        timeline = _make_timeline()
+        timeline.set_subtitle_regions([(100.0, 200.0, 0), (150.0, 250.0, 1)])
+        timeline.set_selected_position(0)
+        recorder = _Recorder(timeline)
+
+        # Inside overlap -> keeps primary selected region 0.
+        g_overlap = _FakeGesture(timeline, start_x=175.0, button=3)
+        timeline._on_pan_begin(g_overlap, 175.0, 5.0)
+        timeline._on_pan_end(g_overlap, 0.0, 0.0)
+        assert recorder.events == [("region-selected", 0)]
+
+        # Outside overlap -> selects region 1.
+        recorder.events.clear()
+        g_other = _FakeGesture(timeline, start_x=220.0, button=3)
+        timeline._on_pan_begin(g_other, 220.0, 5.0)
+        timeline._on_pan_end(g_other, 0.0, 0.0)
+        assert timeline._selected_position == 1
+        assert recorder.events == [("region-selected", 1)]
+
+    def test_right_click_select_while_scrolled_ahead_does_not_snap_back(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(0.0, 60.0)
+        timeline.set_position(10.0)
+        timeline.scroll_view_to(290.0)  # view [290, 350] covering region 1 [300, 350]
+        assert timeline.auto_follow_paused is True
+        recorder = _Recorder(timeline)
+
+        gesture = _FakeGesture(timeline, start_x=300.0, button=3)  # t = 320 s
+        timeline._on_pan_begin(gesture, 300.0, 5.0)
+        timeline._on_pan_end(gesture, 0.0, 0.0)
+
+        assert timeline._selected_position == 1
+        assert recorder.events == [("region-selected", 1)]
+        assert timeline.auto_follow_paused is True
+        timeline.set_position(12.0)
+        assert timeline.model.view_start == pytest.approx(290.0)
+
+
+class TestTimelineReviewFixes:
+    """Create-drag guards, gesture cancel, sparse multi-select drag, and lazy labels."""
+
+    def test_create_drag_guards_auto_follow_cursor_pan_scroll_and_hover(self):
+        timeline = _make_timeline()
+        timeline.model.set_zoom_window(100.0, 160.0)
+        shift = Gdk.ModifierType.SHIFT_MASK
+        gesture = _FakeGesture(timeline, start_x=100.0, state=shift)
+        timeline._on_drag_begin(gesture, 100.0, 5.0)
+        assert timeline._create_drag is not None
+
+        # 1. set_position must not auto-follow while Shift+Drag is active.
+        timeline.set_position(400.0)
+        assert timeline.model.view_start == pytest.approx(100.0)
+
+        # 2. _update_hover_cursor must preserve crosshair cursor.
+        timeline._hover_x = 150.0
+        timeline._update_hover_cursor(_FakeGesture(timeline, start_x=150.0))
+        assert timeline.get_cursor().get_name() == "crosshair"
+
+        # 3. _on_pan_begin must be blocked.
+        timeline._on_pan_begin(_FakeGesture(timeline, start_x=200.0, button=2), 200.0, 5.0)
+        assert timeline._panning is False
+
+        # 4. _on_scroll must be suppressed.
+        assert timeline._on_scroll(_FakeGesture(timeline, state=CTRL), 0.0, -1.0) is True
+        assert timeline.model.window() == pytest.approx(60.0)
+
+        # 5. _draw must suppress hover indicator during _create_drag.
+        hover_drawn = []
+        timeline._draw_hover = lambda *a: hover_drawn.append(a)
+        import cairo
+
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 600, 36)
+        timeline._draw(timeline, cairo.Context(surf), 600, 36)
+        assert hover_drawn == []
+
+    def test_gesture_cancel_clears_scrub_region_create_and_pan_state(self):
+        timeline = _make_timeline()
+        recorder = _Recorder(timeline)
+
+        # Cancel scrub -> clears _scrubbing and emits scrub-ended (no position-picked).
+        g_scrub = _FakeGesture(timeline, start_x=250.0)
+        timeline._on_drag_begin(g_scrub, 250.0, 5.0)
+        assert timeline._scrubbing is True
+        timeline._on_drag_cancel(g_scrub, None)
+        assert timeline._scrubbing is False
+        assert recorder.names() == ["scrub-started", "scrub-ended"]
+
+        # Cancel region drag -> clears without emitting region-adjusted/selected.
+        recorder.events.clear()
+        g_reg = _FakeGesture(timeline, start_x=150.0, state=CTRL)
+        timeline._on_drag_begin(g_reg, 150.0, 5.0)
+        assert timeline._region_drag is not None
+        timeline._on_drag_cancel(g_reg, None)
+        assert timeline._region_drag is None
+        assert recorder.events == []
+
+        # Cancel create drag -> clears without emitting region-created.
+        g_create = _FakeGesture(timeline, start_x=250.0, state=Gdk.ModifierType.SHIFT_MASK)
+        timeline._on_drag_begin(g_create, 250.0, 5.0)
+        assert timeline._create_drag is not None
+        timeline._on_drag_cancel(g_create, None)
+        assert timeline._create_drag is None
+        assert recorder.events == []
+
+        # Cancel right-button pan/click -> clears without selecting.
+        g_pan = _FakeGesture(timeline, start_x=150.0, button=3)
+        timeline._on_pan_begin(g_pan, 150.0, 5.0)
+        assert timeline._panning is True
+        timeline._on_pan_cancel(g_pan, None)
+        assert timeline._panning is False
+        assert recorder.events == []
+
+    def test_sparse_multi_select_ctrl_drag_paints_offscreen_cue_dragged_into_view(self):
+        timeline = _make_timeline()
+        # View is [80, 180]: cue 0 [100, 120] is visible; cue 1 [200, 220] starts off-screen.
+        timeline.set_subtitle_regions([(100.0, 120.0, 0), (200.0, 220.0, 1)])
+        timeline.model.set_zoom_window(80.0, 180.0)
+        timeline.set_selected_positions([0, 1])
+
+        # Drag left by -40 s -> cue 0 moves to [60, 80], cue 1 enters view at [160, 180]!
+        timeline._region_drag = {
+            "position": 0,
+            "mode": "move",
+            "orig_start": 100.0,
+            "orig_end": 120.0,
+            "anchor_time": 110.0,
+            "moved": True,
+            "preview_start": 60.0,
+            "preview_end": 80.0,
+            "select_on_click": True,
+            "multi_origins": {0: (100.0, 120.0), 1: (200.0, 220.0)},
+        }
+        painted = []
+        timeline._paint_regions = lambda cr, regs, *args: painted.append(list(regs))
+        timeline._draw_edge_handles = lambda *args: None
+        timeline._draw_regions(object(), 20.0, lambda t: t)
+
+        # Selected layer must include off-screen cue 1 now dragged into [160, 180].
+        selected_painted = painted[1]
+        assert (160.0, 180.0, 1) in selected_painted
+
+    def test_lazy_entry_label_provider_caches_and_resolves_only_visible_cues(self):
+        timeline = _make_timeline()
+        calls = []
+        timeline.set_entry_label_provider(lambda pos: (calls.append(pos), f"Cue {pos}")[1])
+        assert calls == []
+        assert timeline._get_entry_label(0) == "Cue 0"
+        assert timeline._get_entry_label(0) == "Cue 0"  # cached
+        assert calls == [0]

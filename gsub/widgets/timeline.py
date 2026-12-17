@@ -8,7 +8,8 @@ translates pointer gestures into seeks:
 
 * left click            -> exact seek to the clicked time
 * click-drag            -> scrub (throttled live seeks + one final exact seek)
-* middle/right drag     -> pan the view 1:1 with the pointer (click = no-op)
+* middle/right drag     -> pan the view 1:1 with the pointer
+* right click on region -> select that subtitle entry (empty space = no-op)
 * Ctrl+scroll           -> zoom around the cursor (x1.25 per notch)
 * Shift+scroll          -> pan the view
 * plain vertical scroll -> seek +-1 s
@@ -18,16 +19,18 @@ translates pointer gestures into seeks:
 * Ctrl+drag on region   -> move it, or resize when grabbed by an edge
   (works on any region, selected or not)
 
-Where regions overlap in time, the selected region wins: it is drawn on
-top and hit-testing prefers it, so its edge handles stay grabbable inside
-another region's span. An overlapping unselected entry can still be
-Ctrl+clicked via the part of its region that does not overlap.
+Where regions overlap in time, selected regions win: they are drawn on
+top and hit-testing prefers them (primary first), so the selected region's
+edge handles stay grabbable inside another region's span. An overlapping
+unselected entry can still be selected via the part of its region that does
+not overlap.
 
 The widget never talks to the player directly: it emits ``seek-requested``
 (live/intermediate) and ``position-picked`` (click / final release) and the
 player decides what to do with them. Region interactions emit
-``region-selected`` (Ctrl+click) and ``region-adjusted`` (drag release, with
-the committed whole-millisecond bounds — only when they actually changed).
+``region-selected`` (Ctrl+click or right-click) and ``region-adjusted``
+(drag release, with the committed whole-millisecond bounds — only when they
+actually changed).
 
 Drawing goes through cairo exclusively: recent GTK hands the draw function a
 ``cairo.Context`` directly, older versions a ``Gtk.Snapshot`` from which a
@@ -102,6 +105,7 @@ class TimelineModel:
         # - _sorted_intervals: (start, end, position, doc_order) sorted by start
         # - _sorted_starts / _prefix_max_end: parallel bisect arrays
         self._by_position = {}
+        self._order_by_position = {}
         self._sorted_intervals = []
         self._sorted_starts = []
         self._prefix_max_end = []
@@ -146,6 +150,9 @@ class TimelineModel:
         ]
         self.subtitle_regions = out
         self._by_position = {r[2]: r for r in out if r[2] >= 0}
+        self._order_by_position = {
+            r[2]: idx for idx, r in enumerate(out) if r[2] >= 0
+        }
         # Index valid regions (end > max(0.0, start)) with their document
         # order; Timsort is stable so equal starts stay in document order.
         valid = [
@@ -587,7 +594,13 @@ class TimelineModel:
             for s, e in spans[m_lo:m_hi]
         ]
 
-    def region_hit(self, seconds: float, width_px: float, selected_position: int = -1):
+    def region_hit(
+        self,
+        seconds: float,
+        width_px: float,
+        selected_position: int = -1,
+        selected_positions=None,
+    ):
         """Find the region under *seconds*: ``(position, mode)`` or ``None``.
 
         ``mode`` is ``"resize-start"``/``"resize-end"`` when the time is
@@ -598,9 +611,10 @@ class TimelineModel:
         The region matching *selected_position* is checked first and wins
         anywhere inside it (edge zone or body): it is drawn on top of
         overlapping regions with its edge handles, so a pointer position it
-        covers must hit it, never the region drawn beneath. Everywhere else
-        document order decides: the later region wins (it is drawn on top
-        among the unselected ones).
+        covers must hit it, never the region drawn beneath. Any other
+        regions in *selected_positions* are checked next (highest document
+        order wins), matching their painted z-order above unselected cues.
+        Everywhere else document order decides: the later region wins.
         """
         t = float(seconds)
         pps = self.px_per_second(width_px)
@@ -619,6 +633,25 @@ class TimelineModel:
                 start, end, position = selected
                 if start <= t <= end:
                     return (position, classify(start, end))
+
+        if selected_positions:
+            best_sel_order = -1
+            best_sel_region = None
+            for sel_pos in selected_positions:
+                if sel_pos < 0 or sel_pos == selected_position:
+                    continue
+                selected = self._by_position.get(sel_pos)
+                if selected is None:
+                    continue
+                start, end, position = selected
+                if start <= t <= end:
+                    order = self._order_by_position.get(position, -1)
+                    if order >= best_sel_order:
+                        best_sel_order = order
+                        best_sel_region = (start, end, position)
+            if best_sel_region is not None:
+                start, end, position = best_sel_region
+                return (position, classify(start, end))
 
         intervals = self._sorted_intervals
         if not intervals:
@@ -694,12 +727,19 @@ def round_region_ms(
     length_ms = max(step, _quantize((float(end_s) - float(start_s)) * 1000.0))
     start_ms = max(0, _quantize(float(start_s) * 1000.0))
     if preserve_length:
-        start_ms = min(start_ms, max(0, max_dur_ms - length_ms))
+        if duration_ms > 0:
+            bound = max_dur_ms if max_dur_ms >= step else duration_ms
+            if length_ms > bound:
+                return 0, bound
+            start_ms = min(start_ms, max(0, bound - length_ms))
         return start_ms, start_ms + length_ms
-    end_ms = max(_quantize(float(end_s) * 1000.0), start_ms + min_len_ms)
     if duration_ms > 0:
-        cap = max(max_dur_ms, start_ms + step)
-        end_ms = min(end_ms, cap)
+        bound = max_dur_ms if max_dur_ms >= step else duration_ms
+        start_ms = min(start_ms, max(0, bound - step))
+        end_ms = max(_quantize(float(end_s) * 1000.0), start_ms + min_len_ms)
+        end_ms = min(end_ms, bound)
+        return start_ms, end_ms
+    end_ms = max(_quantize(float(end_s) * 1000.0), start_ms + min_len_ms)
     return start_ms, end_ms
 
 
@@ -812,9 +852,13 @@ class TimelineWidget(Gtk.DrawingArea):
         self._scrub_position = None
         self._last_scrub_seek = 0
         self._layout = None
-        # Middle/right-button view panning (1:1 with pointer movement).
+        # Middle/right-button view panning (1:1 with pointer movement);
+        # right-click without drag selects a subtitle region.
         self._panning = False
+        self._pan_button = 0
+        self._pan_start_x = 0.0
         self._pan_last_offset_x = 0.0
+        self._pan_moved = False
         # Region interaction state: entries whose regions are selected (-1 = none)
         # and the active Ctrl-drag (a dict, see _begin_region_drag).
         self._selected_position = -1
@@ -823,8 +867,10 @@ class TimelineWidget(Gtk.DrawingArea):
         self._create_drag = None
         self._step_ms = 1
         self._auto_follow = True
+        self._follow_paused = False
         self._snap_enabled = True
         self._entry_labels: dict[int, str] = {}
+        self._entry_label_provider = None
         self._waveform_progress = None
         self._waveform_error = None
 
@@ -838,16 +884,18 @@ class TimelineWidget(Gtk.DrawingArea):
         drag.connect("drag-begin", self._on_drag_begin)
         drag.connect("drag-update", self._on_drag_update)
         drag.connect("drag-end", self._on_drag_end)
+        drag.connect("cancel", self._on_drag_cancel)
         self.add_controller(drag)
 
-        # Middle and right buttons both pan (a click without movement, i.e.
-        # begin+end with no update, does nothing: no seek, no context menu).
+        # Middle button pans; right button selects a subtitle region on click
+        # (without movement) and pans when dragged past the threshold.
         for button in (2, 3):
             pan = Gtk.GestureDrag()
             pan.set_button(button)
             pan.connect("drag-begin", self._on_pan_begin)
             pan.connect("drag-update", self._on_pan_update)
             pan.connect("drag-end", self._on_pan_end)
+            pan.connect("cancel", self._on_pan_cancel)
             self.add_controller(pan)
 
         motion = Gtk.EventControllerMotion()
@@ -873,6 +921,7 @@ class TimelineWidget(Gtk.DrawingArea):
 
     def set_duration(self, duration: float):
         self.model.set_duration(duration)
+        self._follow_paused = False
         self.emit("view-changed")
         self.queue_draw()
 
@@ -881,8 +930,17 @@ class TimelineWidget(Gtk.DrawingArea):
         if self._scrubbing:
             return
         self.model.set_position(position)
-        if self._auto_follow and not self._panning and self._region_drag is None:
-            if self.model.ensure_visible(self.model.position):
+        pos = self.model.position
+        if self._follow_paused and self.model.view_start <= pos <= self.model.view_end:
+            self._follow_paused = False
+        if (
+            self._auto_follow
+            and not self._follow_paused
+            and not self._panning
+            and self._region_drag is None
+            and self._create_drag is None
+        ):
+            if self.model.ensure_visible(pos):
                 self.emit("view-changed")
         self.queue_draw()
 
@@ -896,8 +954,26 @@ class TimelineWidget(Gtk.DrawingArea):
 
     def set_entry_labels(self, labels: dict[int, str] | None):
         """Set optional clean-text labels keyed by entry position."""
+        self._entry_label_provider = None
         self._entry_labels = dict(labels) if labels else {}
         self.queue_draw()
+
+    def set_entry_label_provider(self, provider):
+        """Set a lazy ``position -> str`` callable resolved only for visible cues."""
+        self._entry_label_provider = provider
+        self._entry_labels = {}
+        self.queue_draw()
+
+    def _get_entry_label(self, position: int) -> str:
+        snippet = self._entry_labels.get(position)
+        if snippet is None:
+            provider = self._entry_label_provider
+            if provider is not None:
+                snippet = provider(position) or ""
+                self._entry_labels[position] = snippet
+            else:
+                snippet = ""
+        return snippet
 
     def set_time_step_ms(self, step_ms: int):
         """Set timing quantization step in milliseconds (10 for ASS/SSA, 1 for SRT/VTT)."""
@@ -906,6 +982,38 @@ class TimelineWidget(Gtk.DrawingArea):
     def set_auto_follow(self, enabled: bool):
         """Enable or disable playhead auto-follow when zoomed."""
         self._auto_follow = bool(enabled)
+        self._follow_paused = False
+
+    def resume_auto_follow(self):
+        """Resume auto-follow after an explicit seek or cue jump."""
+        self._follow_paused = False
+
+    @property
+    def auto_follow_paused(self) -> bool:
+        """True while manual viewport navigation has suspended auto-follow."""
+        return self._follow_paused
+
+    def _update_follow_after_user_pan(self):
+        """Suspend auto-follow if the user moved the playhead out of view."""
+        window = self.model.window()
+        if (
+            self.model.duration <= 0
+            or window <= 0
+            or window >= self.model.duration - 1e-9
+        ):
+            self._follow_paused = False
+            return
+        pos = self.model.position
+        self._follow_paused = not (self.model.view_start <= pos <= self.model.view_end)
+
+    def scroll_view_to(self, start: float):
+        """Scroll the zoomed viewport to *start* (e.g. from horizontal scrollbar)."""
+        window = self.model.window()
+        if self.model.duration <= 0 or window <= 0:
+            return
+        self.model.set_zoom_window(start, start + window)
+        self._update_follow_after_user_pan()
+        self.queue_draw()
 
     def set_snap_enabled(self, enabled: bool):
         """Enable or disable snapping to playhead and region edges."""
@@ -932,6 +1040,7 @@ class TimelineWidget(Gtk.DrawingArea):
             else:
                 anchor_time = (self.model.view_start + self.model.view_end) / 2.0
         self.model.zoom(factor, anchor_time)
+        self._update_follow_after_user_pan()
         self.emit("view-changed")
         self.queue_draw()
 
@@ -940,6 +1049,7 @@ class TimelineWidget(Gtk.DrawingArea):
         if self.model.duration <= 0:
             return
         self.model.set_zoom_window(0.0, self.model.duration)
+        self._follow_paused = False
         self.emit("view-changed")
         self.queue_draw()
 
@@ -1075,22 +1185,52 @@ class TimelineWidget(Gtk.DrawingArea):
         final = self._time_at_x(self._absolute_x(gesture, offset_x))
         self._scrubbing = False
         self._scrub_position = None
+        self._follow_paused = False
         self.emit("position-picked", final)
         self.emit("scrub-ended")
         self.queue_draw()
 
-    # View panning (middle/right button) ---------------------------------- #
+    def _on_drag_cancel(self, _gesture, _sequence=None):
+        was_scrubbing = self._scrubbing
+        changed = (
+            was_scrubbing
+            or self._region_drag is not None
+            or self._create_drag is not None
+        )
+        self._scrubbing = False
+        self._scrub_position = None
+        self._region_drag = None
+        self._create_drag = None
+        if changed:
+            self._set_cursor(None)
+            if was_scrubbing:
+                self.emit("scrub-ended")
+            self.queue_draw()
 
-    def _on_pan_begin(self, _gesture, _start_x, _start_y):
-        if self._region_drag is not None:
+    # View panning (middle/right button; right-click on region selects) ---- #
+
+    def _on_pan_begin(self, gesture, start_x, _start_y):
+        if self._region_drag is not None or self._create_drag is not None:
             return
+        button = gesture.get_button() if hasattr(gesture, "get_button") else 2
         self._panning = True
+        self._pan_button = button
+        self._pan_start_x = start_x
         self._pan_last_offset_x = 0.0
-        self._set_cursor("grabbing")
+        self._pan_moved = False
+        if button != 3:
+            self._set_cursor("grabbing")
 
-    def _on_pan_update(self, _gesture, offset_x, _offset_y):
+    def _on_pan_update(self, _gesture, offset_x, offset_y):
         if not self._panning:
             return
+        if self._pan_button == 3 and not self._pan_moved:
+            if math.hypot(offset_x, offset_y) < REGION_DRAG_THRESHOLD_PX:
+                return
+            self._pan_moved = True
+            self._set_cursor("grabbing")
+        elif offset_x:
+            self._pan_moved = True
         # Incremental deltas (not the accumulated offset) so view clamping
         # during the drag does not desynchronise the pointer.
         self._pan_by_px(offset_x - self._pan_last_offset_x)
@@ -1099,14 +1239,42 @@ class TimelineWidget(Gtk.DrawingArea):
     def _on_pan_end(self, _gesture, _offset_x, _offset_y):
         if not self._panning:
             return
+        was_right_click = self._pan_button == 3 and not self._pan_moved
+        start_x = self._pan_start_x
+        moved = self._pan_moved
         self._panning = False
+        self._pan_button = 0
+        self._pan_moved = False
         self._set_cursor(None)
+        if moved:
+            self._update_follow_after_user_pan()
+        elif was_right_click and self.model.duration > 0 and self.model.window() > 0:
+            hit = self.model.region_hit(
+                self._time_at_x(start_x),
+                self.get_width(),
+                self._selected_position,
+                selected_positions=self._selected_positions,
+            )
+            if hit is not None:
+                position = hit[0]
+                self.set_selected_position(position)
+                self.emit("region-selected", position)
+
+    def _on_pan_cancel(self, _gesture, _sequence=None):
+        if not self._panning:
+            return
+        self._panning = False
+        self._pan_button = 0
+        self._pan_moved = False
+        self._set_cursor(None)
+        self.queue_draw()
 
     def _pan_by_px(self, dx_px: float):
         """Pan 1:1 with pointer movement (pixels -> seconds at current zoom)."""
         pps = self.model.px_per_second(self.get_width())
         if pps > 0 and dx_px:
             self.model.pan(-dx_px / pps)
+            self._update_follow_after_user_pan()
             self.emit("view-changed")
             self.queue_draw()
 
@@ -1123,7 +1291,10 @@ class TimelineWidget(Gtk.DrawingArea):
         edges stay grabbable even where another region overlaps it.
         """
         hit = self.model.region_hit(
-            self._time_at_x(start_x), self.get_width(), self._selected_position
+            self._time_at_x(start_x),
+            self.get_width(),
+            self._selected_position,
+            selected_positions=self._selected_positions,
         )
         if hit is None:
             return False
@@ -1311,8 +1482,10 @@ class TimelineWidget(Gtk.DrawingArea):
         if self._hover_x is None:
             return None
         hit = self.model.region_hit(
-            self._time_at_x(self._hover_x), self.get_width(),
+            self._time_at_x(self._hover_x),
+            self.get_width(),
             self._selected_position,
+            selected_positions=self._selected_positions,
         )
         if hit is None or hit[0] != self._selected_position or hit[1] == "move":
             return None
@@ -1321,15 +1494,21 @@ class TimelineWidget(Gtk.DrawingArea):
     def _update_hover_cursor(self, controller):
         """Cursor hint: resize/move over a region while Ctrl is held, resize
         over the selected region's edge handles without it."""
-        if self._panning or self._region_drag is not None:
+        if (
+            self._panning
+            or self._region_drag is not None
+            or self._create_drag is not None
+        ):
             return
         name = "pointer"
         state = controller.get_current_event_state()
         if self._hover_x is not None:
             if state & Gdk.ModifierType.CONTROL_MASK:
                 hit = self.model.region_hit(
-                    self._time_at_x(self._hover_x), self.get_width(),
+                    self._time_at_x(self._hover_x),
+                    self.get_width(),
                     self._selected_position,
+                    selected_positions=self._selected_positions,
                 )
                 if hit is not None:
                     name = "move" if hit[1] == "move" else "ew-resize"
@@ -1338,7 +1517,7 @@ class TimelineWidget(Gtk.DrawingArea):
         self._set_cursor(name)
 
     def _on_scroll(self, controller, dx, dy):
-        if self._region_drag is not None:
+        if self._region_drag is not None or self._create_drag is not None:
             return True  # gestures stay suppressed while region-dragging
         state = controller.get_current_event_state()
         ctrl = state & Gdk.ModifierType.CONTROL_MASK
@@ -1352,17 +1531,21 @@ class TimelineWidget(Gtk.DrawingArea):
             )
             delta = dy if abs(dy) >= abs(dx) else dx
             self.model.zoom(ZOOM_STEP ** (-delta), anchor)
+            self._update_follow_after_user_pan()
             self.emit("view-changed")
             self.queue_draw()
             return True
-        if shift or (dx != 0 and dy == 0):
-            delta = (dy if dy else dx) * PAN_FRACTION_PER_NOTCH * self.model.window()
+        if shift or (dx != 0 and abs(dx) > abs(dy)):
+            scroll_val = (dy if abs(dy) >= abs(dx) else dx) if shift else dx
+            delta = scroll_val * PAN_FRACTION_PER_NOTCH * self.model.window()
             self.model.pan(-delta)
+            self._update_follow_after_user_pan()
             self.emit("view-changed")
             self.queue_draw()
             return True
         if dy:
             # Scroll up seeks back, scroll down forward (scaled by dy).
+            self._follow_paused = False
             self.emit(
                 "seek-requested",
                 self.model.position - float(dy) * SCROLL_SEEK_SECONDS,
@@ -1411,7 +1594,12 @@ class TimelineWidget(Gtk.DrawingArea):
                     COLOR_NO_DATA,
                 )
 
-        if self._hover_x is not None and not self._scrubbing and self._region_drag is None:
+        if (
+            self._hover_x is not None
+            and not self._scrubbing
+            and self._region_drag is None
+            and self._create_drag is None
+        ):
             self._draw_hover(cr, width, height)
 
         # Playhead (follows the pointer while scrubbing).
@@ -1504,24 +1692,31 @@ class TimelineWidget(Gtk.DrawingArea):
                 return
             if drag is not None:
                 multi = drag.get("multi_origins")
+                has_view = model.duration > 0 and model.window() > 0
                 if multi:
                     delta = drag["preview_start"] - drag["orig_start"]
-                    regions = [
-                        (multi[position][0] + delta, multi[position][1] + delta, position)
-                        if position in multi
-                        else (start, end, position)
-                        for start, end, position in regions
-                    ]
+                    regions = [r for r in regions if r[2] not in multi]
+                    for pos, (orig_s, orig_e) in multi.items():
+                        ns = orig_s + delta
+                        ne = orig_e + delta
+                        if ne <= ns:
+                            continue
+                        if not has_view or (
+                            ne > model.view_start and ns < model.view_end
+                        ):
+                            regions.append((ns, ne, pos))
                 else:
                     drag_pos = drag["position"]
                     # The dragged region renders at its tentative position; the
                     # others stay at their committed one.
-                    regions = [
-                        (drag["preview_start"], drag["preview_end"], drag_pos)
-                        if position == drag_pos
-                        else (start, end, position)
-                        for start, end, position in regions
-                    ]
+                    ns = drag["preview_start"]
+                    ne = drag["preview_end"]
+                    regions = [r for r in regions if r[2] != drag_pos]
+                    if ne > ns and (
+                        not has_view
+                        or (ne > model.view_start and ns < model.view_end)
+                    ):
+                        regions.append((ns, ne, drag_pos))
             if sel_set:
                 selected = [r for r in regions if r[2] in sel_set]
                 normal = [r for r in regions if r[2] not in sel_set]
@@ -1539,11 +1734,18 @@ class TimelineWidget(Gtk.DrawingArea):
             normal = model.visible_merged_regions(exclude_positions=exclude)
             selected = []
             multi = drag.get("multi_origins") if drag is not None else None
+            has_view = model.duration > 0 and model.window() > 0
             if multi:
                 delta = drag["preview_start"] - drag["orig_start"]
                 for p, (orig_s, orig_e) in multi.items():
                     if p in sel_set:
-                        selected.append((orig_s + delta, orig_e + delta, p))
+                        ns = orig_s + delta
+                        ne = orig_e + delta
+                        if ne > ns and (
+                            not has_view
+                            or (ne > model.view_start and ns < model.view_end)
+                        ):
+                            selected.append((ns, ne, p))
             else:
                 if drag is not None and drag["position"] in sel_set:
                     selected.append(
@@ -1592,7 +1794,7 @@ class TimelineWidget(Gtk.DrawingArea):
             w = x1 - x0
             if w < REGION_LABEL_MIN_PX:
                 continue
-            snippet = self._entry_labels.get(position, "")
+            snippet = self._get_entry_label(position)
             label = f"#{position + 1} {snippet}".strip() if snippet else f"#{position + 1}"
             layout.set_text(label, -1)
             _lw, lh = layout.get_pixel_size()

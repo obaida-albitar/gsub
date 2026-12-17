@@ -323,6 +323,28 @@ class TestRegionHit:
         assert model.region_hit(150.0, self.WIDTH, selected_position=7) == (0, "move")
         assert model.region_hit(150.0, self.WIDTH, selected_position=-1) == (0, "move")
 
+    def test_all_selected_positions_prioritized_over_unselected_overlap(self, model):
+        # Primary selected is 0 (10..50); secondary selected is 1 (100..200);
+        # unselected 2 (150..250) overlaps 1 later in document order.
+        model.set_subtitle_regions([
+            (10.0, 50.0, 0),
+            (100.0, 200.0, 1),
+            (150.0, 250.0, 2),
+        ])
+        # Without selected_positions, doc order gives unselected 2 inside 150..200.
+        assert model.region_hit(175.0, self.WIDTH, selected_position=0) == (2, "move")
+        # With selected_positions=[0, 1], selected cue 1 wins over unselected 2.
+        assert model.region_hit(
+            175.0, self.WIDTH, selected_position=0, selected_positions=[0, 1]
+        ) == (1, "move")
+        assert model.region_hit(
+            197.0, self.WIDTH, selected_position=0, selected_positions=[0, 1]
+        ) == (1, "resize-end")
+        # Unoverlapped portion of 2 still hits 2.
+        assert model.region_hit(
+            220.0, self.WIDTH, selected_position=0, selected_positions=[0, 1]
+        ) == (2, "move")
+
     def test_no_regions(self, model):
         assert model.region_hit(10.0, self.WIDTH) is None
 
@@ -393,6 +415,26 @@ class TestRoundRegionMs:
             1240,
             3240,
         )
+
+    def test_step_ms_10_never_overshoots_duration_ms_near_end(self):
+        # duration=10.005 s -> duration_ms=10005, max_dur_ms=10000.
+        s_ms, e_ms = round_region_ms(9.996, 10.005, 10.005, step_ms=10)
+        assert (s_ms, e_ms) == (9990, 10000)
+        assert 0 <= s_ms < e_ms <= 10005
+
+        s2, e2 = round_region_ms(
+            9.996, 10.005, 10.005, preserve_length=True, step_ms=10
+        )
+        assert (s2, e2) == (9990, 10000)
+        assert 0 <= s2 < e2 <= 10005
+
+        # Even tiny sub-step media never overshoots duration_ms.
+        s3, e3 = round_region_ms(0.001, 0.005, 0.005, step_ms=10)
+        assert 0 <= s3 <= e3 <= 5
+        s4, e4 = round_region_ms(
+            0.001, 0.005, 0.005, preserve_length=True, step_ms=10
+        )
+        assert 0 <= s4 <= e4 <= 5
 
 
 @pytest.mark.unit

@@ -52,9 +52,11 @@ from gsub.parsers.ass_parser import ASSParser
 from gsub.parsers.srt_parser import SRTParser
 from gsub.parsers.vtt_parser import VTTParser
 from gsub.quality import visible_text as _visible_text
-from gsub.resources import template_resource_path
+from gsub.resources import get_translator, template_resource_path
 from gsub.timing import PlaybackSettings, cue_playback_bounds
 from gsub.widgets.timeline import TimelineWidget
+
+_ = get_translator()
 
 _DEBOUNCE_MS = 120
 _HEAVY_DEBOUNCE_MS = 400
@@ -62,6 +64,7 @@ _HEAVY_ENTRY_THRESHOLD = 5000
 _WAVEFORM_POLL_MS = 100
 _SEEK_POLL_MS = 20
 _SEEK_TIMEOUT_US = 2_000_000
+_VOLUME_SAVE_DEBOUNCE_MS = 250
 
 
 # Map mpv-reported subtitle codec names to our internal family. mpv uses the
@@ -85,19 +88,23 @@ def _extract_end_file_error(event) -> Optional[str]:
     if isinstance(event, dict):
         if event.get("reason") in ("error", 4):
             err = event.get("file_error") or event.get("error")
-            return str(err) if err else "Failed to load or decode media"
+            return str(err) if err else _("Failed to load or decode media")
         return None
     data = getattr(event, "data", None)
     if data is not None and getattr(data, "reason", None) in ("error", 4):
         err = getattr(data, "error", None)
         if isinstance(err, int) and err != 0:
-            return f"Media playback error (mpv error {err})"
-        return str(err) if err else "Failed to load or decode media"
+            return _("Media playback error (mpv error %d)") % err
+        return str(err) if err else _("Failed to load or decode media")
     try:
         d = event.as_dict()
         if isinstance(d, dict) and d.get("reason") in ("error", 4):
             err = d.get("file_error") or d.get("error")
-            return f"Media playback error: {err}" if err else "Failed to load or decode media"
+            return (
+                _("Media playback error: %s") % err
+                if err
+                else _("Failed to load or decode media")
+            )
     except Exception:
         pass
     return None
@@ -263,6 +270,10 @@ class VideoPlayerWidget(Gtk.Box):
         self._pending_seek = None
         self._position_event_serial = 0
         self._position_event_floor = 0
+        self._last_applied_position_serial = 0
+        self._frame_event_serial = 0
+        self._frame_event_floor = 0
+        self._displayed_position = 0.0
         self._duration = 0.0
         self._selected_position = -1
         self._cue_playback = None
@@ -288,6 +299,8 @@ class VideoPlayerWidget(Gtk.Box):
         self._video_frame_num = 0
         self._syncing_scrollbar = False
         self._syncing_volume = False
+        self._syncing_sub_visibility = False
+        self._volume_save_source = None
         self._volume = 1.0
         self._muted = False
         # Maps the position in ``_subtitle_tracks`` (mpv's subtitle list) to the
@@ -364,7 +377,8 @@ class VideoPlayerWidget(Gtk.Box):
                     return
                 msg = _extract_end_file_error(event)
                 if msg:
-                    GLib.idle_add(self._report_media_error, msg)
+                    media_gen = getattr(self, "_media_generation", 0)
+                    GLib.idle_add(self._report_media_error, msg, media_gen)
         except Exception as exc:  # pragma: no cover - depends on python-mpv build
             logger.debug(f"Could not attach mpv end-file callback: {exc}")
 
@@ -485,9 +499,14 @@ class VideoPlayerWidget(Gtk.Box):
         if banner is not None:
             banner.set_revealed(False)
 
-    def _report_media_error(self, message: str):
+    def _report_media_error(self, message: str, media_generation=None):
         if getattr(self, "_disposed", False):
-            return
+            return False
+        if (
+            media_generation is not None
+            and media_generation != getattr(self, "_media_generation", 0)
+        ):
+            return False
         banner = getattr(self, "media_error_banner", None)
         if banner is not None:
             banner.set_title(message)
@@ -495,6 +514,7 @@ class VideoPlayerWidget(Gtk.Box):
         emit = getattr(self, "emit", None)
         if emit is not None:
             emit("media-error", message)
+        return False
 
     def _cleanup_fonts(self):
         font_dir = getattr(self, "_font_dir", None)
@@ -514,6 +534,13 @@ class VideoPlayerWidget(Gtk.Box):
         def worker():
             font_dir, extracted = extract_mkv_fonts(file_path)
             if not font_dir:
+                return
+            if (
+                getattr(self, "_disposed", False)
+                or getattr(self, "_media_generation", 0) != media_gen
+                or getattr(self, "_video_path", None) != file_path
+            ):
+                cleanup_font_dir(font_dir)
                 return
 
             def apply_fonts():
@@ -570,6 +597,8 @@ class VideoPlayerWidget(Gtk.Box):
         self._video_width = 0
         self._video_height = 0
         self._video_frame_num = 0
+        self._displayed_position = 0.0
+        self._last_applied_position_serial = getattr(self, "_position_event_serial", 0)
         VideoPlayerWidget._update_video_info_label(self)
         self._seek_hold_end = False
         timeline = getattr(self, "_timeline", None)
@@ -585,8 +614,9 @@ class VideoPlayerWidget(Gtk.Box):
         self._mpv_track_list = []
         self._tracks_detected = False
         self._tracks_ready_emitted = False
-        # The audio stream mapping of the previous video is invalid now; it
-        # is rebuilt (and the waveform restarted) once tracks are detected.
+        # The stream mappings of the previous video are invalid now; they are
+        # rebuilt (and the waveform restarted) once tracks are detected.
+        self._pyav_track_map = {}
         self._pyav_audio_map = {}
         self._pyav_probe_done = False
         # Reset the user's track selection so a fresh video starts clean
@@ -604,14 +634,17 @@ class VideoPlayerWidget(Gtk.Box):
         # extraction for the new file when the strip is enabled.
         self._stop_waveform_load()
 
-        VideoPlayerWidget._start_font_extraction(self, file_path, media_gen)
-
         try:
             self._mpv.loadfile(file_path)
             self._mpv.pause = True
         except Exception as exc:
             logger.error(f"mpv loadfile failed: {exc}")
-            VideoPlayerWidget._report_media_error(self, f"Could not load video: {exc}")
+            VideoPlayerWidget._report_media_error(
+                self, _("Could not load video: %s") % exc, media_gen
+            )
+            return
+
+        VideoPlayerWidget._start_font_extraction(self, file_path, media_gen)
 
         try:
             # The preview is editor-centric: do not auto-show an embedded
@@ -688,6 +721,9 @@ class VideoPlayerWidget(Gtk.Box):
             logger.error(f"mpv seek failed: {exc}")
             VideoPlayerWidget._finish_seek(self, generation, previous)
             return False
+        timeline = getattr(self, "_timeline", None)
+        if timeline is not None and hasattr(timeline, "resume_auto_follow"):
+            timeline.resume_auto_follow()
         VideoPlayerWidget._publish_position(self, target)
         self._seek_poll_id = GLib.timeout_add(
             _SEEK_POLL_MS, VideoPlayerWidget._poll_seek_completion, self, generation)
@@ -706,6 +742,7 @@ class VideoPlayerWidget(Gtk.Box):
         self._pending_seek = None
         self._is_seeking = bool(getattr(self, "_timeline_scrubbing", False))
         self._position_event_floor = getattr(self, "_position_event_serial", 0)
+        self._frame_event_floor = getattr(self, "_frame_event_serial", 0)
 
     def _read_actual_position(self):
         try:
@@ -715,9 +752,36 @@ class VideoPlayerWidget(Gtk.Box):
         except Exception:
             return None
 
-    def _publish_position(self, position):
+    def _read_actual_frame(self, actual_pos=None):
+        """Read mpv's decoded frame number, rejecting transient 0/None values."""
+        mpv = getattr(self, "_mpv", None)
+        if mpv is None:
+            return None
+        try:
+            raw = getattr(mpv, "estimated_frame_number", None)
+            if raw is None or isinstance(raw, bool):
+                return None
+            val = int(raw)
+        except Exception:
+            return None
+        if val < 0:
+            return None
+        fps = getattr(self, "_video_fps", 0.0) or 0.0
+        if fps > 0 and actual_pos is not None:
+            expected = max(0, int(round(actual_pos * fps)))
+            if (val == 0 and expected > 0) or abs(val - expected) > 2:
+                return None
+        return val
+
+    def _publish_position(self, position, frame_num=None):
         if position is None or getattr(self, "_disposed", False):
             return
+        self._displayed_position = position
+        fps = getattr(self, "_video_fps", 0.0) or 0.0
+        if frame_num is not None:
+            self._video_frame_num = max(0, int(frame_num))
+        elif fps > 0:
+            self._video_frame_num = max(0, int(round(position * fps)))
         label = getattr(self, "time_label", None)
         if label is not None:
             label.set_text(VideoPlayerWidget._format_time(position))
@@ -730,38 +794,110 @@ class VideoPlayerWidget(Gtk.Box):
             emit("position-changed", position)
 
     def _on_mpv_video_info(self, name, value):
-        if getattr(self, "_disposed", False):
+        if getattr(self, "_disposed", False) or value is None:
             return
-        GLib.idle_add(self._apply_mpv_video_info, name, value,
-                      getattr(self, "_media_generation", 0), priority=GLib.PRIORITY_DEFAULT)
+        media_gen = getattr(self, "_media_generation", 0)
+        if name == "estimated-frame-number":
+            self._frame_event_serial = getattr(self, "_frame_event_serial", 0) + 1
+            GLib.idle_add(
+                self._apply_mpv_video_info,
+                name,
+                value,
+                media_gen,
+                getattr(self, "_seek_generation", 0),
+                self._frame_event_serial,
+                getattr(self, "_position_event_serial", 0),
+                priority=GLib.PRIORITY_DEFAULT,
+            )
+            return
+        GLib.idle_add(
+            self._apply_mpv_video_info,
+            name,
+            value,
+            media_gen,
+            priority=GLib.PRIORITY_DEFAULT,
+        )
 
-    def _apply_mpv_video_info(self, name, value, media_generation=None):
-        if (getattr(self, "_disposed", False)
-                or (media_generation is not None
-                    and media_generation != getattr(self, "_media_generation", 0))):
+    def _apply_mpv_video_info(
+        self,
+        name,
+        value,
+        media_generation=None,
+        seek_generation=None,
+        frame_serial=None,
+        pos_serial=None,
+    ):
+        if (
+            getattr(self, "_disposed", False)
+            or value is None
+            or (
+                media_generation is not None
+                and media_generation != getattr(self, "_media_generation", 0)
+            )
+        ):
             return
-        if name in ("container-fps", "estimated-vf-fps") and value is not None:
+        if name in ("container-fps", "estimated-vf-fps"):
             try:
                 fps = float(value)
                 if math.isfinite(fps) and fps > 0:
                     self._video_fps = fps
+                    displayed = getattr(self, "_displayed_position", 0.0) or 0.0
+                    if getattr(self, "_video_frame_num", 0) <= 0 and displayed > 0:
+                        self._video_frame_num = max(0, int(round(displayed * fps)))
             except (TypeError, ValueError):
                 pass
-        elif name == "width" and value is not None:
+        elif name == "width":
             try:
                 self._video_width = max(0, int(value))
             except (TypeError, ValueError):
                 pass
-        elif name == "height" and value is not None:
+        elif name == "height":
             try:
                 self._video_height = max(0, int(value))
             except (TypeError, ValueError):
                 pass
-        elif name == "estimated-frame-number" and value is not None:
+        elif name == "estimated-frame-number":
+            if (
+                (
+                    seek_generation is not None
+                    and seek_generation != getattr(self, "_seek_generation", 0)
+                )
+                or (
+                    frame_serial is not None
+                    and frame_serial <= getattr(self, "_frame_event_floor", 0)
+                )
+                or (
+                    pos_serial is not None
+                    and pos_serial < getattr(self, "_last_applied_position_serial", 0)
+                )
+                or getattr(self, "_pending_seek", None) is not None
+                or getattr(self, "_is_seeking", False)
+                or getattr(self, "_timeline_scrubbing", False)
+            ):
+                return
+            cue = getattr(self, "_cue_playback", None)
+            if cue is not None and not cue.get("armed", True):
+                return
+            mpv = getattr(self, "_mpv", None)
+            if mpv is not None:
+                try:
+                    if bool(getattr(mpv, "seeking", False)):
+                        return
+                except Exception:
+                    pass
             try:
-                self._video_frame_num = max(0, int(value))
+                if isinstance(value, bool):
+                    return
+                frame_val = max(0, int(value))
             except (TypeError, ValueError):
-                pass
+                return
+            fps = getattr(self, "_video_fps", 0.0) or 0.0
+            displayed = getattr(self, "_displayed_position", 0.0) or 0.0
+            if fps > 0:
+                expected = max(0, int(round(displayed * fps)))
+                if (frame_val == 0 and expected > 0) or abs(frame_val - expected) > 2:
+                    return
+            self._video_frame_num = frame_val
         VideoPlayerWidget._update_video_info_label(self)
 
     def _update_video_info_label(self, pos=None):
@@ -774,24 +910,40 @@ class VideoPlayerWidget(Gtk.Box):
         fps = getattr(self, "_video_fps", 0.0) or 0.0
         w = getattr(self, "_video_width", 0) or 0
         h = getattr(self, "_video_height", 0) or 0
-        frame_num = getattr(self, "_video_frame_num", 0) or 0
         if fps <= 0 and (w <= 0 or h <= 0):
             label.set_visible(False)
             return
+        if pos is None:
+            pos = getattr(self, "_displayed_position", None)
         parts = []
         if fps > 0:
             fps_str = f"{fps:.3f}".rstrip("0").rstrip(".")
-            parts.append(f"{fps_str} fps")
+            parts.append(_("%s fps") % fps_str)
         if w > 0 and h > 0:
             parts.append(f"{w}×{h}")
         if fps > 0:
-            if frame_num <= 0 and pos is not None and pos > 0:
-                frame_num = int(round(pos * fps))
-            parts.append(f"Frame {frame_num}")
+            frame_num = getattr(self, "_video_frame_num", 0) or 0
+            if (
+                getattr(self, "_pending_seek", None) is not None
+                or getattr(self, "_is_seeking", False)
+                or getattr(self, "_timeline_scrubbing", False)
+            ):
+                if pos is not None:
+                    frame_num = max(0, int(round(pos * fps)))
+            elif frame_num <= 0 and pos is not None and pos > 0:
+                frame_num = max(0, int(round(pos * fps)))
+            parts.append(_("Frame %d") % frame_num)
         label.set_text(" • ".join(parts))
         label.set_visible(True)
 
-    def _finish_seek(self, generation, actual):
+    def _finish_seek(
+        self,
+        generation,
+        actual,
+        event_floor=None,
+        frame_floor=None,
+        actual_frame=None,
+    ):
         if generation != getattr(self, "_seek_generation", 0):
             return
         source = getattr(self, "_seek_poll_id", None)
@@ -800,12 +952,22 @@ class VideoPlayerWidget(Gtk.Box):
             GLib.source_remove(source)
         self._pending_seek = None
         self._is_seeking = bool(getattr(self, "_timeline_scrubbing", False))
-        # Events already queued by mpv may predate the decoded frame queried
-        # above; they must not rewind a just-completed paused seek.
-        self._position_event_floor = getattr(self, "_position_event_serial", 0)
+        # Events already queued by mpv before we sampled ``actual`` may predate
+        # the decoded frame; they must not rewind a just-completed seek, while
+        # newer events emitted after sampling remain eligible.
+        self._position_event_floor = (
+            getattr(self, "_position_event_serial", 0)
+            if event_floor is None
+            else event_floor
+        )
+        self._frame_event_floor = (
+            getattr(self, "_frame_event_serial", 0)
+            if frame_floor is None
+            else frame_floor
+        )
         if actual is not None:
             self._last_actual_position = actual
-        VideoPlayerWidget._publish_position(self, actual)
+        VideoPlayerWidget._publish_position(self, actual, frame_num=actual_frame)
 
     def _poll_seek_completion(self, generation):
         if (getattr(self, "_disposed", False)
@@ -814,20 +976,46 @@ class VideoPlayerWidget(Gtk.Box):
         request = getattr(self, "_pending_seek", None)
         if request is None:
             return False
-        actual = VideoPlayerWidget._read_actual_position(self)
         elapsed = GLib.get_monotonic_time() - request["started_at"]
         try:
             seeking = bool(self._mpv.seeking)
         except Exception:
             seeking = False
         request["saw_seeking"] |= seeking
+        # Capture event floors BEFORE reading time_pos so any decoded-frame
+        # observer emitted after this sample is never discarded on completion.
+        event_floor = getattr(self, "_position_event_serial", 0)
+        frame_floor = getattr(self, "_frame_event_serial", 0)
+        actual = VideoPlayerWidget._read_actual_position(self)
+        if not seeking:
+            # Guard against sampling mpv's transient target time_pos right
+            # before mpv flips seeking=True to begin decoding.
+            try:
+                seeking_after = bool(self._mpv.seeking)
+            except Exception:
+                seeking_after = False
+            if seeking_after:
+                seeking = True
+                request["saw_seeking"] = True
         # Exact seeking resolves to an available decoded frame, whose PTS can
         # differ slightly from the requested millisecond timestamp.
         completed = (not seeking and actual is not None and
                      (request["saw_seeking"] or abs(actual - request["target"]) <= 0.1))
         if completed or elapsed >= _SEEK_TIMEOUT_US:
+            resolved = actual if actual is not None else request["previous"]
+            actual_frame = (
+                VideoPlayerWidget._read_actual_frame(self, resolved)
+                if actual is not None
+                else None
+            )
             VideoPlayerWidget._finish_seek(
-                self, generation, actual if actual is not None else request["previous"])
+                self,
+                generation,
+                resolved,
+                event_floor=event_floor,
+                frame_floor=frame_floor,
+                actual_frame=actual_frame,
+            )
             return False
         return True
 
@@ -845,6 +1033,9 @@ class VideoPlayerWidget(Gtk.Box):
         self._seek_hold_end = False
         if getattr(self, "_cue_playback", None) is not None:
             self.clear_cue_playback(pause=True)
+        timeline = getattr(self, "_timeline", None)
+        if timeline is not None and hasattr(timeline, "resume_auto_follow"):
+            timeline.resume_auto_follow()
         try:
             self._mpv.command("frame-back-step" if back else "frame-step")
         except Exception as exc:
@@ -903,6 +1094,9 @@ class VideoPlayerWidget(Gtk.Box):
                 "entry": entry, "bounds": bounds, "loop": bool(loop),
                 "armed": False, "requested_at": GLib.get_monotonic_time(),
             }
+            timeline = getattr(self, "_timeline", None)
+            if timeline is not None and hasattr(timeline, "resume_auto_follow"):
+                timeline.resume_auto_follow()
             self._mpv.seek(bounds[0], reference="absolute", precision="exact")
             self._cue_poll_id = GLib.timeout_add(20, self._poll_cue_playback)
             self._update_cue_loop_ui()
@@ -1005,7 +1199,7 @@ class VideoPlayerWidget(Gtk.Box):
         button = getattr(self, "_loop_cue_button", None)
         if button is not None:
             looping = self.cue_looping
-            button.set_label("Stop Loop" if looping else "Loop Cue")
+            button.set_label(_("Stop Loop") if looping else _("Loop Cue"))
             if looping:
                 button.add_css_class("suggested-action")
             else:
@@ -1094,6 +1288,10 @@ class VideoPlayerWidget(Gtk.Box):
             return
         if getattr(self, "_cue_playback", None) is not None:
             self._check_cue_position(pos)
+        if serial is not None:
+            self._last_applied_position_serial = max(
+                getattr(self, "_last_applied_position_serial", 0), serial
+            )
         self._last_actual_position = pos
         VideoPlayerWidget._publish_position(self, pos)
 
@@ -1268,8 +1466,7 @@ class VideoPlayerWidget(Gtk.Box):
                 and self._video_path == path
                 and self._pyav_mapping_gen == gen
             ):
-                if sub_map:
-                    self._pyav_track_map = sub_map
+                self._pyav_track_map = sub_map
                 self._pyav_audio_map = audio_map
                 self._pyav_probe_done = True
                 # The waveform start waits for the mapping (it must decode
@@ -1484,15 +1681,25 @@ class VideoPlayerWidget(Gtk.Box):
         # more reliable than ``sub-reload``, which can silently fail to re-read
         # the file on some mpv builds and leave the preview blank.
         self._remove_editor_sub(remove_temp=False)
+        embedded_active = getattr(self, "_current_subtitle_track", -1) >= 0
         try:
-            self._mpv.sub_add(self._temp_sub_path, "select")
+            self._mpv.sub_add(
+                self._temp_sub_path, "auto" if embedded_active else "select"
+            )
         except Exception as exc:
             logger.error(f"mpv sub_add failed: {exc}")
             return
         self._resolve_editor_sub_id()
 
-        # Keep the editor sub selected and preserve the user's size preference.
-        self._select_editor_sub()
+        # Keep the editor sub selected (unless the user explicitly chose an
+        # embedded track) and preserve the user's size preference.
+        if embedded_active:
+            try:
+                self._mpv.sid = self._current_subtitle_track
+            except Exception:
+                pass
+        else:
+            self._select_editor_sub()
         try:
             self._mpv.sub_scale = self._load_subtitle_scale_preference()
         except Exception:
@@ -1545,7 +1752,7 @@ class VideoPlayerWidget(Gtk.Box):
         self._audio_muted_explicitly = track_index is None or track_index < 0
         if self._mpv is not None:
             try:
-                self._mpv.aid = -1 if self._audio_muted_explicitly else track_index
+                self._mpv.aid = False if self._audio_muted_explicitly else track_index
             except Exception as exc:
                 logger.error(f"set_audio_track failed: {exc}")
             GLib.idle_add(self.video_area.queue_render)
@@ -1648,13 +1855,13 @@ class VideoPlayerWidget(Gtk.Box):
         """
         if self._mpv is None or not self._video_path:
             if callback:
-                callback(False, "No video loaded", None)
+                callback(False, _("No video loaded"), None)
             return
 
         pos = self._subtitle_track_pos(self._subtitle_tracks, track_id)
         if pos is None or pos >= len(self._subtitle_tracks):
             if callback:
-                callback(False, "Invalid track index", None)
+                callback(False, _("Invalid track index"), None)
             return
 
         video_path = self._local_path()
@@ -1767,13 +1974,17 @@ class VideoPlayerWidget(Gtk.Box):
                 pass
         self.tracks_button.connect("clicked", lambda _button: self.options_button.popdown())
 
-        scale_label = Gtk.Label(label="Subtitle Size", xalign=0, margin_top=6)
+        scale_label = Gtk.Label(label=_("Subtitle Size"), xalign=0, margin_top=6)
         scale_label.add_css_class("heading")
         self.options_box.append(scale_label)
 
-        self.subtitle_scale_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL,
-                                               tooltip_text="Subtitle Size (+ / - / 0)")
-        self.subtitle_scale_slider.update_property([Gtk.AccessibleProperty.LABEL], ["Subtitle Size"])
+        self.subtitle_scale_slider = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            tooltip_text=_("Subtitle Size (+ / - / 0)"),
+        )
+        self.subtitle_scale_slider.update_property(
+            [Gtk.AccessibleProperty.LABEL], [_("Subtitle Size")]
+        )
         self.subtitle_scale_slider.set_range(0.5, 1.5)
         saved_scale = self._load_subtitle_scale_preference()
         self.subtitle_scale_slider.set_value(saved_scale)
@@ -1783,12 +1994,12 @@ class VideoPlayerWidget(Gtk.Box):
         self.subtitle_scale_slider.connect("value-changed", self._on_subtitle_scale_changed)
 
         self.subtitle_scale_slider.add_mark(0.5, Gtk.PositionType.BOTTOM, None)
-        self.subtitle_scale_slider.add_mark(1.0, Gtk.PositionType.BOTTOM, "Default")
+        self.subtitle_scale_slider.add_mark(1.0, Gtk.PositionType.BOTTOM, _("Default"))
         self.subtitle_scale_slider.add_mark(1.5, Gtk.PositionType.BOTTOM, None)
 
         self.options_box.append(self.subtitle_scale_slider)
 
-        reset_button = Gtk.Button(label="Reset to Default")
+        reset_button = Gtk.Button(label=_("Reset to Default"))
         reset_button.connect("clicked", lambda b: self.subtitle_scale_slider.set_value(1.0))
         self.options_box.append(reset_button)
 
@@ -1802,9 +2013,11 @@ class VideoPlayerWidget(Gtk.Box):
     def _show_error_state(self):
         status_page = Adw.StatusPage()
         status_page.set_icon_name("dialog-error-symbolic")
-        status_page.set_title("Video Player Unavailable")
+        status_page.set_title(_("Video Player Unavailable"))
         status_page.set_description(
-            "libmpv is required for video playback. Please install the mpv library (libmpv)."
+            _(
+                "libmpv is required for video playback. Please install the mpv library (libmpv)."
+            )
         )
         status_page.set_vexpand(True)
         if self.video_frame is not None:
@@ -1879,6 +2092,8 @@ class VideoPlayerWidget(Gtk.Box):
 
     @Gtk.Template.Callback()
     def on_sub_visibility_toggled(self, button):
+        if getattr(self, "_syncing_sub_visibility", False):
+            return
         self.set_subtitle_visibility(button.get_active())
 
     @Gtk.Template.Callback()
@@ -1921,11 +2136,14 @@ class VideoPlayerWidget(Gtk.Box):
         timeline = getattr(self, "_timeline", None)
         if timeline is None:
             return
+        start = adj.get_value()
+        if hasattr(timeline, "scroll_view_to"):
+            timeline.scroll_view_to(start)
+            return
         model = timeline.model
         window = model.window()
         if model.duration <= 0 or window <= 0:
             return
-        start = adj.get_value()
         model.set_zoom_window(start, start + window)
         timeline.queue_draw()
 
@@ -1983,6 +2201,17 @@ class VideoPlayerWidget(Gtk.Box):
         ]
 
     @staticmethod
+    def _entry_label_at(document, position: int) -> str:
+        if document is None or not (0 <= position < len(document.entries)):
+            return ""
+        entry = document.entries[position]
+        if getattr(entry, "is_comment", False):
+            return ""
+        fmt = getattr(document, "format", SubtitleFormat.SRT)
+        clean = _visible_text(entry.text, fmt).replace("\n", " ").strip()
+        return clean[:32] if clean else ""
+
+    @staticmethod
     def _entry_labels_from_document(document):
         if document is None:
             return {}
@@ -2005,8 +2234,19 @@ class VideoPlayerWidget(Gtk.Box):
         if self._disposed or self._timeline is None:
             return
         self._timeline.set_subtitle_regions(self._regions_from_document(self.document))
-        if hasattr(self._timeline, "set_entry_labels"):
-            self._timeline.set_entry_labels(self._entry_labels_from_document(self.document))
+        if hasattr(self._timeline, "set_entry_label_provider"):
+            doc = self.document
+            if doc is None or not doc.entries:
+                self._timeline.set_entry_label_provider(None)
+            else:
+                self._timeline.set_entry_label_provider(
+                    lambda pos, _doc=doc: VideoPlayerWidget._entry_label_at(_doc, pos)
+                )
+        elif hasattr(self._timeline, "set_entry_labels"):
+            if self.document is None or len(self.document.entries) <= _HEAVY_ENTRY_THRESHOLD:
+                self._timeline.set_entry_labels(self._entry_labels_from_document(self.document))
+            else:
+                self._timeline.set_entry_labels({})
         if getattr(self, "_cue_playback", None) is not None:
             self._refresh_cue_bounds()
 
@@ -2055,27 +2295,57 @@ class VideoPlayerWidget(Gtk.Box):
                           margin_top=12, margin_bottom=12,
                           margin_start=12, margin_end=12)
         popover.set_child(content)
-        title = Gtk.Label(label="Cue Playback", xalign=0)
+        title = Gtk.Label(label=_("Cue Playback"), xalign=0)
         title.add_css_class("heading")
         content.append(title)
         playback = Gtk.Box(spacing=6, homogeneous=True)
-        playback.append(Gtk.Button(label="Play Cue", action_name="win.play-cue",
-                                    tooltip_text="Play once with context (Ctrl+Alt+P)"))
-        self._loop_cue_button = Gtk.Button(label="Loop Cue", action_name="win.loop-cue",
-                                           tooltip_text="Loop / stop cue (Ctrl+Alt+L)")
+        playback.append(
+            Gtk.Button(
+                label=_("Play Cue"),
+                action_name="win.play-cue",
+                tooltip_text=_("Play once with context (Ctrl+Alt+P)"),
+            )
+        )
+        self._loop_cue_button = Gtk.Button(
+            label=_("Loop Cue"),
+            action_name="win.loop-cue",
+            tooltip_text=_("Loop / stop cue (Ctrl+Alt+L)"),
+        )
         playback.append(self._loop_cue_button)
         content.append(playback)
         group = Adw.PreferencesGroup()
-        self.playback_speed_row = Adw.SpinRow(title="Playback Speed", digits=2,
-            subtitle="1.00 is normal speed",
-            adjustment=Gtk.Adjustment(value=self._playback_settings.speed,
-                lower=0.25, upper=2.0, step_increment=0.25, page_increment=0.25))
-        self.cue_pre_roll_row = Adw.SpinRow(title="Lead-in (ms)",
-            adjustment=Gtk.Adjustment(value=self._playback_settings.pre_roll_ms,
-                lower=0, upper=10_000, step_increment=100, page_increment=500))
-        self.cue_post_roll_row = Adw.SpinRow(title="Lead-out (ms)",
-            adjustment=Gtk.Adjustment(value=self._playback_settings.post_roll_ms,
-                lower=0, upper=10_000, step_increment=100, page_increment=500))
+        self.playback_speed_row = Adw.SpinRow(
+            title=_("Playback Speed"),
+            digits=2,
+            subtitle=_("1.00 is normal speed"),
+            adjustment=Gtk.Adjustment(
+                value=self._playback_settings.speed,
+                lower=0.25,
+                upper=2.0,
+                step_increment=0.25,
+                page_increment=0.25,
+            ),
+        )
+        self.cue_pre_roll_row = Adw.SpinRow(
+            title=_("Lead-in (ms)"),
+            adjustment=Gtk.Adjustment(
+                value=self._playback_settings.pre_roll_ms,
+                lower=0,
+                upper=10_000,
+                step_increment=100,
+                page_increment=500,
+            ),
+        )
+        self.cue_post_roll_row = Adw.SpinRow(
+            title=_("Lead-out (ms)"),
+            adjustment=Gtk.Adjustment(
+                value=self._playback_settings.post_roll_ms,
+                lower=0,
+                upper=10_000,
+                step_increment=100,
+                page_increment=500,
+            ),
+        )
         for row in (self.playback_speed_row, self.cue_pre_roll_row, self.cue_post_roll_row):
             group.add(row)
         content.append(group)
@@ -2307,7 +2577,7 @@ class VideoPlayerWidget(Gtk.Box):
             self._timeline.set_waveform_progress(None)
         if loader.has_failed():
             if hasattr(self._timeline, "set_waveform_error"):
-                self._timeline.set_waveform_error("Waveform unavailable")
+                self._timeline.set_waveform_error(_("Waveform unavailable"))
         else:
             if hasattr(self._timeline, "set_waveform_error"):
                 self._timeline.set_waveform_error(None)
@@ -2383,12 +2653,37 @@ class VideoPlayerWidget(Gtk.Box):
                     mpv.mute = current_muted
             except Exception:
                 pass
+        VideoPlayerWidget._cancel_pending_volume_save(self)
         saver = getattr(
             self,
             "_save_volume_preferences",
             VideoPlayerWidget._save_volume_preferences,
         )
         saver(vol, current_muted)
+
+    def _cancel_pending_volume_save(self):
+        source = getattr(self, "_volume_save_source", None)
+        if source is not None:
+            self._volume_save_source = None
+            GLib.source_remove(source)
+
+    def _schedule_volume_preference_save(self):
+        VideoPlayerWidget._cancel_pending_volume_save(self)
+        self._volume_save_source = GLib.timeout_add(
+            _VOLUME_SAVE_DEBOUNCE_MS,
+            VideoPlayerWidget._flush_volume_preferences,
+            self,
+        )
+
+    def _flush_volume_preferences(self):
+        self._volume_save_source = None
+        saver = getattr(
+            self,
+            "_save_volume_preferences",
+            VideoPlayerWidget._save_volume_preferences,
+        )
+        saver(getattr(self, "_volume", 1.0), getattr(self, "_muted", False))
+        return False
 
     def _on_volume_changed(self, scale):
         value = scale.get_value()
@@ -2399,7 +2694,7 @@ class VideoPlayerWidget(Gtk.Box):
             except Exception:
                 pass
         if not getattr(self, "_syncing_volume", False):
-            self._save_volume_preferences(self._volume, getattr(self, "_muted", False))
+            VideoPlayerWidget._schedule_volume_preference_save(self)
 
     def set_muted(self, muted: bool):
         """Mute or unmute player audio and persist preference."""
@@ -2417,7 +2712,13 @@ class VideoPlayerWidget(Gtk.Box):
                 self._mpv.mute = self._muted
             except Exception:
                 pass
-        self._save_volume_preferences(getattr(self, "_volume", 1.0), self._muted)
+        VideoPlayerWidget._cancel_pending_volume_save(self)
+        saver = getattr(
+            self,
+            "_save_volume_preferences",
+            VideoPlayerWidget._save_volume_preferences,
+        )
+        saver(getattr(self, "_volume", 1.0), self._muted)
 
     def _update_mute_icon(self, muted: bool):
         btn = getattr(self, "mute_button", None)
@@ -2429,6 +2730,13 @@ class VideoPlayerWidget(Gtk.Box):
     def set_subtitle_visibility(self, visible: bool):
         """Show or hide subtitles rendered by mpv."""
         visible = bool(visible)
+        btn = getattr(self, "sub_visibility_button", None)
+        if btn is not None and btn.get_active() != visible:
+            self._syncing_sub_visibility = True
+            try:
+                btn.set_active(visible)
+            finally:
+                self._syncing_sub_visibility = False
         if self._mpv is not None:
             try:
                 self._mpv.sub_visibility = visible
@@ -2562,6 +2870,9 @@ class VideoPlayerWidget(Gtk.Box):
         # first to guarantee correct ordering regardless of signal order.
         VideoPlayerWidget._cancel_pending_seek(self)
         self.clear_cue_playback(pause=True)
+        if getattr(self, "_volume_save_source", None) is not None:
+            VideoPlayerWidget._cancel_pending_volume_save(self)
+            VideoPlayerWidget._flush_volume_preferences(self)
         self._disposed = True
         if self._redraw_source is not None:
             GLib.source_remove(self._redraw_source)
