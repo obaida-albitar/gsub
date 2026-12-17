@@ -3253,6 +3253,72 @@ class TestV09ReviewRegressions:
         assert window.document.entries[1].margin_r == 77
         assert window.document.entries[1].margin_v == 60
 
+    def test_rebalance_text_uses_preferences_max_lines(self, window, tmp_path):
+        from dataclasses import replace
+
+        text = (
+            "Alpha bravo charlie delta echo foxtrot golf hotel india juliet "
+            "kilo lima mike november oscar papa"
+        )
+        _open(window, tmp_path, "rebalance_max_lines.srt", SRT_CONTENT.replace("First subtitle", text))
+        _select(window, 0)
+
+        orig_qs = window._preferences.quality_settings
+        try:
+            # With max_lines=3 and max_chars_per_line=35, reflow produces 3 balanced lines.
+            window._preferences.quality_settings = replace(
+                orig_qs, max_chars_per_line=35, max_lines=3
+            )
+            window._on_rebalance_text(None, None)
+            lines_three = window.document.entries[0].text.splitlines()
+            assert len(lines_three) == 3
+
+            # With max_lines=1, reflow collapses multi-line text onto a single line.
+            window._preferences.quality_settings = replace(
+                orig_qs, max_chars_per_line=35, max_lines=1
+            )
+            window._on_rebalance_text(None, None)
+            lines_one = window.document.entries[0].text.splitlines()
+            assert len(lines_one) == 1
+        finally:
+            window._preferences.quality_settings = orig_qs
+
+    def test_editor_panel_multi_cue_single_field_edit_preserves_untouched_fields(
+        self, window, tmp_path
+    ):
+        _open(window, tmp_path, "multi_panel.ass", ASS_CONTENT)
+        e0, e1 = window.document.entries[0], window.document.entries[1]
+        e0.layer, e0.actor, e0.effect = 1, "Alice", "Fade"
+        e0.margin_l, e0.margin_r, e0.margin_v = 10, 20, 30
+        e1.layer, e1.actor, e1.effect = 5, "Bob", "Scroll"
+        e1.margin_l, e1.margin_r, e1.margin_v = 40, 50, 60
+
+        # Select both cues through the real SubtitleListView -> window -> EditorPanel wiring.
+        window.subtitle_list.select_entry(0, clear_others=True)
+        window.subtitle_list.select_entry(1, clear_others=False)
+        _pump()
+        assert window.subtitle_list.get_selected_positions() == [0, 1]
+
+        # Edit ONLY layer via EditorPanel -> flush -> window._on_multi_metadata_changed.
+        window.editor_panel.layer_spin.set_value(9)
+        window.editor_panel.flush_pending_changes()
+        assert e0.layer == 9 and e1.layer == 9
+        assert e0.actor == "Alice" and e1.actor == "Bob"
+        assert e0.effect == "Fade" and e1.effect == "Scroll"
+
+        # Edit ONLY actor via EditorPanel -> flush -> preserves layer and distinct effects.
+        window.editor_panel.actor_row.set_text("Narrator")
+        window.editor_panel.flush_pending_changes()
+        assert e0.layer == 9 and e1.layer == 9
+        assert e0.actor == "Narrator" and e1.actor == "Narrator"
+        assert e0.effect == "Fade" and e1.effect == "Scroll"
+
+        # Edit ONLY margin_r via EditorPanel -> flush -> window._on_multi_position_changed.
+        window.editor_panel.margin_r_spin.set_value(77)
+        window.editor_panel.flush_pending_changes()
+        assert (e0.margin_l, e0.margin_r, e0.margin_v) == (10, 77, 30)
+        assert (e1.margin_l, e1.margin_r, e1.margin_v) == (40, 77, 60)
+
     def test_low_polish_srt_cue_style_none_autosave_queue_and_batch_replace_action(
         self, window, tmp_path
     ):

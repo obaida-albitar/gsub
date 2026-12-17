@@ -2724,7 +2724,13 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             return
         try:
             limit = self._preferences.quality_settings.max_chars_per_line
-            command = RebalanceTextCommand(self.document, positions, max_line_length=limit)
+            max_lines = self._preferences.quality_settings.max_lines
+            command = RebalanceTextCommand(
+                self.document,
+                positions,
+                max_line_length=limit,
+                max_lines=max_lines,
+            )
             if not self._execute_edit_command(command):
                 self._show_toast(_("Selected text is already balanced"))
         except ValueError as exc:

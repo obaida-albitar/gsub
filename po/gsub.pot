@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: gsub 0.9\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-06 13:00+0100\n"
+"POT-Creation-Date: 2026-12-17 13:28+0100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -16,2250 +16,2425 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:10
+#: ass-info.ui:10
 msgid "ASS/SSA Info"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:20 /tmp/tmp.aFlQIyx3ir/ass-styles.ui:20
-#: /tmp/tmp.aFlQIyx3ir/batch-confirm-dialog.ui:20
-#: /tmp/tmp.aFlQIyx3ir/batch-rename-dialog.ui:20
-#: /tmp/tmp.aFlQIyx3ir/batch-style-props.ui:20
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:20
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:20
-#: /tmp/tmp.aFlQIyx3ir/track-selection.ui:19 gsub/save_workflow.py:87
-#: gsub/save_workflow.py:169 gsub/window.py:264 gsub/window.py:3430
-#: gsub/window.py:3496 gsub/window.py:3526 gsub/window.py:3554
-#: gsub/widgets/batch_file_list.py:302 gsub/widgets/dialogs.py:181
-#: gsub/widgets/dialogs.py:1078 gsub/widgets/quality_panel.py:148
+#: ass-info.ui:20 ass-styles.ui:20 batch-confirm-dialog.ui:20
+#: batch-rename-dialog.ui:20 batch-style-props.ui:20 bulk-apply-style.ui:20
+#: time-shift.ui:20 track-selection.ui:19 gsub/save_workflow.py:106
+#: gsub/save_workflow.py:200 gsub/window.py:216 gsub/window.py:3457
+#: gsub/window.py:3523 gsub/window.py:3553 gsub/window.py:3581
+#: gsub/widgets/batch_file_list.py:302 gsub/widgets/dialogs.py:182
+#: gsub/widgets/dialogs.py:1098 gsub/widgets/quality_panel.py:149
 msgid "Cancel"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:26 /tmp/tmp.aFlQIyx3ir/ass-styles.ui:26
-#: /tmp/tmp.aFlQIyx3ir/batch-confirm-dialog.ui:26
-#: /tmp/tmp.aFlQIyx3ir/batch-style-props.ui:26
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:26
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:26 gsub/widgets/dialogs.py:183
+#: ass-info.ui:26 ass-styles.ui:26 batch-confirm-dialog.ui:26
+#: batch-style-props.ui:26 bulk-apply-style.ui:26 time-shift.ui:26
+#: gsub/widgets/dialogs.py:184
 msgid "Apply"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:40
+#: ass-info.ui:40
 msgid "Script Info"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:41
+#: ass-info.ui:41
 msgid "Metadata stored in the [Script Info] section"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:46
+#: ass-info.ui:46
 msgid "Additional Script Info"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:47
-msgid "Extra [Script Info] keys such as PlayResX, PlayResY, WrapStyle"
+#: ass-info.ui:47
+msgid ""
+"Additional [Script Info] keys such as Original Script, Collisions, Timer"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:52
+#: ass-info.ui:52
 msgid "Aegisub Project Garbage"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-info.ui:53
+#: ass-info.ui:53
 msgid ""
 "Project data used by Aegisub (interface layout, automation). Safe to leave "
 "empty."
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:10
+#: ass-styles.ui:10
 msgid "ASS/SSA Styles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:45 /tmp/tmp.aFlQIyx3ir/ass-styles.ui:49
-#: /tmp/tmp.aFlQIyx3ir/batch-style-props.ui:40
-#: /tmp/tmp.aFlQIyx3ir/batch-style-props.ui:44
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:40
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:44 gsub/window.py:178
-#: gsub/widgets/find_replace_dialog.py:23
+#: ass-styles.ui:45 ass-styles.ui:49 batch-style-props.ui:40
+#: batch-style-props.ui:44 bulk-apply-style.ui:40 bulk-apply-style.ui:44
+#: gsub/window.py:176 gsub/widgets/find_replace_dialog.py:23
 msgid "Style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:46
+#: ass-styles.ui:46
 msgid "Edit the selected style's properties"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:54
+#: ass-styles.ui:54
 msgid "Name"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:59
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:77 gsub/widgets/tag_editor.py:452
+#: ass-styles.ui:59 style-props-editor.ui:78 gsub/widgets/tag_editor.py:95
+#: gsub/widgets/tag_editor.py:483
 msgid "Font"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:76
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:85
+#: ass-styles.ui:76 style-props-editor.ui:86
 msgid "Font Size"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:89
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:178
+#: ass-styles.ui:89 style-props-editor.ui:179 gsub/widgets/tag_editor.py:98
 msgid "Primary Colour"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:105
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:221
+#: ass-styles.ui:105 style-props-editor.ui:222 gsub/widgets/tag_editor.py:100
 msgid "Outline Colour"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:121
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:242
+#: ass-styles.ui:121 style-props-editor.ui:243
 msgid "Back Colour"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:137
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:103
+#: ass-styles.ui:137 style-props-editor.ui:104 gsub/widgets/tag_editor.py:69
+#: gsub/widgets/tag_editor.py:91
 msgid "Bold"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:142
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:111
+#: ass-styles.ui:142 style-props-editor.ui:112 gsub/widgets/tag_editor.py:70
+#: gsub/widgets/tag_editor.py:92
 msgid "Italic"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:147
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:119
+#: ass-styles.ui:147 style-props-editor.ui:120 gsub/widgets/tag_editor.py:71
+#: gsub/widgets/tag_editor.py:93
 msgid "Underline"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:152
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:127
+#: ass-styles.ui:152 style-props-editor.ui:128
 msgid "StrikeOut"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:157
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:135
+#: ass-styles.ui:157 style-props-editor.ui:136
 msgid "Spacing"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:158
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:136
+#: ass-styles.ui:158 style-props-editor.ui:137
 msgid "Extra space between characters"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:172
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:154
+#: ass-styles.ui:172 style-props-editor.ui:155
 msgid "Angle"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:173
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:155
+#: ass-styles.ui:173 style-props-editor.ui:156
 msgid "Rotation in degrees (-360 to 360)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:186
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:199
+#: ass-styles.ui:186 style-props-editor.ui:200
 msgid "Secondary Colour"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:187
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:200
+#: ass-styles.ui:187 style-props-editor.ui:201
 msgid "Used for karaoke / collapsed styling"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:203
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:322
+#: ass-styles.ui:203 style-props-editor.ui:323
 msgid "Scale X (%)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:204
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:323
+#: ass-styles.ui:204 style-props-editor.ui:324
 msgid "Horizontal scaling of the text"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:218
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:341
+#: ass-styles.ui:218 style-props-editor.ui:342
 msgid "Scale Y (%)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:219
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:342
+#: ass-styles.ui:219 style-props-editor.ui:343
 msgid "Vertical scaling of the text"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:233
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:286
+#: ass-styles.ui:233 style-props-editor.ui:287
 msgid "Outline"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:247
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:304
+#: ass-styles.ui:247 style-props-editor.ui:305
 msgid "Shadow"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:261
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:268 gsub/widgets/tag_editor.py:521
+#: ass-styles.ui:261 style-props-editor.ui:269 gsub/widgets/tag_editor.py:552
 msgid "Alignment"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:262
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:269
+#: ass-styles.ui:262 style-props-editor.ui:270
 msgid "Screen position of the subtitle text"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:270
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:265
+#: ass-styles.ui:270 style-props-editor.ui:266
 msgid "Layout"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:271
+#: ass-styles.ui:271
 msgid "Margins, border style and character encoding"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:274
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:278
+#: ass-styles.ui:274 style-props-editor.ui:279
 msgid "Border Style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:279
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:360
+#: ass-styles.ui:279 style-props-editor.ui:361
 msgid "Margin L"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:280
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:361
+#: ass-styles.ui:280 style-props-editor.ui:362
 msgid "Left margin"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:293
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:379
+#: ass-styles.ui:293 style-props-editor.ui:380
 msgid "Margin R"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:294
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:380
+#: ass-styles.ui:294 style-props-editor.ui:381
 msgid "Right margin"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:307
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:398
+#: ass-styles.ui:307 style-props-editor.ui:399
 msgid "Margin V"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:308
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:399
+#: ass-styles.ui:308 style-props-editor.ui:400
 msgid "Vertical (bottom) margin"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:321
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:417 gsub/window.py:1072
+#: ass-styles.ui:321 style-props-editor.ui:418 gsub/window.py:1024
 msgid "Encoding"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:330
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:427
+#: ass-styles.ui:330 style-props-editor.ui:428
 msgid "Preview"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:331
+#: ass-styles.ui:331
 msgid "Live sample for the selected style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:336
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:432
+#: ass-styles.ui:336 style-props-editor.ui:433
 msgid "Reset preview text"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:396
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:491
+#: ass-styles.ui:397 style-props-editor.ui:493
 #: gsub/widgets/style_props_editor.py:48
 msgid "The quick brown fox jumps over the lazy dog 0123456789"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:419
+#: ass-styles.ui:420
 msgid "Add style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:426
+#: ass-styles.ui:427
 msgid "Duplicate style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/ass-styles.ui:436
+#: ass-styles.ui:437
 msgid "Remove style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-confirm-dialog.ui:12
+#: batch-confirm-dialog.ui:12
 msgid "Confirm Batch Operations"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-confirm-dialog.ui:40
+#: batch-confirm-dialog.ui:40
 msgid "Changes to Apply"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-confirm-dialog.ui:45
+#: batch-confirm-dialog.ui:45
 msgid "Files Affected"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:30
+#: batch-file-list.ui:30
 msgid "Files"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:50
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:45
+#: batch-file-list.ui:50 style-props-editor.ui:46
 msgid "All"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:51
+#: batch-file-list.ui:51
 msgid "Select all files"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:60
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:54
+#: batch-file-list.ui:60 style-props-editor.ui:55 gsub/widgets/dialogs.py:1316
 msgid "None"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:61
+#: batch-file-list.ui:61
 msgid "Deselect all files"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:71
+#: batch-file-list.ui:71
 msgid "Remove selected file from batch"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:108
+#: batch-file-list.ui:108
 msgid "No Files Loaded"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:109
+#: batch-file-list.ui:109
 msgid "Add subtitle files of the same format (SRT, ASS/SSA, or WebVTT)."
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-list.ui:113 gsub/window.py:1036
+#: batch-file-list.ui:113 gsub/window.py:988
 msgid "Add Files…"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-file-row.ui:32 gsub/window.py:1269
+#: batch-file-row.ui:33 gsub/window.py:1224
 msgid "Modified"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:31
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:10
+#: batch-operations-panel.ui:31 time-shift.ui:10
 msgid "Time Shift"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:32
+#: batch-operations-panel.ui:32
 msgid "Shift subtitle timing forward or backward"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:35
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:40
+#: batch-operations-panel.ui:35 time-shift.ui:40
 msgid "Offset"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:36
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:45
+#: batch-operations-panel.ui:36 time-shift.ui:45
 msgid "Milliseconds (negative for backward)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:64
+#: batch-operations-panel.ui:64
 msgid "Format Conversion"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:65
+#: batch-operations-panel.ui:65
 msgid "Convert selected files to another subtitle format"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:68
+#: batch-operations-panel.ui:68
 msgid "Target Format"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:75
+#: batch-operations-panel.ui:75
 msgid "Text Search &amp; Replace"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:78
+#: batch-operations-panel.ui:78
 msgid "Find &amp; Replace…"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:79
+#: batch-operations-panel.ui:79
 msgid "Search and replace across all checked files"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:93
+#: batch-operations-panel.ui:93
 msgid "Resolution"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:94
+#: batch-operations-panel.ui:94
 msgid "Change ASS PlayResX/PlayResY resolution"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:97
+#: batch-operations-panel.ui:97
 msgid "Change Resolution"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:108
+#: batch-operations-panel.ui:109
 msgid "Width (PlayResX)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:109
+#: batch-operations-panel.ui:110
 msgid "ASS reference resolution width"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:126
+#: batch-operations-panel.ui:127
 msgid "Height (PlayResY)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:127
+#: batch-operations-panel.ui:128
 msgid "ASS reference resolution height"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:146
+#: batch-operations-panel.ui:147
 msgid "Assign Style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:147
+#: batch-operations-panel.ui:148
 msgid "Assign an ASS style to all dialogue lines in checked files"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-operations-panel.ui:150
+#: batch-operations-panel.ui:151
 msgid "Style to Assign"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-rename-dialog.ui:12
+#: batch-rename-dialog.ui:12
 msgid "Save All As…"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-rename-dialog.ui:26 gsub/save_workflow.py:85
-#: gsub/save_workflow.py:167
+#: batch-rename-dialog.ui:26 gsub/save_workflow.py:104
+#: gsub/save_workflow.py:198 gsub/shortcuts.py:88
 msgid "Save"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-rename-dialog.ui:40
+#: batch-rename-dialog.ui:40
 msgid "Naming Pattern"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-rename-dialog.ui:41
+#: batch-rename-dialog.ui:41
 msgid ""
 "Use {name} to keep the original file name; otherwise this text is the base "
 "name and files are numbered"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-rename-dialog.ui:44
+#: batch-rename-dialog.ui:44
 msgid "Pattern"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-rename-dialog.ui:51
+#: batch-rename-dialog.ui:51
 msgid "Resulting Names"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-style-props.ui:10
+#: batch-style-props.ui:10
 msgid "Batch Edit Styles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/batch-style-props.ui:41
+#: batch-style-props.ui:41
 msgid "Pick a style, or target several below"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:10
+#: bulk-apply-style.ui:10
 msgid "Bulk Apply Style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:41
+#: bulk-apply-style.ui:41
 msgid "Apply a style to many subtitles at once"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:52
+#: bulk-apply-style.ui:52
 msgid "Scope"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:53
+#: bulk-apply-style.ui:53
 msgid "Choose which subtitles to modify"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:56
+#: bulk-apply-style.ui:56
 msgid "Selected subtitles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:57
+#: bulk-apply-style.ui:57
 msgid "Apply to currently selected entries only"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:72
+#: bulk-apply-style.ui:72
 msgid "All subtitles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:73
+#: bulk-apply-style.ui:73
 msgid "Apply to every subtitle in the document"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:86
+#: bulk-apply-style.ui:86
 msgid "From first selected to end"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/bulk-apply-style.ui:87
+#: bulk-apply-style.ui:87
 msgid "Apply to selected and all following entries"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/compatibility-panel.ui:32
+#: compatibility-panel.ui:32
 msgid "Fix All"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/compatibility-panel.ui:63 gsub/window.py:3859
+#: compatibility-panel.ui:63 gsub/window.py:3920
+#: gsub/widgets/compatibility_panel.py:76
 msgid "No compatibility issues found"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:34
+#: editor-panel.ui:34
 msgid "Subtitle Text"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:35
+#: editor-panel.ui:35
 msgid "Edit the text content of the selected subtitle"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:38
+#: editor-panel.ui:38
 msgid "Cue Style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:49
+#: editor-panel.ui:49
 msgid "Text Content"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:50 gsub/widgets/editor_panel.py:422
-#: gsub/widgets/editor_panel.py:540
+#: editor-panel.ui:50 gsub/widgets/editor_panel.py:508
+#: gsub/widgets/editor_panel.py:671
 msgid "Edit the subtitle text"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:69
+#: editor-panel.ui:69
 msgid "Bold (<b>)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:79
+#: editor-panel.ui:79
 msgid "Italic (<i>)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:89
+#: editor-panel.ui:89
 msgid "Underline (<u>)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:98
+#: editor-panel.ui:98
 msgid "Color"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:99
+#: editor-panel.ui:99
 msgid "Font Color (<font>)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:138
+#: editor-panel.ui:138
 msgid "Readability"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:139 gsub/window.py:4413
-#: gsub/widgets/editor_panel.py:572
+#: editor-panel.ui:139 gsub/window.py:4525 gsub/widgets/editor_panel.py:703
 msgid "No subtitle selected"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:144
+#: editor-panel.ui:144
 msgid "Formatting"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:145 gsub/widgets/editor_panel.py:995
+#: editor-panel.ui:145 gsub/widgets/editor_panel.py:1157
 msgid "No tags"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:155 gsub/widgets/editor_panel.py:1067
-#: gsub/widgets/editor_panel.py:1186
+#: editor-panel.ui:155 gsub/widgets/editor_panel.py:1230
+#: gsub/widgets/editor_panel.py:1350
 msgid "Add tag"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:168
+#: editor-panel.ui:168
 msgid "Timing"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:169
+#: editor-panel.ui:169
 msgid "Adjust when the subtitle appears and disappears"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:172
+#: editor-panel.ui:172
 msgid "Start Time"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:207
+#: editor-panel.ui:207
 msgid "Start time in hours"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:229
+#: editor-panel.ui:229
 msgid "Start time in minutes"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:251
+#: editor-panel.ui:251
 msgid "Start time in seconds"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:273
+#: editor-panel.ui:273
 msgid "Start time in milliseconds"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:289
+#: editor-panel.ui:289
 msgid "End Time"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:324
+#: editor-panel.ui:324
 msgid "End time in hours"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:346
+#: editor-panel.ui:346
 msgid "End time in minutes"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:368
+#: editor-panel.ui:368
 msgid "End time in seconds"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:390
+#: editor-panel.ui:390
 msgid "End time in milliseconds"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:406
+#: editor-panel.ui:406
 msgid "Duration"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:419
+#: editor-panel.ui:407
+msgid "0.000 seconds"
+msgstr ""
+
+#: editor-panel.ui:419
 msgid "Position (ASS)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:420
+#: editor-panel.ui:420
 msgid "Override subtitle position margins (0 = use style default)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:424
+#: editor-panel.ui:424
 msgid "Left Margin"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:425
+#: editor-panel.ui:425
 msgid "Pixels from left edge (0 = use style default)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:440
+#: editor-panel.ui:440
 msgid "Right Margin"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:441
+#: editor-panel.ui:441
 msgid "Pixels from right edge (0 = use style default)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:456
+#: editor-panel.ui:456
 msgid "Vertical Margin"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:457
+#: editor-panel.ui:457
 msgid "Pixels from top/bottom (0 = use style default)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:474
+#: editor-panel.ui:474
 msgid "Metadata (ASS)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:475
+#: editor-panel.ui:475
 msgid "Layer, actor/speaker, and effect properties"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:479
+#: editor-panel.ui:479
 msgid "Layer"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:480
+#: editor-panel.ui:480
 msgid "Render z-order (higher draws on top)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:495
+#: editor-panel.ui:495
 msgid "Actor / Speaker"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/editor-panel.ui:500 gsub/window.py:180
+#: editor-panel.ui:500 gsub/window.py:178
 #: gsub/widgets/find_replace_dialog.py:25
 msgid "Effect"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:52 /tmp/tmp.aFlQIyx3ir/window.ui:19
+#: home-screen.ui:52 window.ui:19
 msgid "Gsub"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:60
+#: home-screen.ui:60
 msgid "Create, edit, and process subtitle files"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:104
+#: home-screen.ui:104
 msgid "Start Editing"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:114
+#: home-screen.ui:114
 msgid ""
 "Create a new file or open one from the editor, with video preview and undo/"
 "redo."
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:129
+#: home-screen.ui:129
 msgid "Start"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:169 gsub/window.py:1625
+#: home-screen.ui:169 gsub/window.py:1606
 msgid "Batch Operations"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:179
+#: home-screen.ui:179
 msgid "Apply time shifts, font, or resolution changes to multiple files."
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:194
+#: home-screen.ui:194
 msgid "Start Batch"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:204 gsub/window.py:1067
+#: home-screen.ui:204 gsub/window.py:1019
 msgid "Recent Files"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/home-screen.ui:210
+#: home-screen.ui:210
 msgid "Clear Recent"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:10
+#: preferences-dialog.ui:10
 msgid "Preferences"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:16
+#: preferences-dialog.ui:16
 msgid "General"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:20
+#: preferences-dialog.ui:20
 msgid "Files &amp; Defaults"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:23
+#: preferences-dialog.ui:23
 msgid "Default New Subtitle Format"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:24
+#: preferences-dialog.ui:24
 msgid "Format used when creating a new subtitle file"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:29
+#: preferences-dialog.ui:29
 msgid "Default Text Encoding"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:30
+#: preferences-dialog.ui:30
 msgid "Encoding used when opening subtitle files"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:35
+#: preferences-dialog.ui:35
 msgid "Recent Files Limit"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:36
+#: preferences-dialog.ui:36
 msgid "Maximum number of recent files remembered (0 to disable)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:52
+#: preferences-dialog.ui:52
 msgid "Autosave &amp; Recovery"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:55
+#: preferences-dialog.ui:55
 msgid "Enable Crash Recovery Autosave"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:56
+#: preferences-dialog.ui:56
 msgid "Periodically save recovery snapshots for unsaved work"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:61
+#: preferences-dialog.ui:61
 msgid "Autosave Interval (seconds)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:79
-msgid "Editor &amp; ASS"
+#: preferences-dialog.ui:79
+msgid "Editor & ASS"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:83
+#: preferences-dialog.ui:83
 msgid "Subtitle Editor"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:86
+#: preferences-dialog.ui:86
 msgid "Text Undo Merge Window (ms)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:87
+#: preferences-dialog.ui:87
 msgid "Group consecutive typing edits within this interval into one undo step"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:101
+#: preferences-dialog.ui:101
 msgid "Highlight Quality Issues Live"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:102
+#: preferences-dialog.ui:102
 msgid "Highlight readability warnings directly in the editor"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:109
+#: preferences-dialog.ui:109
 msgid "New ASS / SSA Defaults"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:112
+#: preferences-dialog.ui:112
 msgid "Default PlayResX"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:126
+#: preferences-dialog.ui:126
 msgid "Default PlayResY"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:140
+#: preferences-dialog.ui:140
 msgid "Default Font Family"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:145
+#: preferences-dialog.ui:145
 msgid "Default Font Size"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:163
-msgid "Video &amp; Timeline"
+#: preferences-dialog.ui:163
+msgid "Video & Timeline"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:167
+#: preferences-dialog.ui:167
 msgid "Timeline &amp; Waveform"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:170
+#: preferences-dialog.ui:170
 msgid "Show Waveform by Default"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:171
+#: preferences-dialog.ui:171
 msgid "Automatically load audio waveform when opening a video"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:176
+#: preferences-dialog.ui:176
 msgid "Snap Cues on Timeline"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:177
+#: preferences-dialog.ui:177
 msgid "Snap dragged subtitle edges to playhead and adjacent cues"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:182
+#: preferences-dialog.ui:182
 msgid "Auto-Follow Playhead"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:183
+#: preferences-dialog.ui:183
 msgid "Scroll the timeline automatically to keep the playhead visible"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:188
+#: preferences-dialog.ui:188
 msgid "Waveform Disk Cache Limit (MB)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:204
+#: preferences-dialog.ui:204
 msgid "Playback"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:207
+#: preferences-dialog.ui:207
 msgid "Default Volume (%)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:221
+#: preferences-dialog.ui:221
 msgid "Default Playback Speed"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:236
+#: preferences-dialog.ui:236
 msgid "Subtitle Overlay Scale"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:251
+#: preferences-dialog.ui:251
 msgid "Cue Loop Pre-roll (ms)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:265
+#: preferences-dialog.ui:265
 msgid "Cue Loop Post-roll (ms)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:283
+#: preferences-dialog.ui:283
 msgid "Quality"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:287
+#: preferences-dialog.ui:287
 msgid "Quality Thresholds"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:288
+#: preferences-dialog.ui:288
 msgid "Editorial thresholds used by the Quality panel and live warnings"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:291
+#: preferences-dialog.ui:291
 msgid "Maximum Characters per Second"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:306
+#: preferences-dialog.ui:306
 msgid "Maximum Characters per Line"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:320
+#: preferences-dialog.ui:320
 msgid "Maximum Lines per Subtitle"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:334
+#: preferences-dialog.ui:334
 msgid "Minimum Duration (ms)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:348
+#: preferences-dialog.ui:348
 msgid "Maximum Duration (ms)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:362
+#: preferences-dialog.ui:362
 msgid "Minimum Gap (ms)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:376
+#: preferences-dialog.ui:376
 msgid "Check Overlapping Subtitles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/preferences-dialog.ui:377
-#: gsub/widgets/quality_panel.py:182
+#: preferences-dialog.ui:377 gsub/widgets/quality_panel.py:183
 msgid "Separate ASS styles and layers are checked independently"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:10
+#: style-props-editor.ui:10
 msgid "Style Properties"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:11
+#: style-props-editor.ui:11
 msgid "Only ticked properties are applied to the target styles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:14
+#: style-props-editor.ui:14
 msgid "All styles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:15
+#: style-props-editor.ui:15
 msgid "Apply property changes to every style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:25
+#: style-props-editor.ui:25
 msgid "Selected style"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:34
+#: style-props-editor.ui:35
 msgid "Choose styles…"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:35
+#: style-props-editor.ui:36
 msgid "Pick specific styles to change"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:65
+#: style-props-editor.ui:66
 msgid "No styles available"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:66
+#: style-props-editor.ui:67
 msgid "Open an ASS/SSA document with styles first"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:74
+#: style-props-editor.ui:75
 msgid "Text"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:175
+#: style-props-editor.ui:176
 msgid "Colours"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/style-props-editor.ui:428
+#: style-props-editor.ui:429
 msgid "First ticked style with the ticked properties"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/subtitle-list.ui:22
+#: subtitle-list.ui:22
 msgid "Find subtitles…"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/subtitle-list.ui:28
+#: subtitle-list.ui:28
 msgid "Previous match (Shift+Enter)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/subtitle-list.ui:35
+#: subtitle-list.ui:35
 msgid "Next match (Enter)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/subtitle-list.ui:64
+#: subtitle-list.ui:64
 msgid "No Subtitles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/subtitle-list.ui:65
+#: subtitle-list.ui:65
 msgid "Open a subtitle file or add your first subtitle entry"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/subtitle-list.ui:70
+#: subtitle-list.ui:70 gsub/shortcuts.py:94
 msgid "Add Subtitle"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:41
+#: time-shift.ui:41
 msgid "Shift subtitles forward or backward in time"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:44
+#: time-shift.ui:44
 msgid "Time Offset"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:61
+#: time-shift.ui:61
 msgid "Shift Target"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:62
+#: time-shift.ui:62
 msgid "Choose which timing endpoint to shift"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:69
+#: time-shift.ui:69
 msgid "Quick Adjustments"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:70
+#: time-shift.ui:70
 msgid "Common time shift values"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:73
+#: time-shift.ui:73
 msgid "Shift Backward"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:90
+#: time-shift.ui:90
 msgid "Shift Forward"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:109 gsub/widgets/dialogs.py:292
+#: time-shift.ui:109 gsub/widgets/dialogs.py:299
 msgid "Apply To"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:110
+#: time-shift.ui:110
 msgid "Choose which subtitles to shift"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:113 gsub/widgets/dialogs.py:300
+#: time-shift.ui:113 gsub/widgets/dialogs.py:307
 msgid "All Subtitles"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:114
+#: time-shift.ui:114
 msgid "Shift the entire subtitle track"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:130 gsub/widgets/dialogs.py:301
+#: time-shift.ui:130 gsub/widgets/dialogs.py:308
 msgid "Selected Only"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:131
+#: time-shift.ui:131
 msgid "Shift only the currently selected subtitle"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:146 gsub/widgets/dialogs.py:302
+#: time-shift.ui:146 gsub/widgets/dialogs.py:309
 msgid "From Selected to End"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/time-shift.ui:147
+#: time-shift.ui:147
 msgid "Shift all subtitles after the selected one"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/track-selection.ui:10
+#: track-selection.ui:10
 msgid "Select Audio and Subtitle Tracks"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/track-selection.ui:25
+#: track-selection.ui:25
 msgid "Select"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/track-selection.ui:43
+#: track-selection.ui:43
 msgid "Audio Tracks"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/track-selection.ui:48
+#: track-selection.ui:48
 msgid "Subtitle Tracks"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/track-selection.ui:56
+#: track-selection.ui:56
 msgid "Load selected track for editing"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/track-selection.ui:57 gsub/widgets/dialogs.py:1355
+#: track-selection.ui:57 gsub/widgets/dialogs.py:1388
 msgid "Extracts the chosen subtitle track into the editor"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:15
+#: video-player.ui:15
 msgid "Dismiss"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:49
+#: video-player.ui:49
 msgid "Go to Timestamp (Ctrl+G)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:82
+#: video-player.ui:82
 msgid "Waveform"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:94
+#: video-player.ui:94
 msgid "Zoom out timeline"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:101
+#: video-player.ui:101
 msgid "Reset timeline zoom"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:108
+#: video-player.ui:108
 msgid "Zoom in timeline"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:143
+#: video-player.ui:143
 msgid "Skip backward 5 seconds"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:150
+#: video-player.ui:150
 msgid "Previous frame (,)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:157
+#: video-player.ui:157
 msgid "Play/Pause (Space)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:164
+#: video-player.ui:164
 msgid "Next frame (.)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:171
+#: video-player.ui:171
 msgid "Skip forward 5 seconds"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:185
+#: video-player.ui:185
 msgid "Set Start"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:186
+#: video-player.ui:186
 msgid "Set subtitle start at the playhead (Ctrl+Alt+S)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:192
+#: video-player.ui:192
 msgid "Set End"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:193
+#: video-player.ui:193
 msgid "Set subtitle end at the playhead (Ctrl+Alt+E)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:203
+#: video-player.ui:203 gsub/widgets/video_player.py:2298
 msgid "Cue Playback"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:214
+#: video-player.ui:214
 msgid "Playback speed (click to reset to 1.00×)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:223
+#: video-player.ui:223
 msgid "Toggle subtitle visibility"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:231
+#: video-player.ui:231
 msgid "Mute / Unmute audio"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:257
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:259
+#: video-player.ui:257 video-player.ui:259
 msgid "Video Options"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:273
+#: video-player.ui:273 gsub/shortcuts.py:121
 msgid "Select Audio/Subtitle Tracks…"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:274
+#: video-player.ui:274
 msgid "Select Audio/Subtitle Tracks (Ctrl+Shift+T)"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:280
-#: /tmp/tmp.aFlQIyx3ir/video-player.ui:292
+#: video-player.ui:280 video-player.ui:292
 msgid "Volume"
 msgstr ""
 
-#: /tmp/tmp.aFlQIyx3ir/window.ui:33
+#: window.ui:33
 msgid "Main Menu"
 msgstr ""
 
-#: gsub/save_workflow.py:79 gsub/window.py:1307
+#: gsub/save_workflow.py:98 gsub/window.py:1262
 msgid "Untitled"
 msgstr ""
 
-#: gsub/save_workflow.py:81
+#: gsub/save_workflow.py:100
 msgid "Save changes before continuing?\n"
 msgstr ""
 
-#: gsub/save_workflow.py:83
+#: gsub/save_workflow.py:102
 #, python-format
 msgid "…and %d more files"
 msgstr ""
 
-#: gsub/save_workflow.py:84 gsub/save_workflow.py:164
+#: gsub/save_workflow.py:103 gsub/save_workflow.py:195
 msgid "Unsaved Changes"
 msgstr ""
 
-#: gsub/save_workflow.py:85
+#: gsub/save_workflow.py:104
 msgid "Save All"
 msgstr ""
 
-#: gsub/save_workflow.py:86 gsub/save_workflow.py:168
+#: gsub/save_workflow.py:105 gsub/save_workflow.py:199
 msgid "Discard"
 msgstr ""
 
-#: gsub/save_workflow.py:133
+#: gsub/save_workflow.py:160
 #, python-format
 msgid "Cannot save all changes: %s"
 msgstr ""
 
-#: gsub/save_workflow.py:165
+#: gsub/save_workflow.py:196
 #, python-format
 msgid "Save changes to %d file(s) before removing them?"
 msgstr ""
 
-#: gsub/save_workflow.py:202
+#: gsub/save_workflow.py:233
 #, python-format
 msgid ""
 "Different unsaved versions target %s. Use Save As to give one version a "
 "different destination, then try again."
 msgstr ""
 
-#: gsub/save_workflow.py:213 gsub/window.py:3416
+#: gsub/save_workflow.py:244 gsub/window.py:3443
 #, python-format
 msgid "Cannot save batch changes: %s"
 msgstr ""
 
-#: gsub/save_workflow.py:224
+#: gsub/save_workflow.py:256
 #, python-format
 msgid "Error saving %(name)s: %(error)s"
 msgstr ""
 
-#: gsub/save_workflow.py:229
+#: gsub/save_workflow.py:261
 #, python-format
 msgid "Saved %d file"
 msgstr ""
 
-#: gsub/save_workflow.py:229
+#: gsub/save_workflow.py:261
 #, python-format
 msgid "Saved %d files"
 msgstr ""
 
-#: gsub/save_workflow.py:337
+#: gsub/save_workflow.py:374
 msgid "Recovery copy could not be updated. Save your work manually."
 msgstr ""
 
-#: gsub/save_workflow.py:354
+#: gsub/save_workflow.py:391
 msgid "A recovery copy could not be read; it was kept for inspection."
 msgstr ""
 
-#: gsub/save_workflow.py:363
+#: gsub/save_workflow.py:400
 msgid "Restore Unsaved Work?"
 msgstr ""
 
-#: gsub/save_workflow.py:364
+#: gsub/save_workflow.py:401
 #, python-format
 msgid ""
 "Recovery copies of %d unsaved document(s) are available. Restoring them will "
 "not change the original files."
 msgstr ""
 
-#: gsub/save_workflow.py:367
+#: gsub/save_workflow.py:404
 msgid "Restore"
 msgstr ""
 
-#: gsub/save_workflow.py:368
+#: gsub/save_workflow.py:405
 msgid "Discard Recovery Copies"
 msgstr ""
 
-#: gsub/save_workflow.py:369
+#: gsub/save_workflow.py:406
 msgid "Later"
 msgstr ""
 
-#: gsub/save_workflow.py:393
+#: gsub/save_workflow.py:430
 #, python-format
 msgid "Could not discard recovery copies: %s"
 msgstr ""
 
-#: gsub/save_workflow.py:455
+#: gsub/save_workflow.py:500
 msgid "Unsaved work restored. Save to keep your changes."
 msgstr ""
 
-#: gsub/save_workflow.py:497
+#: gsub/save_workflow.py:543
 #, python-format
 msgid "Could not restore recovery copies: %s"
 msgstr ""
 
-#: gsub/window.py:176 gsub/widgets/find_replace_dialog.py:21
+#: gsub/shortcuts.py:46
+msgid "File"
+msgstr ""
+
+#: gsub/shortcuts.py:47
+msgid "Editing"
+msgstr ""
+
+#: gsub/shortcuts.py:48 gsub/window.py:928 gsub/window.py:1042
+msgid "Batch"
+msgstr ""
+
+#: gsub/shortcuts.py:49
+msgid "Video"
+msgstr ""
+
+#: gsub/shortcuts.py:50
+msgid "Timeline"
+msgstr ""
+
+#: gsub/shortcuts.py:51
+msgid "Navigation"
+msgstr ""
+
+#: gsub/shortcuts.py:86 gsub/window.py:952
+msgid "New"
+msgstr ""
+
+#: gsub/shortcuts.py:87
+msgid "Open…"
+msgstr ""
+
+#: gsub/shortcuts.py:89 gsub/window.py:1020
+msgid "Save As…"
+msgstr ""
+
+#: gsub/shortcuts.py:90 gsub/window.py:978 gsub/window.py:999
+#: gsub/window.py:1047
+msgid "Preferences…"
+msgstr ""
+
+#: gsub/shortcuts.py:92 gsub/window.py:2434
+msgid "Undo"
+msgstr ""
+
+#: gsub/shortcuts.py:93 gsub/window.py:2454
+msgid "Redo"
+msgstr ""
+
+#: gsub/shortcuts.py:98
+msgid "Remove Subtitle"
+msgstr ""
+
+#: gsub/shortcuts.py:100
+msgid "Duplicate Subtitle"
+msgstr ""
+
+#: gsub/shortcuts.py:101 gsub/window.py:766
+msgid "Split Subtitle at Cursor"
+msgstr ""
+
+#: gsub/shortcuts.py:102 gsub/window.py:767
+msgid "Merge Selected Subtitles"
+msgstr ""
+
+#: gsub/shortcuts.py:103
+msgid "Rebalance Subtitle Text"
+msgstr ""
+
+#: gsub/shortcuts.py:104 gsub/widgets/quality_panel.py:72
+msgid "Subtitle Quality Check"
+msgstr ""
+
+#: gsub/shortcuts.py:105
+msgid "Move Up"
+msgstr ""
+
+#: gsub/shortcuts.py:106
+msgid "Move Down"
+msgstr ""
+
+#: gsub/shortcuts.py:107
+msgid "Open Subtitle Row Menu"
+msgstr ""
+
+#: gsub/shortcuts.py:111
+msgid "Batch: Add Subtitle Files…"
+msgstr ""
+
+#: gsub/shortcuts.py:112
+msgid "Batch: Remove Selected File"
+msgstr ""
+
+#: gsub/shortcuts.py:113
+msgid "Batch: Clear All Files"
+msgstr ""
+
+#: gsub/shortcuts.py:115 gsub/window.py:1033
+msgid "Open Video…"
+msgstr ""
+
+#: gsub/shortcuts.py:118
+msgid "Play/Pause"
+msgstr ""
+
+#: gsub/shortcuts.py:120
+msgid "Toggle Video Player"
+msgstr ""
+
+#: gsub/shortcuts.py:124
+msgid "Subtitle Size: Increase / Decrease / Reset"
+msgstr ""
+
+#: gsub/shortcuts.py:129
+msgid "Nudge Back 0.1 s"
+msgstr ""
+
+#: gsub/shortcuts.py:131
+msgid "Nudge Forward 0.1 s"
+msgstr ""
+
+#: gsub/shortcuts.py:133
+msgid "Jump Back 5 s"
+msgstr ""
+
+#: gsub/shortcuts.py:135
+msgid "Jump Forward 5 s"
+msgstr ""
+
+#: gsub/shortcuts.py:137
+msgid "Step One Frame Forward"
+msgstr ""
+
+#: gsub/shortcuts.py:139
+msgid "Step One Frame Back"
+msgstr ""
+
+#: gsub/shortcuts.py:141
+msgid "Play from Selected Subtitle"
+msgstr ""
+
+#: gsub/shortcuts.py:142 gsub/widgets/timestamp_popover.py:40
+msgid "Go to Timestamp"
+msgstr ""
+
+#: gsub/shortcuts.py:143
+msgid "Set Subtitle Start at Playhead"
+msgstr ""
+
+#: gsub/shortcuts.py:144
+msgid "Set Subtitle End at Playhead"
+msgstr ""
+
+#: gsub/shortcuts.py:145
+msgid "Create Subtitle at Playhead"
+msgstr ""
+
+#: gsub/shortcuts.py:146
+msgid "Play Selected Subtitle with Context"
+msgstr ""
+
+#: gsub/shortcuts.py:147
+msgid "Loop / Stop Selected Subtitle"
+msgstr ""
+
+#: gsub/shortcuts.py:150
+msgid "Seek 1 s"
+msgstr ""
+
+#: gsub/shortcuts.py:151
+msgid "Scroll Wheel"
+msgstr ""
+
+#: gsub/shortcuts.py:152
+msgid "Zoom Timeline"
+msgstr ""
+
+#: gsub/shortcuts.py:153
+msgid "Ctrl + Scroll"
+msgstr ""
+
+#: gsub/shortcuts.py:154
+msgid "Pan Timeline"
+msgstr ""
+
+#: gsub/shortcuts.py:155
+msgid "Shift + Scroll; Middle or Right Drag"
+msgstr ""
+
+#: gsub/shortcuts.py:156
+msgid "Scrub (Drag)"
+msgstr ""
+
+#: gsub/shortcuts.py:157
+msgid "Left Drag"
+msgstr ""
+
+#: gsub/shortcuts.py:158
+msgid "Move Subtitle"
+msgstr ""
+
+#: gsub/shortcuts.py:159
+msgid "Ctrl + Drag on a subtitle region"
+msgstr ""
+
+#: gsub/shortcuts.py:160
+msgid "Resize Subtitle (Start/End)"
+msgstr ""
+
+#: gsub/shortcuts.py:161
+msgid "Drag the selected subtitle's edge handles"
+msgstr ""
+
+#: gsub/shortcuts.py:162
+msgid "Select Subtitle on Timeline"
+msgstr ""
+
+#: gsub/shortcuts.py:163
+msgid "Ctrl + Click"
+msgstr ""
+
+#: gsub/shortcuts.py:164
+msgid "Create Subtitle on Timeline"
+msgstr ""
+
+#: gsub/shortcuts.py:165
+msgid "Shift + Drag on timeline"
+msgstr ""
+
+#: gsub/shortcuts.py:167 gsub/window.py:996 gsub/window.py:1043
+msgid "Home Screen"
+msgstr ""
+
+#: gsub/shortcuts.py:168 gsub/window.py:761
+msgid "Find in Subtitles"
+msgstr ""
+
+#: gsub/shortcuts.py:169 gsub/widgets/find_replace_dialog.py:70
+msgid "Find and Replace"
+msgstr ""
+
+#: gsub/shortcuts.py:172
+msgid "Next / Previous Search Match"
+msgstr ""
+
+#: gsub/shortcuts.py:173 gsub/window.py:979 gsub/window.py:1000
+#: gsub/window.py:1048 gsub/widgets/dialogs.py:1434
+msgid "Keyboard Shortcuts"
+msgstr ""
+
+#: gsub/window.py:174 gsub/widgets/find_replace_dialog.py:21
 msgid "Visible Text"
 msgstr ""
 
-#: gsub/window.py:177 gsub/widgets/find_replace_dialog.py:22
+#: gsub/window.py:175 gsub/widgets/find_replace_dialog.py:22
 msgid "Raw Text / Tags"
 msgstr ""
 
-#: gsub/window.py:179 gsub/widgets/find_replace_dialog.py:24
+#: gsub/window.py:177 gsub/widgets/find_replace_dialog.py:24
 msgid "Actor"
 msgstr ""
 
-#: gsub/window.py:276
+#: gsub/window.py:231
 msgid "Character Encoding"
 msgstr ""
 
-#: gsub/window.py:311
+#: gsub/window.py:264
 msgid "Batch Find and Replace"
 msgstr ""
 
-#: gsub/window.py:328
+#: gsub/window.py:281
 msgid "Find across selected batch files…"
 msgstr ""
 
-#: gsub/window.py:329 gsub/widgets/find_replace_dialog.py:91
+#: gsub/window.py:282 gsub/widgets/find_replace_dialog.py:92
 msgid "Replace with (empty removes matches)"
 msgstr ""
 
-#: gsub/window.py:334 gsub/widgets/find_replace_dialog.py:100
+#: gsub/window.py:287 gsub/widgets/find_replace_dialog.py:101
 msgid "Match case"
 msgstr ""
 
-#: gsub/window.py:335 gsub/widgets/find_replace_dialog.py:101
+#: gsub/window.py:288 gsub/widgets/find_replace_dialog.py:102
 msgid "Whole words"
 msgstr ""
 
-#: gsub/window.py:336 gsub/widgets/find_replace_dialog.py:102
+#: gsub/window.py:289 gsub/widgets/find_replace_dialog.py:103
 msgid "Regex"
 msgstr ""
 
-#: gsub/window.py:342 gsub/widgets/find_replace_dialog.py:114
+#: gsub/window.py:295 gsub/widgets/find_replace_dialog.py:115
 msgid "Search in:"
 msgstr ""
 
-#: gsub/window.py:352 gsub/widgets/find_replace_dialog.py:142
+#: gsub/window.py:305 gsub/widgets/find_replace_dialog.py:143
 msgid "Replace All"
 msgstr ""
 
-#: gsub/window.py:413
+#: gsub/window.py:366
 msgid "Invalid search pattern"
 msgstr ""
 
-#: gsub/window.py:422 gsub/widgets/find_replace_dialog.py:412
+#: gsub/window.py:375 gsub/widgets/find_replace_dialog.py:423
 msgid "Enter text to find"
 msgstr ""
 
-#: gsub/window.py:424 gsub/widgets/find_replace_dialog.py:410
+#: gsub/window.py:377 gsub/widgets/find_replace_dialog.py:421
 msgid "No matches"
 msgstr ""
 
-#: gsub/window.py:427
+#: gsub/window.py:380
 #, python-format
 msgid "%(matches)d match(es) across %(files)d file(s)"
 msgstr ""
 
-#: gsub/window.py:463
+#: gsub/window.py:416
 #, python-format
 msgid ""
 "Before: %(before)s\n"
 "After: %(after)s"
 msgstr ""
 
-#: gsub/window.py:495
+#: gsub/window.py:448
 msgid "The replacement would not change any text."
 msgstr ""
 
-#: gsub/window.py:500
+#: gsub/window.py:453
 #, python-format
 msgid "Batch replace in %d file(s)"
 msgstr ""
 
-#: gsub/window.py:624
+#: gsub/window.py:576
 msgid "Open Subtitle (Ctrl+O)"
 msgstr ""
 
-#: gsub/window.py:630
+#: gsub/window.py:582
 msgid "Save (Ctrl+S)"
 msgstr ""
 
-#: gsub/window.py:637
+#: gsub/window.py:589
 msgid "Undo (Ctrl+Z)"
 msgstr ""
 
-#: gsub/window.py:637
+#: gsub/window.py:589
 msgid "Redo (Ctrl+Shift+Z)"
 msgstr ""
 
-#: gsub/window.py:642
+#: gsub/window.py:594
 msgid "Toggle Video Player (Ctrl+Shift+V)"
 msgstr ""
 
-#: gsub/window.py:676
+#: gsub/window.py:628
 msgid "Edit Styles…"
 msgstr ""
 
-#: gsub/window.py:677
+#: gsub/window.py:629
 msgid "Edit Style Properties in Bulk…"
 msgstr ""
 
-#: gsub/window.py:678
+#: gsub/window.py:630
 msgid "Script Info…"
 msgstr ""
 
-#: gsub/window.py:679
+#: gsub/window.py:631
 msgid "Styles"
 msgstr ""
 
-#: gsub/window.py:680
+#: gsub/window.py:632
 msgid "ASS/SSA Styles and Script Info"
 msgstr ""
 
-#: gsub/window.py:685
+#: gsub/window.py:637
 msgid "Subtitle Quality Check (Ctrl+Shift+Q)"
 msgstr ""
 
-#: gsub/window.py:691 gsub/window.py:714
+#: gsub/window.py:643 gsub/window.py:666
 msgid "Home Screen (Ctrl+Shift+H)"
 msgstr ""
 
-#: gsub/window.py:703
+#: gsub/window.py:655
 msgid "Add subtitle files to the batch"
 msgstr ""
 
-#: gsub/window.py:705
+#: gsub/window.py:657
 msgid "Add Files"
 msgstr ""
 
-#: gsub/window.py:710
+#: gsub/window.py:662
 msgid "Undo Batch Operations (Ctrl+Z)"
 msgstr ""
 
-#: gsub/window.py:710
+#: gsub/window.py:662
 msgid "Redo Batch Operations (Ctrl+Shift+Z)"
 msgstr ""
 
-#: gsub/window.py:772
+#: gsub/window.py:724
 msgid "Subtitles"
 msgstr ""
 
-#: gsub/window.py:789
+#: gsub/window.py:741
 msgid "Add Subtitle (Ctrl+Shift+N)"
 msgstr ""
 
-#: gsub/window.py:795
+#: gsub/window.py:747
 msgid "Duplicate Subtitle (Ctrl+D)"
 msgstr ""
 
-#: gsub/window.py:801
+#: gsub/window.py:753
 msgid "Remove Subtitle (Delete)"
 msgstr ""
 
-#: gsub/window.py:808
+#: gsub/window.py:760
 msgid "Find in Subtitles (Ctrl+F)"
 msgstr ""
 
-#: gsub/window.py:809
-msgid "Find in Subtitles"
-msgstr ""
-
-#: gsub/window.py:814
-msgid "Split Subtitle at Cursor"
-msgstr ""
-
-#: gsub/window.py:815
-msgid "Merge Selected Subtitles"
-msgstr ""
-
-#: gsub/window.py:816
+#: gsub/window.py:768
 msgid "Rebalance Text"
 msgstr ""
 
-#: gsub/window.py:818
+#: gsub/window.py:770
 msgid "UPPERCASE"
 msgstr ""
 
-#: gsub/window.py:819
+#: gsub/window.py:771
 msgid "lowercase"
 msgstr ""
 
-#: gsub/window.py:820
+#: gsub/window.py:772
 msgid "Title Case"
 msgstr ""
 
-#: gsub/window.py:821
+#: gsub/window.py:773
 msgid "Sentence case"
 msgstr ""
 
-#: gsub/window.py:822
+#: gsub/window.py:774
 msgid "Strip Formatting Tags"
 msgstr ""
 
-#: gsub/window.py:823
+#: gsub/window.py:775
 msgid "Strip SDH Annotations"
 msgstr ""
 
-#: gsub/window.py:824
+#: gsub/window.py:776
 msgid "Transform Text"
 msgstr ""
 
-#: gsub/window.py:827
+#: gsub/window.py:779
 msgid "Shift Subtitle Times…"
 msgstr ""
 
-#: gsub/window.py:828
+#: gsub/window.py:780
 msgid "Change Framerate / Stretch Time…"
 msgstr ""
 
-#: gsub/window.py:829
+#: gsub/window.py:781
 msgid "Resolve Overlaps"
 msgstr ""
 
-#: gsub/window.py:830
+#: gsub/window.py:782
 msgid "Enforce Minimum Gap"
 msgstr ""
 
-#: gsub/window.py:831
+#: gsub/window.py:783
 msgid "Snap End to Next Start"
 msgstr ""
 
-#: gsub/window.py:832
+#: gsub/window.py:784
 msgid "Sort by Start Time"
 msgstr ""
 
-#: gsub/window.py:835 gsub/window.py:836
+#: gsub/window.py:787 gsub/window.py:788
 msgid "Subtitle Tools"
 msgstr ""
 
-#: gsub/window.py:947
+#: gsub/window.py:899
 msgid "Apply…"
 msgstr ""
 
-#: gsub/window.py:948
+#: gsub/window.py:900
 msgid "Apply operations to selected files"
 msgstr ""
 
-#: gsub/window.py:956
+#: gsub/window.py:908
 msgid "Save Selected"
 msgstr ""
 
-#: gsub/window.py:962
+#: gsub/window.py:914
 msgid "Save Selected As…"
 msgstr ""
 
-#: gsub/window.py:974
+#: gsub/window.py:926
 msgid "Editor"
 msgstr ""
 
-#: gsub/window.py:976 gsub/window.py:1090
-msgid "Batch"
-msgstr ""
-
-#: gsub/window.py:992
+#: gsub/window.py:944
 msgid "No File Open"
 msgstr ""
 
-#: gsub/window.py:993
+#: gsub/window.py:945
 msgid "Create a new subtitle file or open an existing one."
 msgstr ""
 
-#: gsub/window.py:1000
-msgid "New"
-msgstr ""
-
-#: gsub/window.py:1005 gsub/window.py:1060
+#: gsub/window.py:957 gsub/window.py:1012
 msgid "New SRT Subtitle"
 msgstr ""
 
-#: gsub/window.py:1006 gsub/window.py:1061
+#: gsub/window.py:958 gsub/window.py:1013
 msgid "New ASS Subtitle"
 msgstr ""
 
-#: gsub/window.py:1007 gsub/window.py:1062
+#: gsub/window.py:959 gsub/window.py:1014
 msgid "New SSA Subtitle"
 msgstr ""
 
-#: gsub/window.py:1008 gsub/window.py:1063
+#: gsub/window.py:960 gsub/window.py:1015
 msgid "New WebVTT Subtitle"
 msgstr ""
 
-#: gsub/window.py:1010
+#: gsub/window.py:962
 msgid "Choose New Subtitle Format"
 msgstr ""
 
-#: gsub/window.py:1014
+#: gsub/window.py:966
 msgid "Open"
 msgstr ""
 
-#: gsub/window.py:1026 gsub/window.py:1047 gsub/window.py:1095
-msgid "Preferences…"
-msgstr ""
-
-#: gsub/window.py:1027 gsub/window.py:1048 gsub/window.py:1096
-#: gsub/widgets/dialogs.py:1401
-msgid "Keyboard Shortcuts"
-msgstr ""
-
-#: gsub/window.py:1028 gsub/window.py:1049 gsub/window.py:1097
+#: gsub/window.py:980 gsub/window.py:1001 gsub/window.py:1049
 msgid "About Gsub"
 msgstr ""
 
-#: gsub/window.py:1037 gsub/window.py:1085
+#: gsub/window.py:989 gsub/window.py:1037
 msgid "Find and Replace…"
 msgstr ""
 
-#: gsub/window.py:1040
+#: gsub/window.py:992
 msgid "Undo Batch Operations"
 msgstr ""
 
-#: gsub/window.py:1041
+#: gsub/window.py:993
 msgid "Redo Batch Operations"
 msgstr ""
 
-#: gsub/window.py:1044 gsub/window.py:1091
-msgid "Home Screen"
-msgstr ""
-
-#: gsub/window.py:1058
+#: gsub/window.py:1010
 msgid "New Subtitle"
 msgstr ""
 
-#: gsub/window.py:1064
+#: gsub/window.py:1016
 msgid "New Format"
 msgstr ""
 
-#: gsub/window.py:1065
+#: gsub/window.py:1017
 msgid "Open Subtitle…"
 msgstr ""
 
-#: gsub/window.py:1068
-msgid "Save As…"
-msgstr ""
-
-#: gsub/window.py:1070
+#: gsub/window.py:1022
 msgid "Reopen with Encoding…"
 msgstr ""
 
-#: gsub/window.py:1071
+#: gsub/window.py:1023
 msgid "Export with Encoding…"
 msgstr ""
 
-#: gsub/window.py:1074
+#: gsub/window.py:1026
 msgid "Convert to SRT"
 msgstr ""
 
-#: gsub/window.py:1075
+#: gsub/window.py:1027
 msgid "Convert to ASS"
 msgstr ""
 
-#: gsub/window.py:1076
+#: gsub/window.py:1028
 msgid "Convert to WebVTT"
 msgstr ""
 
-#: gsub/window.py:1077
+#: gsub/window.py:1029
 msgid "Convert Format"
 msgstr ""
 
-#: gsub/window.py:1081
-msgid "Open Video…"
-msgstr ""
-
-#: gsub/window.py:1086
+#: gsub/window.py:1038
 msgid "Quality Check…"
 msgstr ""
 
-#: gsub/window.py:1284
+#: gsub/window.py:1239
 #, python-format
 msgid "%(count)d subtitles • %(format)s format"
 msgstr ""
 
-#: gsub/window.py:1288
+#: gsub/window.py:1243
 msgid "No file loaded"
 msgstr ""
 
-#: gsub/window.py:1310
+#: gsub/window.py:1265
 #, python-format
 msgid "%s • Modified"
 msgstr ""
 
-#: gsub/window.py:1735
+#: gsub/window.py:1716
 msgid "Clear Recent Files"
 msgstr ""
 
-#: gsub/window.py:1738
+#: gsub/window.py:1719
 msgid "No Recent Files"
 msgstr ""
 
-#: gsub/window.py:1744
+#: gsub/window.py:1725
 #, python-format
 msgid "File not found: %s"
 msgstr ""
 
-#: gsub/window.py:1824
+#: gsub/window.py:1810
 msgid "Back to Editor"
 msgstr ""
 
-#: gsub/window.py:1834
+#: gsub/window.py:1821
 #, python-format
-msgid "Compatibility Checker (%(count)d issue%(plural)s)"
+msgid "Compatibility Checker (%d issue)"
+msgid_plural "Compatibility Checker (%d issues)"
+msgstr[0] ""
+msgstr[1] ""
+
+#: gsub/window.py:1900
+msgid "Cannot open file: no local file path"
 msgstr ""
 
-#: gsub/window.py:1904
+#: gsub/window.py:1905
 msgid "Failed to load file"
 msgstr ""
 
-#: gsub/window.py:1918 gsub/window.py:2168
+#: gsub/window.py:1918 gsub/window.py:2174
 msgid "Unsupported file format"
 msgstr ""
 
-#: gsub/window.py:1954 gsub/window.py:2196
+#: gsub/window.py:1955 gsub/window.py:2202
 #, python-format
 msgid "Fixed %d issue(s) while parsing — review your file"
 msgstr ""
 
-#: gsub/window.py:1957
+#: gsub/window.py:1958
 #, python-format
 msgid "Opened %s"
 msgstr ""
 
-#: gsub/window.py:1966
+#: gsub/window.py:1967
 #, python-format
 msgid "Error opening file: %s"
 msgstr ""
 
-#: gsub/window.py:2030
+#: gsub/window.py:2028
 #, python-format
 msgid "Saved %s"
 msgstr ""
 
-#: gsub/window.py:2036 gsub/window.py:2401 gsub/window.py:2403
+#: gsub/window.py:2034 gsub/window.py:2407 gsub/window.py:2409
 #, python-format
 msgid "Error saving file: %s"
 msgstr ""
 
-#: gsub/window.py:2042
+#: gsub/window.py:2040
 msgid "OK"
 msgstr ""
 
-#: gsub/window.py:2129
+#: gsub/window.py:2133
 msgid "Reopen with Encoding"
 msgstr ""
 
-#: gsub/window.py:2130
+#: gsub/window.py:2134
 #, python-format
 msgid "Choose the character encoding used to decode %s"
 msgstr ""
 
-#: gsub/window.py:2132
+#: gsub/window.py:2136
 msgid "Reopen"
 msgstr ""
 
-#: gsub/window.py:2149
+#: gsub/window.py:2155
 #, python-format
 msgid "Error reopening file: %s"
 msgstr ""
 
-#: gsub/window.py:2158
+#: gsub/window.py:2164
 #, python-format
 msgid "Failed to decode as %(enc)s: %(err)s"
 msgstr ""
 
-#: gsub/window.py:2200
+#: gsub/window.py:2206
 #, python-format
 msgid "Reopened with %s"
 msgstr ""
 
-#: gsub/window.py:2209
+#: gsub/window.py:2215
 msgid "Export with Encoding"
 msgstr ""
 
-#: gsub/window.py:2210
+#: gsub/window.py:2216
 msgid "Choose the character encoding for the exported subtitle file"
 msgstr ""
 
-#: gsub/window.py:2211
+#: gsub/window.py:2217
 msgid "Continue…"
 msgstr ""
 
-#: gsub/window.py:2227
+#: gsub/window.py:2233
 msgid "Open Subtitle File"
 msgstr ""
 
-#: gsub/window.py:2233 gsub/window.py:3139
+#: gsub/window.py:2239 gsub/window.py:3158
 msgid "All Subtitle Files"
 msgstr ""
 
-#: gsub/window.py:2241 gsub/window.py:3147
+#: gsub/window.py:2247 gsub/window.py:3166
 msgid "SRT Files"
 msgstr ""
 
-#: gsub/window.py:2246 gsub/window.py:3152
+#: gsub/window.py:2252 gsub/window.py:3171
 msgid "ASS/SSA Files"
 msgstr ""
 
-#: gsub/window.py:2252 gsub/window.py:3158
+#: gsub/window.py:2258 gsub/window.py:3177
 msgid "WebVTT Files"
 msgstr ""
 
-#: gsub/window.py:2301
+#: gsub/window.py:2307
 msgid "Save Subtitle File"
 msgstr ""
 
-#: gsub/window.py:2307
+#: gsub/window.py:2313
 msgid "SRT Files (*.srt)"
 msgstr ""
 
-#: gsub/window.py:2312
+#: gsub/window.py:2318
 msgid "ASS Files (*.ass)"
 msgstr ""
 
-#: gsub/window.py:2317
+#: gsub/window.py:2323
 msgid "SSA Files (*.ssa)"
 msgstr ""
 
-#: gsub/window.py:2322
+#: gsub/window.py:2328
 msgid "WebVTT Files (*.vtt)"
 msgstr ""
 
-#: gsub/window.py:2370
+#: gsub/window.py:2376
 msgid "Cannot save subtitles: no local file path"
 msgstr ""
 
-#: gsub/window.py:2374
+#: gsub/window.py:2380
 msgid "The document changed while the save dialog was open. Try Save As again."
 msgstr ""
 
-#: gsub/window.py:2415 gsub/window.py:2428
+#: gsub/window.py:2421 gsub/window.py:2434
 #, python-format
 msgid "Undo: %s"
 msgstr ""
 
-#: gsub/window.py:2428
-msgid "Undo"
-msgstr ""
-
-#: gsub/window.py:2436 gsub/window.py:2448
+#: gsub/window.py:2442 gsub/window.py:2454
 #, python-format
 msgid "Redo: %s"
 msgstr ""
 
-#: gsub/window.py:2448
-msgid "Redo"
-msgstr ""
-
-#: gsub/window.py:2479 gsub/window.py:4545
+#: gsub/window.py:2485 gsub/window.py:4659
 msgid "Subtitle added"
 msgstr ""
 
-#: gsub/window.py:2488
+#: gsub/window.py:2494
 msgid "Subtitle inserted above"
 msgstr ""
 
-#: gsub/window.py:2497
+#: gsub/window.py:2503
 msgid "Subtitle inserted below"
 msgstr ""
 
-#: gsub/window.py:2636
+#: gsub/window.py:2648
 msgid "Select one or more files first"
 msgstr ""
 
-#: gsub/window.py:2717
+#: gsub/window.py:2735
 msgid "Selected text is already balanced"
 msgstr ""
 
-#: gsub/window.py:2739
+#: gsub/window.py:2757
 msgid "Remove subtitles"
 msgstr ""
 
-#: gsub/window.py:2761
+#: gsub/window.py:2779
 msgid "1 subtitle removed"
 msgstr ""
 
-#: gsub/window.py:2763
+#: gsub/window.py:2781
 #, python-format
 msgid "%d subtitles removed"
 msgstr ""
 
-#: gsub/window.py:2787
+#: gsub/window.py:2805
 msgid "Duplicate subtitles"
 msgstr ""
 
-#: gsub/window.py:2801
+#: gsub/window.py:2819
 msgid "1 subtitle duplicated"
 msgstr ""
 
-#: gsub/window.py:2803
+#: gsub/window.py:2821
 #, python-format
 msgid "%d subtitles duplicated"
 msgstr ""
 
-#: gsub/window.py:2865
+#: gsub/window.py:2883
 msgid "Resolve overlaps"
 msgstr ""
 
-#: gsub/window.py:2867
+#: gsub/window.py:2885
 msgid "No overlapping subtitles found"
 msgstr ""
 
-#: gsub/window.py:2883
+#: gsub/window.py:2902
 msgid "Enforce minimum gap"
 msgstr ""
 
-#: gsub/window.py:2885
+#: gsub/window.py:2904
 msgid "All subtitle gaps already meet the minimum"
 msgstr ""
 
-#: gsub/window.py:2902
+#: gsub/window.py:2921
 msgid "Snap end to next start"
 msgstr ""
 
-#: gsub/window.py:2904
+#: gsub/window.py:2923
 msgid "No subtitles needed snapping"
 msgstr ""
 
-#: gsub/window.py:2914
+#: gsub/window.py:2933
 msgid "No matching text to transform"
 msgstr ""
 
-#: gsub/window.py:2921 gsub/window.py:2933 gsub/window.py:2945
-#: gsub/window.py:2959
+#: gsub/window.py:2940 gsub/window.py:2952 gsub/window.py:2964
+#: gsub/window.py:2978
 msgid "This is only available for ASS/SSA files"
 msgstr ""
 
-#: gsub/window.py:2979
+#: gsub/window.py:2998
 msgid "Subtitles sorted by time"
 msgstr ""
 
-#: gsub/window.py:3120
+#: gsub/window.py:3139
 msgid "No files loaded."
 msgstr ""
 
-#: gsub/window.py:3126
+#: gsub/window.py:3145
 #, python-format
 msgid "%(total)d files (%(selected)d selected) • %(fmt)s format"
 msgstr ""
 
-#: gsub/window.py:3133
+#: gsub/window.py:3152
 msgid "Add Subtitle Files"
 msgstr ""
 
-#: gsub/window.py:3209
+#: gsub/window.py:3228
 #, python-format
 msgid "Already in batch: %s"
 msgstr ""
 
-#: gsub/window.py:3233
+#: gsub/window.py:3244
+#, python-format
+msgid "Skipped %s: unsupported file format"
+msgstr ""
+
+#: gsub/window.py:3256
 #, python-format
 msgid "Skipped %(name)s: expected %(fmt)s format"
 msgstr ""
 
-#: gsub/window.py:3243
+#: gsub/window.py:3266
 #, python-format
 msgid "Added %s"
 msgstr ""
 
-#: gsub/window.py:3248
+#: gsub/window.py:3271
 #, python-format
 msgid "Error loading %(name)s: %(err)s"
 msgstr ""
 
-#: gsub/window.py:3263 gsub/widgets/batch_confirm_dialog.py:62
+#: gsub/window.py:3286 gsub/widgets/batch_confirm_dialog.py:62
 msgid "No operations configured"
 msgstr ""
 
-#: gsub/window.py:3319
+#: gsub/window.py:3342
 msgid "No batch files changed"
 msgstr ""
 
-#: gsub/window.py:3325
+#: gsub/window.py:3348
 msgid "Applied changes to 1 file"
 msgstr ""
 
-#: gsub/window.py:3326
+#: gsub/window.py:3349
 #, python-format
 msgid "Applied changes to %d files"
 msgstr ""
 
-#: gsub/window.py:3343
+#: gsub/window.py:3366
 msgid "Select Output Directory"
 msgstr ""
 
-#: gsub/window.py:3366
+#: gsub/window.py:3390
 #, python-format
 msgid "Error saving %(name)s: %(err)s"
 msgstr ""
 
-#: gsub/window.py:3374
+#: gsub/window.py:3398
 #, python-format
 msgid "Saved 1 file to %s"
 msgstr ""
 
-#: gsub/window.py:3376
+#: gsub/window.py:3400
 #, python-format
 msgid "Saved %(count)d files to %(dir)s"
 msgstr ""
 
-#: gsub/window.py:3425
+#: gsub/window.py:3418
+msgid "Cannot save to folder: no local file path"
+msgstr ""
+
+#: gsub/window.py:3452
 msgid "Overwrite Existing Files?"
 msgstr ""
 
-#: gsub/window.py:3426
+#: gsub/window.py:3453
 #, python-format
 msgid ""
 "%(count)d file(s) already exist in the destination folder and will be "
 "overwritten: %(names)s"
 msgstr ""
 
-#: gsub/window.py:3431
+#: gsub/window.py:3458
 msgid "Overwrite"
 msgstr ""
 
-#: gsub/window.py:3468
+#: gsub/window.py:3495
 msgid "A modern subtitle editor"
 msgstr ""
 
-#: gsub/window.py:3484 gsub/window.py:3511 gsub/window.py:3541
+#: gsub/window.py:3511 gsub/window.py:3538 gsub/window.py:3568
 msgid "No document loaded"
 msgstr ""
 
-#: gsub/window.py:3488
+#: gsub/window.py:3515
 msgid "Document is already in SRT format"
 msgstr ""
 
-#: gsub/window.py:3493
+#: gsub/window.py:3520
 msgid "Convert to SRT?"
 msgstr ""
 
-#: gsub/window.py:3494
+#: gsub/window.py:3521
 msgid ""
 "Converting to SRT will remove all styling information. This cannot be undone."
 msgstr ""
 
-#: gsub/window.py:3497 gsub/window.py:3527 gsub/window.py:3555
+#: gsub/window.py:3524 gsub/window.py:3554 gsub/window.py:3582
 msgid "Convert"
 msgstr ""
 
-#: gsub/window.py:3515
+#: gsub/window.py:3542
 msgid "Document is already in ASS format"
 msgstr ""
 
-#: gsub/window.py:3519
+#: gsub/window.py:3546
 msgid "Convert to ASS?"
 msgstr ""
 
-#: gsub/window.py:3521
+#: gsub/window.py:3548
 msgid "Converting to ASS will add default styling to all subtitles."
 msgstr ""
 
-#: gsub/window.py:3523
+#: gsub/window.py:3550
 msgid "Convert to ASS format?"
 msgstr ""
 
-#: gsub/window.py:3545
+#: gsub/window.py:3572
 msgid "Document is already in VTT format"
 msgstr ""
 
-#: gsub/window.py:3549
+#: gsub/window.py:3576
 msgid "Convert to WebVTT?"
 msgstr ""
 
-#: gsub/window.py:3550
+#: gsub/window.py:3577
 msgid ""
 "Converting to WebVTT will simplify ASS/SSA styles into WebVTT formatting."
 msgstr ""
 
-#: gsub/window.py:3552
+#: gsub/window.py:3579
 msgid "Convert this document to WebVTT (.vtt)?"
 msgstr ""
 
-#: gsub/window.py:3595
+#: gsub/window.py:3622
 #, python-format
 msgid "Converted from %(old)s to %(new)s"
 msgstr ""
 
-#: gsub/window.py:3602
+#: gsub/window.py:3629
 msgid "Format converted. Save to preserve changes."
 msgstr ""
 
-#: gsub/window.py:3603
+#: gsub/window.py:3630
 msgid "Save As"
 msgstr ""
 
-#: gsub/window.py:3769
+#: gsub/window.py:3796
 msgid "Change style"
 msgstr ""
 
-#: gsub/window.py:3792
+#: gsub/window.py:3836
 msgid "Edit cue metadata"
 msgstr ""
 
-#: gsub/window.py:3815
+#: gsub/window.py:3876
 msgid "Edit margins"
 msgstr ""
 
-#: gsub/window.py:3869
+#: gsub/window.py:3930 gsub/widgets/compatibility_panel.py:87
 #, python-format
 msgid "%d error"
 msgstr ""
 
-#: gsub/window.py:3871
+#: gsub/window.py:3932 gsub/widgets/compatibility_panel.py:89
 #, python-format
 msgid "%d warning"
 msgstr ""
 
-#: gsub/window.py:3873
+#: gsub/window.py:3934 gsub/widgets/compatibility_panel.py:91
 #, python-format
 msgid "%d info"
 msgstr ""
 
-#: gsub/window.py:3874
+#: gsub/window.py:3935
 #, python-format
 msgid "%d issue(s): "
 msgstr ""
 
-#: gsub/window.py:3899 gsub/window.py:3916
+#: gsub/window.py:3960 gsub/window.py:3977
 #, python-format
 msgid "%d compatibility issue(s) found — see Compatibility view"
 msgstr ""
 
-#: gsub/window.py:3909
+#: gsub/window.py:3970
 msgid "Checking compatibility…"
 msgstr ""
 
-#: gsub/window.py:4002 gsub/window.py:4092
+#: gsub/window.py:4063 gsub/window.py:4178
 msgid "Automatic fixes are only available for ASS/SSA files"
 msgstr ""
 
-#: gsub/window.py:4014 gsub/window.py:4036
+#: gsub/window.py:4075 gsub/window.py:4125
 msgid "Could not determine the style for this fix."
 msgstr ""
 
-#: gsub/window.py:4018
+#: gsub/window.py:4079
 msgid "Could not determine the field for this fix."
 msgstr ""
 
-#: gsub/window.py:4031
+#: gsub/window.py:4092
 msgid "Fixed: color corrected"
 msgstr ""
 
-#: gsub/window.py:4057
-msgid "Fixed: spacing set to 0"
-msgstr ""
-
-#: gsub/window.py:4063
-msgid "Could not find the subtitle for this fix."
-msgstr ""
-
-#: gsub/window.py:4067 gsub/window.py:4157
+#: gsub/window.py:4135 gsub/window.py:4151 gsub/window.py:4256
 msgid "Nothing to fix"
 msgstr ""
 
-#: gsub/window.py:4070
+#: gsub/window.py:4137
+msgid "Fixed: spacing set to 0"
+msgstr ""
+
+#: gsub/window.py:4146
+msgid "Could not find the subtitle for this fix."
+msgstr ""
+
+#: gsub/window.py:4154
 msgid "Fixed: \\blur clamped"
 msgstr ""
 
-#: gsub/window.py:4073
+#: gsub/window.py:4157
 msgid "No automatic fix available for this issue."
 msgstr ""
 
-#: gsub/window.py:4080
+#: gsub/window.py:4164
 msgid "Fix compatibility issue"
 msgstr ""
 
-#: gsub/window.py:4097
+#: gsub/window.py:4183
 msgid "No automatic fixes available"
 msgstr ""
 
-#: gsub/window.py:4162
+#: gsub/window.py:4261
 msgid "Fix all compatibility issues"
 msgstr ""
 
-#: gsub/window.py:4170
+#: gsub/window.py:4269
 msgid "Applied all automatic fixes"
 msgstr ""
 
-#: gsub/window.py:4182
+#: gsub/window.py:4281
 msgid "Open Video File"
 msgstr ""
 
-#: gsub/window.py:4188
+#: gsub/window.py:4287
 msgid "Video Files"
 msgstr ""
 
-#: gsub/window.py:4200
+#: gsub/window.py:4299
 msgid "All Files"
 msgstr ""
 
-#: gsub/window.py:4230
+#: gsub/window.py:4329
 msgid "Cannot open video: no local file path"
 msgstr ""
 
-#: gsub/window.py:4271
-msgid "Only the first subtitle was opened"
-msgstr ""
-
-#: gsub/window.py:4275
+#: gsub/window.py:4381
 msgid "Only the first video was opened"
 msgstr ""
 
-#: gsub/window.py:4285
+#: gsub/window.py:4386
+msgid "Only the first subtitle was opened"
+msgstr ""
+
+#: gsub/window.py:4397
 msgid "Videos cannot be added in batch mode"
 msgstr ""
 
-#: gsub/window.py:4316
+#: gsub/window.py:4428
 #, python-format
 msgid "Loaded video: %s"
 msgstr ""
 
-#: gsub/window.py:4320
+#: gsub/window.py:4432
 msgid "Media playback error"
 msgstr ""
 
-#: gsub/window.py:4363
+#: gsub/window.py:4475
 msgid "Open a video first"
 msgstr ""
 
-#: gsub/window.py:4369
+#: gsub/window.py:4481
 msgid "Wait for the video player to finish loading"
 msgstr ""
 
-#: gsub/window.py:4499
+#: gsub/window.py:4611
 msgid "Adjust subtitle timings"
 msgstr ""
 
-#: gsub/window.py:4594
+#: gsub/window.py:4708 gsub/widgets/video_player.py:1858
 msgid "No video loaded"
 msgstr ""
 
-#: gsub/window.py:4600
+#: gsub/window.py:4714
 msgid "No embedded tracks found in video"
 msgstr ""
 
-#: gsub/window.py:4619
+#: gsub/window.py:4733
 #, python-format
 msgid "Audio track %d selected"
 msgstr ""
 
-#: gsub/window.py:4622
+#: gsub/window.py:4736
 msgid "Audio muted"
 msgstr ""
 
-#: gsub/window.py:4635
+#: gsub/window.py:4749
 msgid "Using external subtitles"
 msgstr ""
 
-#: gsub/window.py:4657
+#: gsub/window.py:4771 gsub/widgets/video_player.py:1864
 msgid "Invalid track index"
 msgstr ""
 
-#: gsub/window.py:4661
+#: gsub/window.py:4775 gsub/widgets/dialogs.py:1288
+#: gsub/widgets/dialogs.py:1335
 #, python-format
 msgid "Track %d"
 msgstr ""
 
-#: gsub/window.py:4675
+#: gsub/window.py:4789
 #, python-format
 msgid "Extracting '%s'…"
 msgstr ""
 
-#: gsub/window.py:4700
+#: gsub/window.py:4827
 #, python-format
 msgid "Loaded extracted subtitles: %s"
 msgstr ""
 
-#: gsub/window.py:4710
+#: gsub/window.py:4838
 #, python-format
 msgid "Extraction failed: %s"
 msgstr ""
@@ -2305,7 +2480,7 @@ msgstr ""
 msgid "Keep Original"
 msgstr ""
 
-#: gsub/widgets/batch_operations_panel.py:122
+#: gsub/widgets/batch_operations_panel.py:142
 msgid "Keep Current"
 msgstr ""
 
@@ -2331,288 +2506,512 @@ msgstr ""
 msgid "You will be asked to confirm before overwriting"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:44
-msgid "Both (Start & End)"
+#: gsub/widgets/compatibility_panel.py:93
+#, python-format
+msgid "%(count)d issue(s): %(summary)s"
+msgstr ""
+
+#: gsub/widgets/compatibility_panel.py:115 gsub/widgets/quality_panel.py:283
+#, python-format
+msgid "Show more (%d remaining)"
+msgstr ""
+
+#: gsub/widgets/compatibility_panel.py:158
+msgid "Fix"
 msgstr ""
 
 #: gsub/widgets/dialogs.py:45
-msgid "Start Only"
+msgid "Both (Start & End)"
 msgstr ""
 
 #: gsub/widgets/dialogs.py:46
+msgid "Start Only"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:47
 msgid "End Only"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:175
+#: gsub/widgets/dialogs.py:51
+msgid "23.976 fps (NTSC Film)"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:52
+msgid "24.000 fps (Film)"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:53
+msgid "25.000 fps (PAL)"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:54
+msgid "29.970 fps (NTSC)"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:55
+msgid "30.000 fps"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:56
+msgid "50.000 fps"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:57
+msgid "59.940 fps"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:58
+msgid "60.000 fps"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:59
+msgid "Custom"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:160
+#, python-format
+msgid "Time shifted by %dms"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:176
 msgid "Change Framerate / Stretch Time"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:195
+#: gsub/widgets/dialogs.py:196
 msgid "Scaling Method"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:196
+#: gsub/widgets/dialogs.py:197
 msgid "Convert between video framerates or stretch timings by a multiplier"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:199
+#: gsub/widgets/dialogs.py:200
 msgid "Mode"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:200
+#: gsub/widgets/dialogs.py:201
 msgid "FPS Conversion"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:200 gsub/widgets/dialogs.py:250
+#: gsub/widgets/dialogs.py:201 gsub/widgets/dialogs.py:251
 msgid "Direct Multiplier"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:205
+#: gsub/widgets/dialogs.py:206
 msgid "Framerate Conversion"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:208
+#: gsub/widgets/dialogs.py:209
 msgid "Source FPS Preset"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:212
+#: gsub/widgets/dialogs.py:213
 msgid "Source FPS"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:224
+#: gsub/widgets/dialogs.py:225
 msgid "Target FPS Preset"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:229
+#: gsub/widgets/dialogs.py:230
 msgid "Target FPS"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:254
+#: gsub/widgets/dialogs.py:255
 msgid "Scale Factor"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:255
+#: gsub/widgets/dialogs.py:268
 msgid "1.0 keeps original speed; >1.0 stretches, <1.0 compresses"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:269
+#: gsub/widgets/dialogs.py:274
 msgid "Pivot & Preview"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:271
+#: gsub/widgets/dialogs.py:277
 msgid "Pivot Time (ms)"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:272
+#: gsub/widgets/dialogs.py:278
 msgid "Anchor timestamp kept fixed during scaling (usually 0)"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:284
+#: gsub/widgets/dialogs.py:290
 msgid "Effective Scale Factor"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:417
+#: gsub/widgets/dialogs.py:424
 #, python-format
 msgid "Scaled subtitle timings by %.4fx"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:653
+#: gsub/widgets/dialogs.py:485
+msgid "No subtitles selected"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:499
+#, python-format
+msgid "Applied style '%s'"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:555
+msgid "Nothing to apply"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:567
+#, python-format
+msgid "Updated %d style"
+msgid_plural "Updated %d styles"
+msgstr[0] ""
+msgstr[1] ""
+
+#: gsub/widgets/dialogs.py:580
+msgid "Title"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:581
+msgid "Script Type"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:582
+msgid "PlayResX (Width)"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:583
+msgid "PlayResY (Height)"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:584
+msgid "Wrap Style"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:585
+msgid "Scaled Border And Shadow"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:586
+msgid "YCbCr Matrix"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:661
 msgid "Add key"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:684
+#: gsub/widgets/dialogs.py:692
 msgid "Key"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:689
+#: gsub/widgets/dialogs.py:697
 msgid "Value"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1057
+#: gsub/widgets/dialogs.py:760
+msgid "Updated ASS metadata"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:978
+#, python-format
+msgid ""
+"Font “%s” is not installed on this system — the preview may differ and it "
+"will be kept as-is in the file."
+msgstr ""
+
+#: gsub/widgets/dialogs.py:1077
 msgid "At least one style is required"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1074
+#: gsub/widgets/dialogs.py:1094
 #, python-format
 msgid "Remove style “%s”?"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1075
+#: gsub/widgets/dialogs.py:1095
 #, python-format
 msgid ""
 "Subtitles that use this style will switch to “%s”. You can undo this after "
 "applying."
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1079
+#: gsub/widgets/dialogs.py:1099
 msgid "Remove"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1152
+#: gsub/widgets/dialogs.py:1184
 msgid "Style names must not be empty"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1156
+#: gsub/widgets/dialogs.py:1188
 #, python-format
 msgid "Style name “%s” must not contain commas"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1160
+#: gsub/widgets/dialogs.py:1192
 msgid "Style names must be unique"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1235
+#: gsub/widgets/dialogs.py:1220
+msgid "Updated ASS styles"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:1262
+#, python-format
+msgid "Select an audio track (%d available)"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:1265
+#, python-format
+msgid "Select a subtitle track (%d available)"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:1270
 msgid "None / Mute"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1236
+#: gsub/widgets/dialogs.py:1271
 msgid "Disable audio playback"
 msgstr ""
 
-#: gsub/widgets/dialogs.py:1351
+#: gsub/widgets/dialogs.py:1317
+msgid "No embedded subtitles"
+msgstr ""
+
+#: gsub/widgets/dialogs.py:1384
 msgid "Bitmap or unsupported subtitle tracks cannot be extracted as text"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:409
+#: gsub/widgets/editor_panel.py:448 gsub/widgets/editor_panel.py:606
+msgid "Mixed"
+msgstr ""
+
+#: gsub/widgets/editor_panel.py:491
 msgid "Add Formatting Here"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:501 gsub/widgets/editor_panel.py:507
+#: gsub/widgets/editor_panel.py:590 gsub/widgets/editor_panel.py:596
 #, python-format
 msgid "%d subtitles selected"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:684
+#: gsub/widgets/editor_panel.py:600
+msgid "Mixed values"
+msgstr ""
+
+#: gsub/widgets/editor_panel.py:641 gsub/widgets/editor_panel.py:648
+#, python-format
+msgid "%s (Mixed)"
+msgstr ""
+
+#: gsub/widgets/editor_panel.py:823
+#, python-format
+msgid "%.3f seconds"
+msgstr ""
+
+#: gsub/widgets/editor_panel.py:839
 #, python-format
 msgid "%.1f characters/s"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:685
+#: gsub/widgets/editor_panel.py:840
 msgid "Reading speed unavailable"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:688
+#: gsub/widgets/editor_panel.py:843
 #, python-format
 msgid "%(speed)s · Characters per line: %(lengths)s"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:864
+#: gsub/widgets/editor_panel.py:1018
+#, python-format
+msgid "Line %d tags"
+msgstr ""
+
+#: gsub/widgets/editor_panel.py:1019
 msgid "(empty line)"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:997
+#: gsub/widgets/editor_panel.py:1159
 msgid "1 tag"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:1053 gsub/widgets/editor_panel.py:1058
+#: gsub/widgets/editor_panel.py:1161
+#, python-format
+msgid "%d tags"
+msgstr ""
+
+#: gsub/widgets/editor_panel.py:1216 gsub/widgets/editor_panel.py:1221
 msgid "Add Formatting"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:1059
+#: gsub/widgets/editor_panel.py:1222
 msgid "Changes apply immediately"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:1060
+#: gsub/widgets/editor_panel.py:1223
 msgid "Done"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:1078
+#: gsub/widgets/editor_panel.py:1241
 msgid "Wrap selection"
 msgstr ""
 
-#: gsub/widgets/editor_panel.py:1079
+#: gsub/widgets/editor_panel.py:1242
 msgid "Insert closing/reset tag at end of selection"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:69
-msgid "Find and Replace"
-msgstr ""
-
-#: gsub/widgets/find_replace_dialog.py:90
+#: gsub/widgets/find_replace_dialog.py:91
 msgid "Find in subtitle text…"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:94
+#: gsub/widgets/find_replace_dialog.py:95
 msgid "ASS: use \\N or \\n for a line break, and \\h for a nonbreaking space"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:103
+#: gsub/widgets/find_replace_dialog.py:104
 msgid "Selection only"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:129
+#: gsub/widgets/find_replace_dialog.py:130
 msgid "Previous match"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:132
+#: gsub/widgets/find_replace_dialog.py:133
 msgid "Next match"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:141
+#: gsub/widgets/find_replace_dialog.py:142
 msgid "Replace"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:159
-#: gsub/widgets/find_replace_dialog.py:380
+#: gsub/widgets/find_replace_dialog.py:160
+#: gsub/widgets/find_replace_dialog.py:391
 msgid ""
 "Formatting tags are preserved. Replacement text uses the formatting at the "
 "match start."
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:232
+#: gsub/widgets/find_replace_dialog.py:242
 msgid "Select subtitles to search within selection"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:327
+#: gsub/widgets/find_replace_dialog.py:338
 #, python-brace-format
 msgid "Subtitle {number} · match {match}"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:331
+#: gsub/widgets/find_replace_dialog.py:342
 #, python-brace-format
 msgid "Subtitle {number} ({field}) · match {match}"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:348
+#: gsub/widgets/find_replace_dialog.py:359
 #, python-brace-format
 msgid ""
 "Before: {before}\n"
 "After: {after}"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:368
+#: gsub/widgets/find_replace_dialog.py:379
 #, python-brace-format
 msgid ""
 "Showing the first {limit} previews. Navigation and Replace All include every "
 "match. Formatting tags are preserved."
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:374
+#: gsub/widgets/find_replace_dialog.py:385
 #, python-brace-format
 msgid ""
 "Showing the first {limit} previews. Navigation and Replace All include every "
 "match."
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:385
+#: gsub/widgets/find_replace_dialog.py:396
 msgid "Searching raw subtitle text including ASS/SRT formatting tags."
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:389
+#: gsub/widgets/find_replace_dialog.py:400
 #, python-brace-format
 msgid "Searching subtitle {field} metadata."
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:405
+#: gsub/widgets/find_replace_dialog.py:416
 #, python-brace-format
 msgid "{current} of {count} matches"
 msgstr ""
 
-#: gsub/widgets/find_replace_dialog.py:466
+#: gsub/widgets/find_replace_dialog.py:477
 msgid "The replacement would not change the text."
 msgstr ""
 
-#: gsub/widgets/preferences_dialog.py:270 gsub/widgets/quality_panel.py:237
+#: gsub/widgets/preferences_dialog.py:25
+msgid "SubRip (.srt)"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:26
+msgid "Advanced SubStation Alpha (.ass)"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:27
+msgid "SubStation Alpha (.ssa)"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:28
+msgid "WebVTT (.vtt)"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:32
+msgid "Auto-detect"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:33
+msgid "UTF-8"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:34
+msgid "UTF-8 with BOM"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:35
+msgid "UTF-16 LE"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:36
+msgid "UTF-16 BE"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:37
+msgid "Windows-1252"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:38
+msgid "Windows-1256 (Arabic)"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:39
+msgid "Windows-1251 (Cyrillic)"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:40
+msgid "ISO-8859-1"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:41
+msgid "ISO-8859-6"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:42
+msgid "Shift-JIS"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:43
+msgid "GBK"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:44
+msgid "EUC-KR"
+msgstr ""
+
+#: gsub/widgets/preferences_dialog.py:272 gsub/widgets/quality_panel.py:238
 msgid "Maximum duration must be at least the minimum duration."
 msgstr ""
 
@@ -2656,190 +3055,345 @@ msgstr ""
 msgid "Small gaps"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:71
-msgid "Subtitle Quality Check"
-msgstr ""
-
-#: gsub/widgets/quality_panel.py:75
+#: gsub/widgets/quality_panel.py:76
 msgid "Close proofreading panel"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:91
+#: gsub/widgets/quality_panel.py:92
 msgid "Filter by issue type"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:100
+#: gsub/widgets/quality_panel.py:101
 msgid "Previous quality issue"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:102
+#: gsub/widgets/quality_panel.py:103
 msgid "Next quality issue"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:110
+#: gsub/widgets/quality_panel.py:111
 msgid "Ignore Issue"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:111
+#: gsub/widgets/quality_panel.py:112
 msgid ""
 "Ignore this exact warning while the document is open. Editing the cue shows "
 "it again."
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:112
+#: gsub/widgets/quality_panel.py:113
 msgid "Reset Ignored"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:122
+#: gsub/widgets/quality_panel.py:123
 msgid "Preview Fix"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:123
+#: gsub/widgets/quality_panel.py:124
 msgid "Preview an automatic fix for this issue"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:132 gsub/widgets/quality_panel.py:425
+#: gsub/widgets/quality_panel.py:133 gsub/widgets/quality_panel.py:428
 msgid "Fix Preview"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:135
+#: gsub/widgets/quality_panel.py:136
 msgid "Before"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:138
+#: gsub/widgets/quality_panel.py:139
 msgid "After"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:142
+#: gsub/widgets/quality_panel.py:143
 msgid "The fix can be undone."
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:150
+#: gsub/widgets/quality_panel.py:151
 msgid "Apply Fix"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:162
+#: gsub/widgets/quality_panel.py:163
 msgid "Quality Limits"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:163
+#: gsub/widgets/quality_panel.py:164
 msgid "Adjust suggestions for this project"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:167
+#: gsub/widgets/quality_panel.py:168
 msgid "Maximum characters per second"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:168
+#: gsub/widgets/quality_panel.py:169
 msgid "Maximum characters per line"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:169
+#: gsub/widgets/quality_panel.py:170
 msgid "Maximum lines per subtitle"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:170
+#: gsub/widgets/quality_panel.py:171
 msgid "Minimum duration (ms)"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:171
+#: gsub/widgets/quality_panel.py:172
 msgid "Maximum duration (ms)"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:172
+#: gsub/widgets/quality_panel.py:173
 msgid "Minimum gap (ms)"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:181
+#: gsub/widgets/quality_panel.py:182
 msgid "Check overlapping subtitles"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:264
+#: gsub/widgets/quality_panel.py:267
 msgid "The subtitle or quality limits changed. Preview the fix again."
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:268 gsub/widgets/quality_panel.py:307
-#: gsub/widgets/quality_panel.py:322
+#: gsub/widgets/quality_panel.py:271 gsub/widgets/quality_panel.py:310
+#: gsub/widgets/quality_panel.py:325
 #, python-format
 msgid "Subtitle %d"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:280
-#, python-format
-msgid "Show more (%d remaining)"
-msgstr ""
-
-#: gsub/widgets/quality_panel.py:351
+#: gsub/widgets/quality_panel.py:354
 #, python-brace-format
 msgid "{current} of {count} issues"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:354
+#: gsub/widgets/quality_panel.py:357
 msgid "No matching issues"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:354
+#: gsub/widgets/quality_panel.py:357
 msgid "All issues are ignored"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:356
+#: gsub/widgets/quality_panel.py:359
 msgid "No quality issues found"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:358
+#: gsub/widgets/quality_panel.py:361
 #, python-format
 msgid " · %d ignored"
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:398
+#: gsub/widgets/quality_panel.py:401
 msgid "The issue changed. Select a current issue before ignoring it."
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:416
+#: gsub/widgets/quality_panel.py:419
 msgid "The issue changed. Select a current issue before previewing a fix."
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:430
+#: gsub/widgets/quality_panel.py:433
 msgid ""
 "Only line breaks and spacing change. Formatting is preserved; the fix can be "
 "undone."
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:435
+#: gsub/widgets/quality_panel.py:438
 msgid "This automatic fix can be undone."
 msgstr ""
 
-#: gsub/widgets/quality_panel.py:454
+#: gsub/widgets/quality_panel.py:462
 msgid "The fix was not applied. Preview it again."
 msgstr ""
 
-#: gsub/widgets/tag_editor.py:339
-msgid "Remove tag"
+#: gsub/widgets/tag_editor.py:53
+msgid "Colour"
 msgstr ""
 
-#: gsub/widgets/tag_editor.py:478
+#: gsub/widgets/tag_editor.py:54
+msgid "Primary (1c)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:55
+msgid "Secondary (2c)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:56
+msgid "Outline (3c)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:57
+msgid "Shadow (4c)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:61
+msgid "Alpha"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:62
+msgid "Primary Alpha (1a)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:63
+msgid "Secondary Alpha (2a)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:64
+msgid "Outline Alpha (3a)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:65
+msgid "Shadow Alpha (4a)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:72 gsub/widgets/tag_editor.py:94
+msgid "Strikeout"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:77 gsub/widgets/tag_editor.py:96
+msgid "Size"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:78 gsub/widgets/tag_editor.py:115
+msgid "Blur"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:79 gsub/widgets/tag_editor.py:116
+msgid "Border Width"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:80 gsub/widgets/tag_editor.py:117
+msgid "Shadow Depth"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:81
+msgid "Letter Spacing"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:82
+msgid "Scale X"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:83
+msgid "Scale Y"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:84
+msgid "Rotation Z"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:85
+msgid "Rotation X"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:86
+msgid "Rotation Y"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:97
+msgid "Alignment (\\an)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:99
+msgid "Secondary Colour (\\2c)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:101
+msgid "Shadow Colour"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:102
+msgid "Alpha (\\alpha)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:103
+msgid "Primary Alpha (\\1a)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:104
+msgid "Secondary Alpha (\\2a)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:105
+msgid "Outline Alpha (\\3a)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:106
+msgid "Shadow Alpha (\\4a)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:107 gsub/widgets/tag_editor.py:509
 msgid "Position"
 msgstr ""
 
-#: gsub/widgets/tag_editor.py:568
+#: gsub/widgets/tag_editor.py:108
+msgid "Move (\\move)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:109
+msgid "Origin (\\org)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:110
+msgid "Scale X (\\fscx)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:111
+msgid "Scale Y (\\fscy)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:112
+msgid "Rotation Z (\\frz)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:113
+msgid "Rotation X (\\frx)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:114
+msgid "Rotation Y (\\fry)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:118
+msgid "Fade (\\fad)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:119
+msgid "Complex Fade (\\fade)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:120
+msgid "Clip (\\clip)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:121
+msgid "Inverse Clip (\\iclip)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:122
+msgid "Reset Style (\\r)"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:123
+msgid "Custom Tag…"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:366
+msgid "Remove tag"
+msgstr ""
+
+#: gsub/widgets/tag_editor.py:599
 msgid "Fade"
 msgstr ""
 
-#: gsub/widgets/tag_editor.py:611
+#: gsub/widgets/tag_editor.py:642
 msgid "Move"
 msgstr ""
 
-#: gsub/widgets/tag_editor.py:651
+#: gsub/widgets/tag_editor.py:682
 msgid "Tag"
 msgstr ""
 
-#: gsub/widgets/tag_editor.py:653
+#: gsub/widgets/tag_editor.py:685
 #, python-brace-format
 msgid "Must start with '\\', have balanced (), and no {}"
-msgstr ""
-
-#: gsub/widgets/timestamp_popover.py:40
-msgid "Go to Timestamp"
 msgstr ""
 
 #: gsub/widgets/timestamp_popover.py:43 gsub/widgets/timestamp_popover.py:50
@@ -2883,4 +3437,100 @@ msgstr ""
 
 #: gsub/widgets/timestamp_popover.py:199
 msgid "Could not seek to that timestamp. Try again when the video is ready."
+msgstr ""
+
+#: gsub/widgets/video_player.py:91 gsub/widgets/video_player.py:98
+#: gsub/widgets/video_player.py:106
+msgid "Failed to load or decode media"
+msgstr ""
+
+#: gsub/widgets/video_player.py:97
+#, python-format
+msgid "Media playback error (mpv error %d)"
+msgstr ""
+
+#: gsub/widgets/video_player.py:104
+#, python-format
+msgid "Media playback error: %s"
+msgstr ""
+
+#: gsub/widgets/video_player.py:643
+#, python-format
+msgid "Could not load video: %s"
+msgstr ""
+
+#: gsub/widgets/video_player.py:921
+#, python-format
+msgid "%s fps"
+msgstr ""
+
+#: gsub/widgets/video_player.py:935
+#, python-format
+msgid "Frame %d"
+msgstr ""
+
+#: gsub/widgets/video_player.py:1202
+msgid "Stop Loop"
+msgstr ""
+
+#: gsub/widgets/video_player.py:1202 gsub/widgets/video_player.py:2310
+msgid "Loop Cue"
+msgstr ""
+
+#: gsub/widgets/video_player.py:1977 gsub/widgets/video_player.py:1986
+msgid "Subtitle Size"
+msgstr ""
+
+#: gsub/widgets/video_player.py:1983
+msgid "Subtitle Size (+ / - / 0)"
+msgstr ""
+
+#: gsub/widgets/video_player.py:1997
+msgid "Default"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2002
+msgid "Reset to Default"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2016
+msgid "Video Player Unavailable"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2019
+msgid ""
+"libmpv is required for video playback. Please install the mpv library "
+"(libmpv)."
+msgstr ""
+
+#: gsub/widgets/video_player.py:2304
+msgid "Play Cue"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2306
+msgid "Play once with context (Ctrl+Alt+P)"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2312
+msgid "Loop / stop cue (Ctrl+Alt+L)"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2318
+msgid "Playback Speed"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2320
+msgid "1.00 is normal speed"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2330
+msgid "Lead-in (ms)"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2340
+msgid "Lead-out (ms)"
+msgstr ""
+
+#: gsub/widgets/video_player.py:2580
+msgid "Waveform unavailable"
 msgstr ""

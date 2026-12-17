@@ -100,10 +100,11 @@ def test_release_version_consistency():
     assert releases[0].attrib.get("version") == "0.9"
 
 
-def test_desktop_categories_include_utility_with_text_tools():
+def test_desktop_categories_have_single_main_category():
     cats = {c for c in _desktop_section()["Categories"].split(";") if c}
-    assert "TextTools" in cats
-    assert "Utility" in cats
+    assert {"GTK", "AudioVideo", "Video", "AudioVideoEditing"} <= cats
+    assert "Utility" not in cats
+    assert "TextTools" not in cats
 
 
 def test_readme_references_pyproject_toml_not_setup_py():
