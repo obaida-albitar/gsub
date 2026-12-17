@@ -124,3 +124,40 @@ def test_preferences_dialog_rejects_invalid_quality_durations(tmp_path):
         assert dlg.preferences.quality_settings.min_duration_ms == 1000
     finally:
         win.destroy()
+
+
+def test_preferences_dialog_page_titles_have_no_raw_amp_entity(tmp_path):
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    blp_path = Path(__file__).parent.parent / "data" / "blueprints" / "preferences-dialog.blp"
+    blp_text = blp_path.read_text(encoding="utf-8")
+    assert 'title: _("Editor & ASS");' in blp_text
+    assert 'title: _("Video & Timeline");' in blp_text
+    assert 'Editor &amp; ASS' not in blp_text
+    assert 'Video &amp; Timeline' not in blp_text
+
+    if shutil.which("blueprint-compiler"):
+        ui_out = tmp_path / "preferences-dialog.ui"
+        subprocess.run(
+            ["blueprint-compiler", "compile", "--output", str(ui_out), str(blp_path)],
+            check=True,
+        )
+        ui_text = ui_out.read_text(encoding="utf-8")
+        # Blueprint compiles plain "&" into XML "&amp;" once (not "&amp;amp;").
+        assert "Editor &amp;amp; ASS" not in ui_text
+        assert "Video &amp;amp; Timeline" not in ui_text
+        assert ">Editor &amp; ASS<" in ui_text
+        assert ">Video &amp; Timeline<" in ui_text
+
+
+def test_preferences_dialog_normalizes_shift_jis_encoding(tmp_path):
+    prefs = AppPreferences(default_encoding="shift-jis")
+    win, dlg = _make_dialog(tmp_path, prefs=prefs)
+    try:
+        assert dlg.get_preferences().default_encoding == "shift_jis"
+        selected = dlg.default_encoding_row.get_selected_item().get_string()
+        assert selected == "Shift-JIS"
+    finally:
+        win.destroy()

@@ -29,12 +29,15 @@ class _FakeWindow:
         self.opened_files = []
         self.opened_videos = []
         self.opened_batches = []
+        self.allow_open = True
 
     def present(self):
         self.presented += 1
 
-    def open_file(self, gfile):
+    def open_file(self, gfile, on_opened=None):
         self.opened_files.append(gfile)
+        if self.allow_open and callable(on_opened):
+            on_opened()
 
     def open_video(self, gfile):
         self.opened_videos.append(gfile)
@@ -59,9 +62,11 @@ class _FakeFile:
         self.content_type = content_type
         self.fail_query = fail_query
         self.name = name
+        self.query_count = 0
 
     def query_info(self, attributes, flags, cancellable):
         assert attributes == "standard::content-type"
+        self.query_count += 1
         if self.fail_query:
             raise RuntimeError("query failed")
         return _FakeFileInfo(self.content_type)
@@ -181,4 +186,23 @@ class TestOpenDispatch:
         app.do_open([], 0, "")
         assert app.window is not None
         assert app.window.opened_files == []
+        assert app.window.opened_videos == []
+
+    def test_files_are_partitioned_in_single_pass(self, app):
+        app.do_activate()
+        f1 = _FakeFile("text/plain", name="a.srt")
+        f2 = _FakeFile("video/mp4", name="b.mkv")
+        app.do_open([f1, f2], 2, "")
+        assert f1.query_count == 1
+        assert f2.query_count == 1
+
+    def test_paired_video_not_opened_when_subtitle_open_cancelled(self, app):
+        app.do_activate()
+        app.window.allow_open = False
+        sub = _FakeFile("text/plain", name="a.srt")
+        vid = _FakeFile("video/mp4", name="b.mkv")
+
+        app.do_open([sub, vid], 2, "")
+
+        assert app.window.opened_files == [sub]
         assert app.window.opened_videos == []

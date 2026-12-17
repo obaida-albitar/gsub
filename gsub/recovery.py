@@ -4,6 +4,7 @@ Recovery uses the model rather than subtitle serialization: serialization can
 round ASS timings and omit editor metadata, which must survive a crash.
 """
 
+import codecs
 from dataclasses import dataclass, fields
 import gc
 import hashlib
@@ -30,13 +31,50 @@ def _content_digest(content: str) -> bytes:
     return hasher.digest()
 
 
-def atomic_write_text(path, content: str) -> None:
-    """Replace a local file only after a complete UTF-8 write has succeeded.
+_BOM_BY_ENCODING = {
+    "utf-8-sig": codecs.BOM_UTF8,
+    "utf8-sig": codecs.BOM_UTF8,
+    "utf-16-le": codecs.BOM_UTF16_LE,
+    "utf16-le": codecs.BOM_UTF16_LE,
+    "utf16le": codecs.BOM_UTF16_LE,
+    "utf-16-be": codecs.BOM_UTF16_BE,
+    "utf16-be": codecs.BOM_UTF16_BE,
+    "utf16be": codecs.BOM_UTF16_BE,
+    "utf-32-le": codecs.BOM_UTF32_LE,
+    "utf32-le": codecs.BOM_UTF32_LE,
+    "utf32le": codecs.BOM_UTF32_LE,
+    "utf-32-be": codecs.BOM_UTF32_BE,
+    "utf32-be": codecs.BOM_UTF32_BE,
+    "utf32be": codecs.BOM_UTF32_BE,
+}
+
+
+def encode_subtitle_bytes(content: str, encoding: str = "utf-8") -> bytes:
+    """Encode ``content`` with ``encoding``, ensuring BOMs for UTF-8-SIG/UTF-16/UTF-32."""
+    raw_encoding = (encoding or "utf-8").strip()
+    norm = raw_encoding.lower().replace("_", "-")
+    if norm in ("", "auto", "utf-8", "utf8"):
+        return content.encode("utf-8")
+    if norm in ("utf-8-sig", "utf8-sig"):
+        data = content.encode("utf-8")
+        if not data.startswith(codecs.BOM_UTF8):
+            data = codecs.BOM_UTF8 + data
+        return data
+    data = content.encode(raw_encoding)
+    bom = _BOM_BY_ENCODING.get(norm)
+    if bom is not None and not data.startswith(bom):
+        data = bom + data
+    return data
+
+
+def atomic_write_text(path, content: str, encoding: str = "utf-8") -> None:
+    """Replace a local file only after a complete encoded write has succeeded.
 
     Follow symlinks as ordinary ``open(path, 'w')`` does, preserving the link
     itself. Existing permissions are kept; new files are private by default.
     A failed write/replace leaves the original file and no temporary file.
     """
+    data = encode_subtitle_bytes(content, encoding)
     target = Path(os.path.realpath(os.fspath(path)))
     try:
         mode = stat.S_IMODE(target.stat().st_mode)
@@ -45,10 +83,10 @@ def atomic_write_text(path, content: str) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp",
                                               dir=target.parent)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+        with os.fdopen(descriptor, "wb") as stream:
             if mode is not None:
                 os.fchmod(stream.fileno(), mode)
-            stream.write(content)
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, target)

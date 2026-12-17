@@ -174,7 +174,7 @@ subtitles rendered over the video by libmpv, and the editing panel below:
 
 ### Python packages
 
-Installed automatically from `setup.py`/`requirements-dev.txt`:
+Installed automatically from `pyproject.toml`/`requirements-dev.txt`:
 
 - `PyGObject` >= 3.42
 - `pycairo` >= 1.20

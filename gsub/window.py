@@ -14,14 +14,11 @@ gi.require_version('Adw', '1')
 gi.require_version('PangoCairo', '1.0')
 
 from gi.repository import Gtk, Adw, Gio, GLib, Gdk, PangoCairo
-import codecs
 import copy
 import html
 import json
 import os
-from pathlib import Path
 import re
-import stat
 import tempfile
 import threading
 
@@ -61,7 +58,7 @@ from gsub.preferences import (
     merge_player_conf,
     save_preferences,
 )
-from gsub.resources import get_translator, template_resource_path
+from gsub.resources import get_ngettext, get_translator, template_resource_path
 from gsub.search import (
     SearchOptions,
     build_replace_command,
@@ -110,11 +107,12 @@ from gsub.parsers.ass_validator import (
 )
 from gsub.font_coverage import collect_glyph_coverage_issues
 from gsub.widgets.compatibility_panel import CompatibilityPanel
-from gsub.recovery import atomic_write_text
+from gsub.recovery import atomic_write_text, encode_subtitle_bytes
 from gsub.save_workflow import SaveWorkflowMixin
 from gsub.timing_actions import TimingActionsMixin
 
 _ = get_translator()
+ngettext = get_ngettext()
 
 
 def _reset_coalesce(command_manager) -> None:
@@ -181,58 +179,6 @@ _BATCH_SEARCH_FIELDS: tuple[tuple[str, str], ...] = (
 )
 
 
-_BOM_BY_ENCODING = {
-    "utf-16-le": codecs.BOM_UTF16_LE,
-    "utf16-le": codecs.BOM_UTF16_LE,
-    "utf16le": codecs.BOM_UTF16_LE,
-    "utf-16-be": codecs.BOM_UTF16_BE,
-    "utf16-be": codecs.BOM_UTF16_BE,
-    "utf16be": codecs.BOM_UTF16_BE,
-    "utf-32-le": codecs.BOM_UTF32_LE,
-    "utf32-le": codecs.BOM_UTF32_LE,
-    "utf32le": codecs.BOM_UTF32_LE,
-    "utf-32-be": codecs.BOM_UTF32_BE,
-    "utf32-be": codecs.BOM_UTF32_BE,
-    "utf32be": codecs.BOM_UTF32_BE,
-}
-
-
-def _encode_subtitle_bytes(content: str, encoding: str) -> bytes:
-    """Encode ``content`` with ``encoding``, prepending a UTF-16/UTF-32 BOM when needed."""
-    data = content.encode(encoding)
-    norm = encoding.strip().lower().replace("_", "-")
-    bom = _BOM_BY_ENCODING.get(norm)
-    if bom is not None and not data.startswith(bom):
-        data = bom + data
-    return data
-
-
-def _atomic_write_encoded(path: str, content: str, encoding: str) -> None:
-    """Atomically write ``content`` encoded with ``encoding``."""
-    data = _encode_subtitle_bytes(content, encoding)
-    target = Path(os.path.realpath(os.fspath(path)))
-    try:
-        mode = stat.S_IMODE(target.stat().st_mode)
-    except FileNotFoundError:
-        mode = None
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
-    )
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            if mode is not None:
-                os.fchmod(stream.fileno(), mode)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-
-
 class _EncodingPickerDialog(Adw.Dialog):
     """Modal picker for choosing a text encoding when reopening or exporting."""
 
@@ -255,6 +201,12 @@ class _EncodingPickerDialog(Adw.Dialog):
             for code, label in ENCODING_CHOICES
             if include_auto or code != "auto"
         ]
+        codes = [code.lower().replace("_", "-") for code, _label in self._choices]
+        raw_current = (current_encoding or "utf-8").strip()
+        norm = raw_current.lower().replace("_", "-")
+        if norm and norm not in codes and (include_auto or norm != "auto"):
+            self._choices.append((raw_current, raw_current))
+            codes.append(norm)
         self.set_title(title)
         self.set_content_width(440)
         self.set_content_height(320)
@@ -271,13 +223,14 @@ class _EncodingPickerDialog(Adw.Dialog):
         toolbar.add_top_bar(header)
 
         page = Adw.PreferencesPage()
-        group = Adw.PreferencesGroup(title=title, description=subtitle)
+        group = Adw.PreferencesGroup(
+            title=GLib.markup_escape_text(title),
+            description=GLib.markup_escape_text(subtitle),
+        )
         self.encoding_row = Adw.ComboRow(
             title=_("Character Encoding"),
             model=Gtk.StringList.new([_(label) for _code, label in self._choices]),
         )
-        codes = [code.lower() for code, _label in self._choices]
-        norm = (current_encoding or "utf-8").strip().lower().replace("_", "-")
         idx = codes.index(norm) if norm in codes else 0
         self.encoding_row.set_selected(idx)
         group.add(self.encoding_row)
@@ -536,8 +489,6 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._raw_file_bytes = None
         self._quality_dialog = None
         self._replace_dialog = None
-        self._batch_replace_dialog = None
-        self._preferences_dialog = None
         self.current_file = None
         self.current_video_file = None
         self.video_visible = False
@@ -550,7 +501,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         # Load saved config & unified preferences
         config = self._load_config()
-        self._preferences = load_preferences(self._get_config_dir())
+        config_dir = self._get_config_dir()
+        self._preferences = merge_player_conf(load_preferences(config_dir), config_dir)
         self.last_directory = config.get("last_directory")
         self._list_pane_position = config.get("list_pane_position", 440)
 
@@ -1262,7 +1214,10 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _update_title(self):
         """Update window title based on current file."""
-        if self.current_file:
+        if self.current_view == "home":
+            self.title_widget.set_title("Gsub")
+            self.title_widget.set_subtitle("")
+        elif self.current_file:
             filename = os.path.basename(self.current_file)
             self.title_widget.set_title(filename)
             if self.document and self.document.modified:
@@ -1346,7 +1301,10 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._schedule_compat_refresh(delay_ms=400)
         else:
             self._refresh_compat()
-        if self._quality_dialog is not None:
+        if (
+            self._quality_dialog is not None
+            and self.review_stack.get_visible_child_name() == "quality"
+        ):
             self._quality_dialog.refresh()
         if self._replace_dialog is not None:
             self._replace_dialog.refresh(navigate=False)
@@ -1376,8 +1334,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         player_ready = bool(getattr(self, "video_player", None))
 
         for name in ("convert-to-srt", "convert-to-ass", "convert-to-vtt",
-                     "add-entry", "find", "quality-check", "export-encoding",
-                     "scale-timing"):
+                     "add-entry", "find", "quality-check", "export-encoding"):
             action = self._actions.get(name)
             if action is not None:
                 action.set_enabled(editor_doc)
@@ -1387,7 +1344,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if action is not None:
                 action.set_enabled(editor_doc and bool(self.current_file))
 
-        for name in ("time-shift",
+        batch_add_action = self._actions.get("batch-add-files")
+        if batch_add_action is not None:
+            batch_add_action.set_enabled(in_batch)
+
+        for name in ("time-shift", "scale-timing",
                      "transform-case-upper", "transform-case-lower",
                      "transform-case-title", "transform-case-sentence",
                      "strip-tags", "strip-sdh"):
@@ -1448,7 +1409,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if in_editor:
                 replace_action.set_enabled(has_doc)
             elif in_batch:
-                replace_action.set_enabled(bool(self.batch_file_list.get_all_files()))
+                replace_action.set_enabled(bool(self.batch_file_list.get_selected_files()))
             else:
                 replace_action.set_enabled(False)
 
@@ -1548,13 +1509,33 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             return {}
 
     def _save_config(self, config: dict):
-        """Save the full config to the config file."""
-        config_file = os.path.join(self._get_config_dir(), "config.json")
+        """Atomically save the full config to the config file."""
+        config_dir = self._get_config_dir()
+        config_file = os.path.join(config_dir, "config.json")
+        tmp_path = None
         try:
-            with open(config_file, 'w') as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=config_dir,
+                prefix=".config.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp_path = f.name
                 json.dump(config, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, config_file)
+            tmp_path = None
         except Exception as e:
             logger.warning(f"Failed to save config: {e}")
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def _save_last_directory(self, directory: str):
         """Save the last opened directory to config file."""
@@ -1632,7 +1613,6 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Return to the home screen."""
         self.current_view = "home"
         self.content_stack.set_visible_child_name("home")
-        self._refresh_recent_files()
         self._update_compat_button()
         self._update_header_bar()
         self._update_bottom_bar()
@@ -1724,7 +1704,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                     kind = entry.get("kind", "subtitle")
                     if not path:
                         continue
-                    item = Gio.MenuItem.new(os.path.basename(path), None)
+                    label = os.path.basename(path).replace("_", "__")
+                    item = Gio.MenuItem.new(label, None)
                     item.set_action_and_target_value(
                         "win.open-recent",
                         GLib.Variant.new_string(f"{kind}\n{path}"),
@@ -1769,14 +1750,19 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
     def _on_home_files_drop(self, target, value, x, y):
         """Route files dropped on Home screen into editor or batch mode."""
         files = value.get_files() if value is not None else []
-        videos = [f for f in files if self._is_video_file(f)]
-        subtitles = [f for f in files if not self._is_video_file(f)]
+        videos, subtitles = self._partition_files(files)
         if len(subtitles) > 1 and not videos:
             self.open_batch_files(subtitles)
             return True
-        if subtitles:
+        if subtitles and videos:
+            video = videos[0]
+            self.open_file(
+                subtitles[0],
+                on_opened=lambda: self.open_video(video),
+            )
+        elif subtitles:
             self.open_file(subtitles[0])
-        if videos:
+        elif videos:
             self.open_video(videos[0])
         return True
 
@@ -1831,8 +1817,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.compat_badge.set_visible(n > 0)
         self.compat_btn.set_sensitive(self.document is not None)
         self.compat_btn.set_tooltip_text(
-            _("Compatibility Checker (%(count)d issue%(plural)s)")
-            % {"count": n, "plural": "s" if n != 1 else ""}
+            ngettext(
+                "Compatibility Checker (%d issue)",
+                "Compatibility Checker (%d issues)",
+                n,
+            ) % n
         )
 
     def _update_header_bar(self):
@@ -1870,9 +1859,15 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         self._update_file_label()
 
-    def open_file(self, gfile: Gio.File):
+    def open_file(self, gfile: Gio.File, on_opened=None):
         """Open a subtitle after protecting the current document's edits."""
-        return self._request_document_replacement(lambda: self._open_file_now(gfile))
+        def _load():
+            ok = self._open_file_now(gfile)
+            if ok and callable(on_opened):
+                on_opened()
+            return ok
+
+        return self._request_document_replacement(_load)
 
     def _decode_raw_bytes(
         self, raw_bytes: bytes, encoding: str | None = None
@@ -1895,10 +1890,16 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         gfile: Gio.File,
         encoding: str | None = None,
         record_recent: bool = True,
+        update_last_dir: bool = True,
     ):
         """Load a file after its unsaved-changes decision has completed."""
         self.editor_panel.flush_pending_changes()
         try:
+            file_path = gfile.get_path() if gfile is not None else None
+            if not file_path:
+                self._show_error(_("Cannot open file: no local file path"))
+                return False
+
             success, contents, _etag = gfile.load_contents(None)
             if not success:
                 self._show_error(_("Failed to load file"))
@@ -1906,7 +1907,6 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
             raw_bytes = bytes(contents)
             used_encoding, content = self._decode_raw_bytes(raw_bytes, encoding=encoding)
-            file_path = gfile.get_path()
 
             # Detect format by extension
             ext = os.path.splitext(file_path)[1].lower()
@@ -1946,7 +1946,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if self.video_player:
                 self.video_player.set_document(self.document)
 
-            self._save_last_directory(os.path.dirname(file_path))
+            if update_last_dir:
+                self._save_last_directory(os.path.dirname(file_path))
             if record_recent:
                 self._record_recent_file(file_path, "subtitle")
             if parse_warnings:
@@ -1992,12 +1993,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 encoding or getattr(document, "encoding", None) or "utf-8"
             ).strip()
             norm_enc = target_encoding.lower().replace("_", "-")
-            if norm_enc in ("utf-8", "utf8", "auto", ""):
-                atomic_write_text(file_path, content)
-                used_enc = "utf-8"
-            else:
-                _atomic_write_encoded(file_path, content, target_encoding)
-                used_enc = target_encoding
+            used_enc = "utf-8" if norm_enc in ("utf-8", "utf8", "auto", "") else target_encoding
+            atomic_write_text(file_path, content, used_enc)
 
             if document is not self.document:
                 self._close_document_dialogs()
@@ -2020,11 +2017,12 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self.document.encoding = used_enc
             self.current_file = file_path
             try:
-                self._raw_file_bytes = _encode_subtitle_bytes(content, used_enc)
+                self._raw_file_bytes = encode_subtitle_bytes(content, used_enc)
             except LookupError:
                 self._raw_file_bytes = content.encode("utf-8", errors="replace")
             self._hide_banner()
             self._update_title()
+            self._update_document_actions()
             self._save_last_directory(os.path.dirname(file_path))
             self._record_recent_file(file_path, "subtitle")
             self._show_toast(_("Saved %s") % os.path.basename(file_path))
@@ -2119,11 +2117,17 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Re-decode the current subtitle file with a chosen encoding."""
         if self.document is None or not self.current_file:
             return
-        self._request_document_replacement(self._show_reopen_encoding_dialog)
+        self._show_reopen_encoding_dialog()
 
     def _show_reopen_encoding_dialog(self):
         if self.document is None or not self.current_file:
             return
+
+        def on_confirm(code: str):
+            self._request_document_replacement(
+                lambda: self._reopen_with_encoding(code)
+            )
+
         dialog = _EncodingPickerDialog(
             self,
             title=_("Reopen with Encoding"),
@@ -2132,20 +2136,22 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             confirm_label=_("Reopen"),
             include_auto=True,
             current_encoding=getattr(self.document, "encoding", "utf-8"),
-            on_confirm=self._reopen_with_encoding,
+            on_confirm=on_confirm,
         )
         dialog.present(self)
 
     def _reopen_with_encoding(self, encoding: str) -> bool:
-        """Re-decode cached bytes (or disk file) using ``encoding``."""
+        """Re-decode disk file (falling back to cached bytes) using ``encoding``."""
         if not self.current_file:
             return False
-        raw = self._raw_file_bytes
-        if raw is None:
-            try:
-                with open(self.current_file, "rb") as stream:
-                    raw = stream.read()
-            except OSError as exc:
+        raw = None
+        try:
+            with open(self.current_file, "rb") as stream:
+                raw = stream.read()
+        except OSError as exc:
+            if self._raw_file_bytes is not None:
+                raw = self._raw_file_bytes
+            else:
                 self._show_error(_("Error reopening file: %s") % str(exc))
                 return False
         try:
@@ -2188,7 +2194,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._update_status()
         self._update_format_actions()
         self._update_document_actions()
-        self._refresh_compat()
+        self._refresh_compat_for_load(notify=False)
         self._mark_recovery_dirty()
         self._snapshot_recovery()
         if parse_warnings:
@@ -2551,11 +2557,13 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             settings = self._preferences.quality_settings
 
             def save_settings(updated):
+                config_dir = self._get_config_dir()
                 config = self._load_config()
                 config["quality_settings"] = updated.to_dict()
                 self._save_config(config)
+                self._preferences = merge_player_conf(self._preferences, config_dir)
                 self._preferences.quality_settings = updated
-                save_preferences(self._preferences, self._get_config_dir())
+                save_preferences(self._preferences, config_dir)
                 if hasattr(self.editor_panel, "set_quality_settings"):
                     self.editor_panel.set_quality_settings(
                         updated,
@@ -2628,7 +2636,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 on_match_highlight=self._on_find_match_highlight,
             )
             self._replace_dialog.connect("closed", self._on_find_replace_closed)
-        self._replace_dialog.present()
+            self._replace_dialog.present()
+        elif self._replace_dialog.get_parent() is None:
+            self._replace_dialog.present()
+        else:
+            self._replace_dialog.search_entry.grab_focus()
 
     def _on_batch_find_replace(self):
         items = self.batch_file_list.get_selected_files()
@@ -2838,7 +2850,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             return
         self.editor_panel.flush_pending_changes()
         dialog = TimeShiftDialog(self)
-        dialog.present()
+        dialog.present(self)
 
     def _on_scale_timing(self, _action, _param):
         """Show framerate conversion / timing stretch dialog."""
@@ -2867,15 +2879,16 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._show_toast(_("No overlapping subtitles found"))
 
     def _on_enforce_min_gap(self, _action, _param):
-        """Ensure at least an 80 ms gap between sequential entries."""
+        """Ensure at least the configured minimum gap between sequential entries."""
         if not self.document or len(self.document.entries) < 2:
             return
         self.editor_panel.flush_pending_changes()
         step_ms = step_ms_for_format(self.document.format)
         is_ass = self.document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+        min_gap_ms = self._preferences.quality_settings.min_gap_ms
         new_times = enforce_min_gap(
             self.document.entries,
-            min_gap_ms=80,
+            min_gap_ms=min_gap_ms,
             step_ms=step_ms,
             same_style_layer_only=True,
             is_ass=is_ass,
@@ -2923,7 +2936,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         self.editor_panel.flush_pending_changes()
         dialog = ASSInfoDialog(self)
-        dialog.present()
+        dialog.present(self)
 
     def _on_ass_styles(self, action, param):
         """Show ASS/SSA styles dialog."""
@@ -2935,7 +2948,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         self.editor_panel.flush_pending_changes()
         dialog = ASSStylesDialog(self)
-        dialog.present()
+        dialog.present(self)
 
     def _on_bulk_apply_style(self, action, param):
         """Bulk apply a style to multiple subtitles (ASS/SSA)."""
@@ -2949,7 +2962,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         self.editor_panel.flush_pending_changes()
         dialog = BulkApplyStyleDialog(self)
-        dialog.present()
+        dialog.present(self)
 
     def _on_batch_style_props(self, action, param):
         """Batch-edit style definitions: font, colours, layout (ASS/SSA)."""
@@ -2963,7 +2976,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         self.editor_panel.flush_pending_changes()
         dialog = BatchStylePropsDialog(self)
-        dialog.present()
+        dialog.present(self)
     
     def _on_sort_by_time(self, action, param):
         """Sort subtitles by start time."""
@@ -3221,6 +3234,10 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                     content, ext, encoding=used_encoding
                 )
                 if doc is None:
+                    self._show_toast(
+                        _("Skipped %s: unsupported file format")
+                        % os.path.basename(file_path)
+                    )
                     continue
 
                 doc.file_path = file_path
@@ -3288,7 +3305,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             clamped_warnings=clamped_warnings,
         )
         confirm.connect('closed', lambda d: self._on_batch_confirm_closed(d, selected))
-        confirm.present()
+        confirm.present(self)
 
     def _on_batch_confirm_closed(self, dialog, selected_files):
         """Handle batch confirmation dialog close."""
@@ -3353,7 +3370,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         for item, content in plan:
             dest_path = target_paths[id(item)]
             try:
-                atomic_write_text(dest_path, content)
+                item_encoding = getattr(item.document, "encoding", None) or "utf-8"
+                atomic_write_text(dest_path, content, item_encoding)
                 item.document.modified = False
                 item.modified = False
                 item.file_path = dest_path
@@ -3390,6 +3408,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 return
 
             output_dir = folder.get_path()
+            if not output_dir:
+                self._show_error(_("Cannot save to folder: no local file path"))
+                return
 
             # Let the user pick a naming pattern before anything is written.
             rename = BatchRenameDialog(
@@ -3775,17 +3796,34 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if self.video_player:
             self.video_player.queue_subtitle_redraw()
 
-    def _on_multi_metadata_changed(self, _widget, positions, layer: int, actor: str, effect: str):
+    def _on_multi_metadata_changed(
+        self,
+        _widget,
+        positions,
+        layer: int | None,
+        actor: str | None,
+        effect: str | None,
+    ):
         """Handle bulk layer/actor/effect changes across multiple selected entries."""
         if not self.document or not positions:
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             return
+        if layer is None and actor is None and effect is None:
+            return
         valid_positions = [p for p in positions if 0 <= p < len(self.document.entries)]
-        cmds = [
-            EditEntryMetadataCommand(self.document, p, layer=layer, actor=actor, effect=effect)
-            for p in valid_positions
-        ]
+        cmds = []
+        for p in valid_positions:
+            entry = self.document.entries[p]
+            cmds.append(
+                EditEntryMetadataCommand(
+                    self.document,
+                    p,
+                    layer=entry.layer if layer is None else layer,
+                    actor=entry.actor if actor is None else actor,
+                    effect=entry.effect if effect is None else effect,
+                )
+            )
         if not cmds:
             return
         _reset_coalesce(self.command_manager)
@@ -3798,17 +3836,34 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if self.video_player:
             self.video_player.queue_subtitle_redraw()
 
-    def _on_multi_position_changed(self, _widget, positions, margin_l: int, margin_r: int, margin_v: int):
+    def _on_multi_position_changed(
+        self,
+        _widget,
+        positions,
+        margin_l: int | None,
+        margin_r: int | None,
+        margin_v: int | None,
+    ):
         """Handle bulk margin changes across multiple selected entries."""
         if not self.document or not positions:
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             return
+        if margin_l is None and margin_r is None and margin_v is None:
+            return
         valid_positions = [p for p in positions if 0 <= p < len(self.document.entries)]
-        cmds = [
-            EditMarginsCommand(self.document, p, margin_l, margin_r, margin_v)
-            for p in valid_positions
-        ]
+        cmds = []
+        for p in valid_positions:
+            entry = self.document.entries[p]
+            cmds.append(
+                EditMarginsCommand(
+                    self.document,
+                    p,
+                    entry.margin_l if margin_l is None else margin_l,
+                    entry.margin_r if margin_r is None else margin_r,
+                    entry.margin_v if margin_v is None else margin_v,
+                )
+            )
         if not cmds:
             return
         _reset_coalesce(self.command_manager)
@@ -4032,41 +4087,64 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         elif kind == "spacing":
             style_name = fix.get("style")
-            if not style_name:
-                self._show_toast(_("Could not determine the style for this fix."))
+            if style_name:
+                new_styles = [copy.deepcopy(s) for s in self.document.styles]
+                style_changed = False
+                for s in new_styles:
+                    if s.name == style_name and s.spacing != 0.0:
+                        s.spacing = 0.0
+                        style_changed = True
+                if style_changed:
+                    cmds.append(ReplaceASSHeaderCommand(
+                        self.document,
+                        metadata=self.document.metadata,
+                        aegisub_project_garbage=getattr(
+                            self.document, 'aegisub_project_garbage', {}),
+                        styles=new_styles,
+                    ))
+                # Also strip any per-entry \fsp overrides that break joining.
+                for pos, entry in enumerate(self.document.entries):
+                    if entry.style == style_name and "\\fsp" in entry.text.lower():
+                        new_text = strip_fsp(entry.text)
+                        if new_text != entry.text:
+                            cmds.append(EditTextCommand(
+                                self.document, pos, new_text))
+            else:
+                target_idx = (
+                    issue.entry_index
+                    if issue.entry_index is not None
+                    else fix.get("entry_index")
+                )
+                if target_idx is None:
+                    self._show_toast(_("Could not determine the style for this fix."))
+                    return
+                for pos, entry in enumerate(self.document.entries):
+                    if entry.index == target_idx and "\\fsp" in entry.text.lower():
+                        new_text = strip_fsp(entry.text)
+                        if new_text != entry.text:
+                            cmds.append(EditTextCommand(
+                                self.document, pos, new_text))
+                        break
+            if not cmds:
+                self._show_toast(_("Nothing to fix"))
                 return
-            new_styles = [copy.deepcopy(s) for s in self.document.styles]
-            for s in new_styles:
-                if s.name == style_name:
-                    s.spacing = 0.0
-            cmds.append(ReplaceASSHeaderCommand(
-                self.document,
-                metadata=self.document.metadata,
-                aegisub_project_garbage=getattr(
-                    self.document, 'aegisub_project_garbage', {}),
-                styles=new_styles,
-            ))
-            # Also strip any per-entry \fsp overrides that break joining.
-            for entry in self.document.entries:
-                if entry.style == style_name and "\\fsp" in entry.text:
-                    new_text = strip_fsp(entry.text)
-                    if new_text != entry.text:
-                        pos = entry.index - 1
-                        cmds.append(EditTextCommand(
-                            self.document, pos, new_text))
             self._show_toast(_("Fixed: spacing set to 0"))
 
         elif kind == "blur":
-            entry = next((e for e in self.document.entries
-                          if e.index == fix.get("entry_index")), None)
-            if entry is None:
+            found = next(
+                ((pos, e) for pos, e in enumerate(self.document.entries)
+                 if e.index == fix.get("entry_index")),
+                None,
+            )
+            if found is None:
                 self._show_toast(_("Could not find the subtitle for this fix."))
                 return
+            pos, entry = found
             new_text = clamp_blur(entry.text)
             if new_text == entry.text:
                 self._show_toast(_("Nothing to fix"))
                 return
-            cmds.append(EditTextCommand(self.document, entry.index - 1, new_text))
+            cmds.append(EditTextCommand(self.document, pos, new_text))
             self._show_toast(_("Fixed: \\blur clamped"))
 
         else:
@@ -4080,6 +4158,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             cmds, _("Fix compatibility issue"))
         self.command_manager.execute(command)
         self.document.modified = True
+        self.subtitle_list.refresh(preserve_selection=True)
+        self._update_editor_after_change()
         self._update_title()
         self._document_mutated()
         self._refresh_video_preview()
@@ -4118,16 +4198,29 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                             styles_dirty = True
             elif kind == "spacing":
                 style_name = fix.get("style")
-                if not style_name:
-                    continue
-                for s in new_styles:
-                    if s.name == style_name and s.spacing != 0.0:
-                        s.spacing = 0.0
-                        styles_dirty = True
-                for idx, entry in enumerate(self.document.entries):
-                    if entry.style == style_name:
+                if style_name:
+                    for s in new_styles:
+                        if s.name == style_name and s.spacing != 0.0:
+                            s.spacing = 0.0
+                            styles_dirty = True
+                    for idx, entry in enumerate(self.document.entries):
+                        if entry.style == style_name:
+                            current_text = text_updates.get(idx, entry.text)
+                            if "\\fsp" in current_text.lower():
+                                cleaned = strip_fsp(current_text)
+                                if cleaned != current_text:
+                                    text_updates[idx] = cleaned
+                else:
+                    target_idx = (
+                        issue.entry_index
+                        if issue.entry_index is not None
+                        else fix.get("entry_index")
+                    )
+                    found = entry_by_index.get(target_idx)
+                    if found is not None:
+                        idx, entry = found
                         current_text = text_updates.get(idx, entry.text)
-                        if "\\fsp" in current_text:
+                        if "\\fsp" in current_text.lower():
                             cleaned = strip_fsp(current_text)
                             if cleaned != current_text:
                                 text_updates[idx] = cleaned
@@ -4252,6 +4345,17 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         except Exception:
             return False
 
+    def _partition_files(self, files):
+        """Split Gio.Files into (videos, others) in a single pass."""
+        videos = []
+        others = []
+        for gfile in files:
+            if self._is_video_file(gfile):
+                videos.append(gfile)
+            else:
+                others.append(gfile)
+        return videos, others
+
     def _attach_file_drop_target(self, widget, callback):
         """Let ``widget`` accept files dragged in from a file manager."""
         target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
@@ -4262,24 +4366,26 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Open dragged files in the editor: the first subtitle becomes the
         document, the first video loads into the player."""
         files = value.get_files() if value is not None else []
-        videos = [f for f in files if self._is_video_file(f)]
-        others = [f for f in files if not self._is_video_file(f)]
+        videos, others = self._partition_files(files)
+
+        def _open_videos():
+            if videos:
+                self.open_video(videos[0])
+                if len(videos) > 1:
+                    self._show_toast(_("Only the first video was opened"))
 
         if others:
-            self.open_file(others[0])
+            self.open_file(others[0], on_opened=_open_videos if videos else None)
             if len(others) > 1:
                 self._show_toast(_("Only the first subtitle was opened"))
-        if videos:
-            self.open_video(videos[0])
-            if len(videos) > 1:
-                self._show_toast(_("Only the first video was opened"))
+        elif videos:
+            _open_videos()
         return True
 
     def _on_batch_files_drop(self, target, value, x, y):
         """Add dragged subtitle files to the batch list."""
         files = value.get_files() if value is not None else []
-        videos = [f for f in files if self._is_video_file(f)]
-        subtitles = [f for f in files if not self._is_video_file(f)]
+        videos, subtitles = self._partition_files(files)
 
         if videos:
             self._show_toast(_("Videos cannot be added in batch mode"))
@@ -4346,7 +4452,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self.video_player.current_subtitle_track
         )
         track_dialog.connect("tracks-selected", self._on_tracks_selected)
-        track_dialog.present()
+        track_dialog.present(self)
     
     def _on_toggle_video(self, action, param):
         """Toggle video player visibility."""
@@ -4523,9 +4629,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 insert_pos = i
                 break
 
+        is_ass = self.document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
         default_style = (
-            self.document.styles[0].name
-            if self.document.styles else "Default"
+            (self.document.styles[0].name if self.document.styles else "Default")
+            if is_ass
+            else None
         )
         entry = SubtitleEntry(
             index=insert_pos + 1,
@@ -4674,6 +4782,12 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         # Show progress toast
         self._show_toast(_("Extracting '%s'…") % track_name)
 
+        def _cleanup_temp():
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
         # Extract subtitle
         def on_extract_complete(success, error_msg, format_=None):
             if success:
@@ -4687,31 +4801,36 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                         logger.info(f"Warning: Failed to clean HTML: {e}")
 
                 def load_extracted():
-                    if not self._open_file_now(Gio.File.new_for_path(temp_path)):
-                        return False
-                    self.video_player.set_subtitle_track(-1)
-                    # Extraction is a new unsaved document, not a saved file
-                    # in /tmp. Save must ask for a durable destination.
-                    self.current_file = self.document.file_path = None
-                    self.document.modified = True
-                    self._update_title()
-                    self._mark_recovery_dirty()
-                    self._snapshot_recovery()
-                    self._show_toast(_("Loaded extracted subtitles: %s") % track_name)
                     try:
-                        os.remove(temp_path)
-                    except OSError:
-                        pass
-                    return True
+                        if not self._open_file_now(
+                            Gio.File.new_for_path(temp_path),
+                            record_recent=False,
+                            update_last_dir=False,
+                        ):
+                            return False
+                        self.video_player.set_subtitle_track(-1)
+                        # Extraction is a new unsaved document, not a saved file
+                        # in /tmp. Save must ask for a durable destination.
+                        self.current_file = self.document.file_path = None
+                        self._raw_file_bytes = None
+                        self.document.modified = True
+                        self._update_title()
+                        self._update_document_actions()
+                        self._mark_recovery_dirty()
+                        self._snapshot_recovery()
+                        self._show_toast(_("Loaded extracted subtitles: %s") % track_name)
+                        return True
+                    finally:
+                        _cleanup_temp()
 
                 # Extraction is asynchronous; protect edits made while it ran.
-                self._request_document_replacement(load_extracted)
+                self._request_document_replacement(
+                    load_extracted,
+                    on_decline=_cleanup_temp,
+                )
             else:
                 self._show_toast(_("Extraction failed: %s") % error_msg)
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
+                _cleanup_temp()
 
         # Start extraction
         self.video_player.extract_subtitle_track(track_index, temp_path, on_extract_complete)

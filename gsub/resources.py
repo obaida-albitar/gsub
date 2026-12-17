@@ -10,7 +10,6 @@ Resource base path: /io/github/obaidaalbitar/gsub
 Template resource paths follow the convention  /io/github/obaidaalbitar/gsub/<name>.ui
 """
 
-import gettext
 import os
 
 import gi
@@ -21,12 +20,22 @@ gi.require_version("Gio", "2.0")
 gi.require_version("Gdk", "4.0")
 
 from gi.repository import Gio, Gtk, Gdk  # noqa: E402
-from gsub import find_locale_dir  # noqa: E402
+from gsub import get_translation  # noqa: E402
+
+
+def N_(message: str) -> str:
+    """Mark a string literal for xgettext extraction without translating yet."""
+    return message
 
 
 def get_translator():
-    """Return the gettext translation function bound to the discovered locale dir."""
-    return gettext.translation("gsub", localedir=find_locale_dir(), fallback=True).gettext
+    """Return the cached gettext translation function for domain 'gsub'."""
+    return get_translation().gettext
+
+
+def get_ngettext():
+    """Return the cached plural gettext function for domain 'gsub'."""
+    return get_translation().ngettext
 
 RESOURCE_BASE_PATH = "/io/github/obaidaalbitar/gsub"
 

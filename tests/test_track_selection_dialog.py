@@ -144,3 +144,39 @@ class TestSelectionSignal:
         dlg.on_select_clicked(None)
         assert fired == [(-1, 1)]
         window.destroy()
+
+    def test_track_titles_and_subtitles_disable_pango_markup(self):
+        from gsub.widgets.dialogs import TrackSelectionDialog
+
+        window = Gtk.Window()
+        dlg = TrackSelectionDialog(
+            window,
+            [{
+                "id": 1,
+                "index": 1,
+                "title": "English <5.1 & Commentary>",
+                "language": "eng <orig>",
+                "codec": "dts & hd",
+            }],
+            [{
+                "id": 1,
+                "index": 1,
+                "title": "Arabic <Signs & Songs>",
+                "language": "ara <v2>",
+                "codec": "ass & utf8",
+                "extractable": True,
+            }],
+            current_audio=1,
+            current_subtitle=1,
+        )
+        try:
+            audio_row = dlg.audio_check_group[1].get_ancestor(Adw.ActionRow)
+            sub_row = dlg.subtitle_check_group[1].get_ancestor(Adw.ActionRow)
+            assert audio_row.get_use_markup() is False
+            assert sub_row.get_use_markup() is False
+            assert audio_row.get_title() == "English <5.1 & Commentary>"
+            assert audio_row.get_subtitle() == "eng <orig>, dts & hd"
+            assert sub_row.get_title() == "Arabic <Signs & Songs>"
+            assert sub_row.get_subtitle() == "ara <v2>, ass & utf8"
+        finally:
+            window.destroy()

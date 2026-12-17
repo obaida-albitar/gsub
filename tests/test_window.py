@@ -189,6 +189,7 @@ class RecordingTrackDialog:
         self.subtitle_tracks = list(subtitle_tracks)
         self.connected = []
         self.presented = False
+        self.presented_parent = None
         RecordingTrackDialog.created.append(self)
 
     @classmethod
@@ -198,8 +199,9 @@ class RecordingTrackDialog:
     def connect(self, signal, handler):
         self.connected.append(signal)
 
-    def present(self):
+    def present(self, parent=None):
         self.presented = True
+        self.presented_parent = parent
 
 
 @pytest.fixture(scope="module")
@@ -333,8 +335,17 @@ class TestWindowConstruction:
     def test_batch_add_icon_keeps_its_add_files_behavior(self, window, monkeypatch):
         invoked = []
         monkeypatch.setattr(window, "_on_batch_add_files", lambda: invoked.append(True))
+        # Outside Batch view, win.batch-add-files is disabled.
+        assert window.lookup_action("batch-add-files").get_enabled() is False
         window.batch_add_button.emit("clicked")
-        assert invoked == [True]
+        assert invoked == []
+        window._navigate_to_batch()
+        try:
+            assert window.lookup_action("batch-add-files").get_enabled() is True
+            window.batch_add_button.emit("clicked")
+            assert invoked == [True]
+        finally:
+            window._navigate_to_home()
 
     def test_key_actions_are_registered(self, window):
         for name in (
@@ -2591,3 +2602,687 @@ class TestM5WindowIntegration:
         window._clean_subtitle_html(str(srt_file))
         cleaned = srt_file.read_text(encoding="utf-8")
         assert "Line one\nLine two" in cleaned
+
+
+@pytest.mark.integration
+class TestV09ReviewRegressions:
+    """Regression tests for v0.9 Critical, High, Medium, and Low review fixes."""
+
+    def test_reopen_with_encoding_picker_first_and_discard_failure_preserves_dirty_and_recovery(
+        self, window, tmp_path, monkeypatch
+    ):
+        from gsub import save_workflow
+
+        src = tmp_path / "arabic.srt"
+        src.write_bytes("1\n00:00:01,000 --> 00:00:02,000\nمرحبا\n".encode("utf-8"))
+        window._open_file_now(Gio.File.new_for_path(str(src)))
+        _pump()
+        doc = window.document
+        doc.entries[0].text = "Unsaved precious edit"
+        doc.modified = True
+        window._mark_recovery_dirty()
+        window._snapshot_recovery()
+        assert window._recovery_store.load().editor.entries[0].text == "Unsaved precious edit"
+
+        pickers = []
+        orig_picker = window_module._EncodingPickerDialog
+
+        class RecordingPicker(orig_picker):
+            def present(self, parent=None):
+                self.presented_parent = parent
+                pickers.append(self)
+
+        prompts = []
+
+        class FakePrompt:
+            def __init__(self, parent, title, body):
+                self.title = title
+                self.body = body
+                self.handlers = []
+                prompts.append(self)
+
+            def add_response(self, *_a):
+                pass
+
+            def set_response_appearance(self, *_a):
+                pass
+
+            def set_default_response(self, *_a):
+                pass
+
+            def set_close_response(self, *_a):
+                pass
+
+            def connect(self, _sig, handler):
+                self.handlers.append(handler)
+
+            def present(self):
+                pass
+
+            def respond(self, resp):
+                for h in self.handlers:
+                    h(self, resp)
+
+        monkeypatch.setattr(window_module, "_EncodingPickerDialog", RecordingPicker)
+        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+
+        def unsaved_prompts():
+            return [p for p in prompts if p.title == "Unsaved Changes"]
+
+        try:
+            # 1. Trigger Reopen with Encoding -> picker MUST open BEFORE Unsaved Changes prompt.
+            window._on_reopen_encoding(None, None)
+            assert len(pickers) == 1
+            assert unsaved_prompts() == []
+            assert pickers[0].presented_parent is window
+
+            # Cancelling the picker leaves dirty state & recovery completely untouched.
+            assert doc.modified is True
+            assert window._recovery_store.load().editor.entries[0].text == "Unsaved precious edit"
+
+            # 2. Confirming picker with an encoding that fails strict decode + Discard
+            # must restore doc.modified = True and keep crash recovery intact!
+            window._on_reopen_encoding(None, None)
+            assert len(pickers) == 2
+            pickers[1]._on_confirm("ascii")
+            assert len(unsaved_prompts()) == 1
+            unsaved_prompts()[-1].respond("discard")
+            assert window.document is doc
+            assert doc.modified is True
+            assert window._recovery_store.load().editor.entries[0].text == "Unsaved precious edit"
+
+            # 3. Confirming picker + Cancel keeps dirty state & recovery intact.
+            pickers[1]._on_confirm("utf-8")
+            assert len(unsaved_prompts()) == 2
+            unsaved_prompts()[-1].respond("cancel")
+            assert window.document is doc
+            assert doc.modified is True
+            assert window._recovery_store.load().editor.entries[0].text == "Unsaved precious edit"
+        finally:
+            window._save_guard_active = False
+            doc.modified = False
+
+    def test_batch_save_and_save_as_preserve_non_utf8_encodings(self, window, tmp_path):
+        import codecs
+
+        window.batch_file_list.clear()
+        f_bom = tmp_path / "bom.srt"
+        f_u16 = tmp_path / "u16.srt"
+        f_cp = tmp_path / "ar.srt"
+        f_bom.write_bytes(
+            codecs.BOM_UTF8 + "1\n00:00:01,000 --> 00:00:02,000\nHello\n".encode("utf-8")
+        )
+        f_u16.write_bytes(
+            codecs.BOM_UTF16_LE + "1\n00:00:01,000 --> 00:00:02,000\nWorld\n".encode("utf-16-le")
+        )
+        f_cp.write_bytes(
+            "1\n00:00:01,000 --> 00:00:02,000\nمرحبا بالعالم\n".encode("cp1256")
+        )
+
+        window._add_batch_files([
+            Gio.File.new_for_path(str(f_bom)),
+            Gio.File.new_for_path(str(f_u16)),
+            Gio.File.new_for_path(str(f_cp)),
+        ])
+        items = window.batch_file_list.get_all_files()
+        assert len(items) == 3
+        items[0].document.encoding = "utf-8-sig"
+        items[1].document.encoding = "utf-16-le"
+        items[2].document.encoding = "cp1256"
+        items[0].document.entries[0].text = "Hello Edited"
+        items[1].document.entries[0].text = "World Edited"
+        items[2].document.entries[0].text = "مرحبا مجددا"
+        for it in items:
+            it.modified = it.document.modified = True
+
+        # Save Selected in-place preserves encodings & BOMs.
+        assert window._save_batch_items(items) is True
+        assert f_bom.read_bytes().startswith(codecs.BOM_UTF8)
+        assert f_u16.read_bytes().startswith(codecs.BOM_UTF16_LE)
+        assert "مرحبا مجددا" in f_cp.read_bytes().decode("cp1256")
+
+        # Save Selected As… also preserves encodings & BOMs.
+        out_dir = tmp_path / "saved_as"
+        out_dir.mkdir()
+        target_paths = {
+            id(items[0]): str(out_dir / "bom.srt"),
+            id(items[1]): str(out_dir / "u16.srt"),
+            id(items[2]): str(out_dir / "ar.srt"),
+        }
+        plan = window._batch_save_plan(items, target_paths=target_paths)
+        window._write_batch_save_as_plan(plan, target_paths, str(out_dir))
+        assert (out_dir / "bom.srt").read_bytes().startswith(codecs.BOM_UTF8)
+        assert (out_dir / "u16.srt").read_bytes().startswith(codecs.BOM_UTF16_LE)
+        assert "مرحبا مجددا" in (out_dir / "ar.srt").read_bytes().decode("cp1256")
+        window.batch_file_list.clear()
+
+    def test_restore_recovery_clears_raw_bytes_and_reopen_prefers_disk(
+        self, window, tmp_path
+    ):
+        from gsub.parsers import SRTParser
+        from gsub.recovery import RecoverySession
+
+        file_a = tmp_path / "fileA.srt"
+        file_b = tmp_path / "fileB.srt"
+        file_a.write_text("1\n00:00:01,000 --> 00:00:02,000\nContent A\n", encoding="utf-8")
+        file_b.write_text("1\n00:00:01,000 --> 00:00:02,000\nContent B\n", encoding="utf-8")
+
+        window._open_file_now(Gio.File.new_for_path(str(file_a)))
+        assert window._raw_file_bytes is not None
+        assert b"Content A" in window._raw_file_bytes
+
+        recovered_b = SRTParser.parse("1\n00:00:01,000 --> 00:00:02,000\nRecovered B\n")
+        recovered_b.file_path = str(file_b)
+        recovered_b.modified = True
+        assert window._restore_recovery(RecoverySession(recovered_b, [])) is True
+        assert window._raw_file_bytes is None
+        assert window.current_file == str(file_b)
+
+        # Reopen with encoding reads fileB from disk, NEVER stale fileA bytes!
+        assert window._reopen_with_encoding("utf-8") is True
+        assert window.document.entries[0].text == "Content B"
+
+        # External edit on disk is picked up on reopen with encoding.
+        file_b.write_text("1\n00:00:01,000 --> 00:00:02,000\nExternal Disk Edit\n", encoding="utf-8")
+        assert window._reopen_with_encoding("utf-8") is True
+        assert window.document.entries[0].text == "External Disk Edit"
+
+    def test_restore_recovery_normalizes_batch_format_and_restores_raw_bytes_on_error(
+        self, window, tmp_path, monkeypatch
+    ):
+        from gsub.parsers import ASSParser, SRTParser
+        from gsub.recovery import RecoveredBatch, RecoverySession
+
+        src = tmp_path / "orig.srt"
+        src.write_text(SRT_CONTENT, encoding="utf-8")
+        window._open_file_now(Gio.File.new_for_path(str(src)))
+        orig_bytes = window._raw_file_bytes
+        assert orig_bytes is not None
+
+        # Simulate failure during _restore_recovery -> _raw_file_bytes must be rolled back.
+        bad_doc = SRTParser.parse(SRT_CONTENT)
+        monkeypatch.setattr(
+            window.subtitle_list,
+            "set_document",
+            lambda _d: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        assert window._restore_recovery(RecoverySession(bad_doc, [])) is False
+        assert window._raw_file_bytes is orig_bytes
+        monkeypatch.undo()
+
+        # Mixed ASS + SSA batch normalizes to ASS; mixed SRT + ASS normalizes to None.
+        ass_doc = ASSParser.parse(ASS_CONTENT)
+        ssa_doc = ASSParser.parse(ASS_CONTENT)
+        ssa_doc.format = SubtitleFormat.SSA
+        srt_doc = SRTParser.parse(SRT_CONTENT)
+        assert window._restore_recovery(
+            RecoverySession(
+                None,
+                [
+                    RecoveredBatch(ass_doc, str(tmp_path / "1.ass")),
+                    RecoveredBatch(ssa_doc, str(tmp_path / "2.ssa")),
+                ],
+            )
+        )
+        assert window.batch_format == SubtitleFormat.ASS
+        assert window._restore_recovery(
+            RecoverySession(
+                None,
+                [
+                    RecoveredBatch(ass_doc, str(tmp_path / "1.ass")),
+                    RecoveredBatch(srt_doc, str(tmp_path / "2.srt")),
+                ],
+            )
+        )
+        assert window.batch_format is None
+        window.batch_file_list.clear()
+
+    def test_single_compat_fix_refreshes_editor_uses_enumerate_and_handles_uppercase_fsp_and_none_style(
+        self, window, tmp_path
+    ):
+        _open(window, tmp_path, "blur_refresh.ass", ASS_CONTENT)
+        # Deliberately give entry.index != position + 1 to verify enumerate indexing.
+        window.document.entries[0].index = 10
+        window.document.entries[1].index = 20
+        window._refresh_compat()
+        _select(window, 0)
+        assert "\\blur(99)" in window.editor_panel.tag_editor.get_block()
+
+        blur_issue = next(i for i in window.compat_issues if i.fix and i.fix.get("kind") == "blur")
+        window._apply_compat_fix(blur_issue)
+        assert "\\blur(10)" in window.document.entries[0].text
+        # EditorPanel tag_editor must be refreshed immediately.
+        assert "\\blur(10)" in window.editor_panel.tag_editor.get_block()
+
+        # Uppercase \FSP and style=None cue must be fixed by both single Fix and Fix All.
+        fsp_ass = ASS_CONTENT.replace("Second line", "{\\FSP5}مرحبا")
+        _open(window, tmp_path, "fsp_upper.ass", fsp_ass)
+        spacing_issue = next(
+            i for i in window.compat_issues if i.fix and i.fix.get("kind") == "spacing"
+        )
+        window._apply_compat_fix(spacing_issue)
+        assert "\\FSP" not in window.document.entries[1].text
+        assert "مرحبا" in window.document.entries[1].text
+
+        # Now test style=None with Fix All and single Fix.
+        _open(window, tmp_path, "fsp_none.ass", fsp_ass)
+        window.document.entries[1].style = None
+        window._refresh_compat()
+        spacing_none = next(
+            i for i in window.compat_issues if i.fix and i.fix.get("kind") == "spacing"
+        )
+        assert spacing_none.fix.get("style") is None
+        window._apply_compat_fix(spacing_none)
+        assert "\\FSP" not in window.document.entries[1].text
+
+        _open(window, tmp_path, "fsp_none_all.ass", fsp_ass)
+        window.document.entries[1].style = None
+        window._refresh_compat()
+        window._apply_all_compat_fixes()
+        assert "\\FSP" not in window.document.entries[1].text
+
+    def test_quality_panel_save_settings_preserves_live_player_conf(
+        self, window, tmp_path, monkeypatch
+    ):
+        from gsub.preferences import AppPreferences, save_preferences
+
+        conf_dir = tmp_path / "qpanel_conf"
+        conf_dir.mkdir()
+        monkeypatch.setattr(window, "_get_config_dir", lambda: str(conf_dir))
+        window._preferences = AppPreferences(default_volume=0.8, subtitle_scale=1.0)
+        save_preferences(window._preferences, config_dir=str(conf_dir))
+
+        # Simulate live VideoPlayerWidget edits written directly to preferences.conf.
+        (conf_dir / "preferences.conf").write_text(
+            "player_volume=0.25\nplayer_muted=true\nwaveform_enabled=true\n"
+            "playback_speed=1.5\nsubtitle_scale=1.25\n",
+            encoding="utf-8",
+        )
+
+        _open(window, tmp_path, "qconf.srt", SRT_CONTENT)
+        window._close_document_dialogs()
+        window._on_quality_check(None, None)
+        try:
+            # Drive the real QualityPanel max_cps_row to trigger save_settings().
+            window._quality_dialog.max_cps_row.set_value(19.0)
+            conf_text = (conf_dir / "preferences.conf").read_text(encoding="utf-8")
+            assert "player_volume=0.25" in conf_text
+            assert "player_muted=true" in conf_text
+            assert "waveform_enabled=true" in conf_text
+            assert "playback_speed=1.5" in conf_text
+            assert "subtitle_scale=1.25" in conf_text
+            assert window._preferences.quality_settings.max_cps == 19.0
+        finally:
+            window._close_document_dialogs()
+
+    def test_encoding_picker_shift_jis_unknown_and_markup_escaping(self, window):
+        dlg = window_module._EncodingPickerDialog(
+            window,
+            title="Reopen & Decode <test>",
+            subtitle="Choose encoding for Tom & Jerry <ep1>.srt",
+            confirm_label="Reopen",
+            include_auto=True,
+            current_encoding="shift_jis",
+        )
+        assert dlg.encoding_row.get_selected_item().get_string() == "Shift-JIS"
+        # Group title and description are markup-escaped.
+        group = dlg.encoding_row.get_ancestor(Adw.PreferencesGroup)
+        assert "&amp;" in group.get_title()
+        assert "&lt;ep1&gt;" in group.get_description()
+
+        # Unknown encoding is appended and preselected.
+        dlg2 = window_module._EncodingPickerDialog(
+            window,
+            title="Reopen",
+            subtitle="sub.srt",
+            confirm_label="Reopen",
+            include_auto=True,
+            current_encoding="iso-8859-2",
+        )
+        assert dlg2.encoding_row.get_selected_item().get_string() == "iso-8859-2"
+
+    def test_enforce_min_gap_uses_preferences_setting(self, window, tmp_path):
+        from gsub.quality import QualitySettings
+
+        tight_srt = (
+            "1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n"
+            "2\n00:00:02,100 --> 00:00:03,000\nSecond\n"
+        )
+        _open(window, tmp_path, "gap.srt", tight_srt)
+        orig_qs = window._preferences.quality_settings
+        try:
+            window._preferences.quality_settings = QualitySettings(min_gap_ms=200)
+            window._on_enforce_min_gap(None, None)
+            gap = (
+                window.document.entries[1].start_time.total_milliseconds
+                - window.document.entries[0].end_time.total_milliseconds
+            )
+            assert gap >= 200
+        finally:
+            window._preferences.quality_settings = orig_qs
+
+    def test_recent_files_submenu_escapes_underscores_and_actions_update(
+        self, window, tmp_path
+    ):
+        # 1. Underscores escaped as '__' in Recent Files submenu.
+        f = tmp_path / "my_movie_ep01.srt"
+        f.write_text(SRT_CONTENT, encoding="utf-8")
+        window._open_file_now(Gio.File.new_for_path(str(f)))
+        _pump()
+        recent_menu = window._recent_menu
+        files_sec = recent_menu.get_item_link(0, Gio.MENU_LINK_SECTION)
+        labels = [
+            files_sec.get_item_attribute_value(i, "label", None).get_string()
+            for i in range(files_sec.get_n_items())
+        ]
+        assert "my__movie__ep01.srt" in labels
+
+        # 2. scale-timing disabled on 0-entry doc; reopen-encoding enabled right after Save.
+        _new_document(window)
+        assert window.lookup_action("scale-timing").get_enabled() is False
+        assert window.lookup_action("reopen-encoding").get_enabled() is False
+        assert window.lookup_action("batch-add-files").get_enabled() is False
+
+        window.activate_action("win.add-entry")
+        assert window.lookup_action("scale-timing").get_enabled() is True
+
+        saved_path = tmp_path / "newly_saved.srt"
+        assert window._save_document(str(saved_path)) is True
+        assert window.lookup_action("reopen-encoding").get_enabled() is True
+
+        # Home screen header shows "Gsub" / "" even with open modified file.
+        window.document.modified = True
+        window._navigate_to_home()
+        assert window.title_widget.get_title() == "Gsub"
+        assert window.title_widget.get_subtitle() == ""
+        window._navigate_to_editor()
+        window.document.modified = False
+
+    def test_extract_subtitle_skips_recent_and_last_dir_and_cleans_temp_on_cancel(
+        self, window, tmp_path, monkeypatch
+    ):
+        from gsub import save_workflow
+        from gsub.preferences import clear_recent_files, get_recent_files
+
+        clear_recent_files(config_dir=window._get_config_dir())
+        orig_dir = str(tmp_path)
+        window._save_last_directory(orig_dir)
+
+        extracted_paths = []
+
+        def fake_extract(track_index, out_path, callback):
+            extracted_paths.append(out_path)
+            with open(out_path, "w", encoding="utf-8") as fh:
+                fh.write(SRT_CONTENT)
+            callback(True, None, "srt")
+
+        window.video_player.subtitle_tracks = [
+            {"id": 1, "index": 1, "title": "Eng", "language": "eng", "codec": "subrip"}
+        ]
+        monkeypatch.setattr(window.video_player, "subtitle_track_format", lambda _id: "srt")
+        monkeypatch.setattr(window.video_player, "extract_subtitle_track", fake_extract)
+
+        # Clean open -> loads extracted subtitle without polluting recent files or last_directory.
+        _new_document(window)
+        window.document.modified = False
+        window._extract_and_load_subtitle_now(1)
+        assert window.current_file is None
+        assert window.lookup_action("reopen-encoding").get_enabled() is False
+        assert window.last_directory == orig_dir
+        assert not any(
+            "subtitle_eng_" in item.get("path", "")
+            for item in get_recent_files(config_dir=window._get_config_dir())
+        )
+        assert not Gio.File.new_for_path(extracted_paths[-1]).query_exists(None)
+
+        # Dirty doc + cancel replacement -> temp file MUST be unlinked (no /tmp leak).
+        window.document.modified = True
+        prompts = []
+
+        class FakePrompt:
+            def __init__(self, *_a):
+                self.handlers = []
+                prompts.append(self)
+
+            def add_response(self, *_a):
+                pass
+
+            def set_response_appearance(self, *_a):
+                pass
+
+            def set_default_response(self, *_a):
+                pass
+
+            def set_close_response(self, *_a):
+                pass
+
+            def connect(self, _sig, handler):
+                self.handlers.append(handler)
+
+            def present(self):
+                pass
+
+            def respond(self, resp):
+                for h in self.handlers:
+                    h(self, resp)
+
+        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+        try:
+            window._extract_and_load_subtitle_now(1)
+            assert len(prompts) == 1
+            prompts[0].respond("cancel")
+            assert not Gio.File.new_for_path(extracted_paths[-1]).query_exists(None)
+        finally:
+            window._save_guard_active = False
+            window.document.modified = False
+
+    def test_adw_dialogs_present_with_parent_and_hidden_quality_panel_not_refreshed(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open(window, tmp_path, "dialogs.ass", ASS_CONTENT)
+        presented_with = []
+
+        for attr_name in (
+            "TimeShiftDialog",
+            "ASSInfoDialog",
+            "ASSStylesDialog",
+            "BulkApplyStyleDialog",
+            "BatchStylePropsDialog",
+            "BatchConfirmDialog",
+            "TrackSelectionDialog",
+        ):
+            def _make_stub(name):
+                class _Stub:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def connect(self, *_a):
+                        pass
+
+                    def present(self, parent=None):
+                        presented_with.append((name, parent))
+                return _Stub
+
+            monkeypatch.setattr(window_module, attr_name, _make_stub(attr_name))
+
+        window._on_time_shift(None, None)
+        window._on_ass_info_styles(None, None)
+        window._on_ass_styles(None, None)
+        window._on_bulk_apply_style(None, None)
+        window._on_batch_style_props(None, None)
+        window._show_track_selection_dialog()
+
+        # Also test BatchConfirmDialog.present(self)
+        window.batch_file_list.clear()
+        f = tmp_path / "b.srt"
+        f.write_text(SRT_CONTENT, encoding="utf-8")
+        window._add_batch_files([Gio.File.new_for_path(str(f))])
+        window.batch_operations.offset_row.set_value(100)
+        window._on_batch_apply()
+        window.batch_file_list.clear()
+        window.batch_operations.reset()
+
+        assert len(presented_with) == 7
+        assert all(parent is window for _name, parent in presented_with)
+
+        # Hidden QualityPanel is NOT refreshed on _document_mutated(); visible one IS.
+        window._close_document_dialogs()
+        window._on_quality_check(None, None)
+        refreshes = []
+        monkeypatch.setattr(window._quality_dialog, "refresh", lambda: refreshes.append(True))
+        window._document_mutated()
+        assert len(refreshes) == 1
+        window._show_subtitle_list()
+        window._document_mutated()
+        assert len(refreshes) == 1
+        window._close_document_dialogs()
+
+    def test_non_local_gio_file_guards_and_unsupported_batch_toast_and_paired_drop_cancel(
+        self, window, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from gsub import save_workflow
+
+        # 1. Non-local Gio.File (get_path() -> None) in _open_file_now & _on_batch_save_dir_selected
+        window.errors.clear()
+        remote = SimpleNamespace(get_path=lambda: None)
+        assert window._open_file_now(remote) is False
+        assert any("no local file path" in e for e in window.errors)
+
+        window.errors.clear()
+        folder_dialog = SimpleNamespace(select_folder_finish=lambda _r: remote)
+        window._on_batch_save_dir_selected(folder_dialog, None, [])
+        assert any("no local file path" in e for e in window.errors)
+
+        # 2. Unsupported file in _add_batch_files shows a toast instead of silent skip.
+        window.batch_file_list.clear()
+        window.toasts.clear()
+        txt = tmp_path / "readme.txt"
+        txt.write_text("not a subtitle", encoding="utf-8")
+        added = window._add_batch_files([Gio.File.new_for_path(str(txt))])
+        assert added == 0
+        assert any("readme.txt" in t and "unsupported" in t.lower() for t in window.toasts)
+
+        # 3. Paired drop (video + subtitle) does not load video if user cancels dirty prompt.
+        _open(window, tmp_path, "dirty.srt", SRT_CONTENT)
+        window.document.modified = True
+        opened_videos = []
+        monkeypatch.setattr(window, "open_video", opened_videos.append)
+
+        prompts = []
+
+        class FakePrompt:
+            def __init__(self, *_a):
+                self.handlers = []
+                prompts.append(self)
+
+            def add_response(self, *_a):
+                pass
+
+            def set_response_appearance(self, *_a):
+                pass
+
+            def set_default_response(self, *_a):
+                pass
+
+            def set_close_response(self, *_a):
+                pass
+
+            def connect(self, _sig, handler):
+                self.handlers.append(handler)
+
+            def present(self):
+                pass
+
+            def respond(self, resp):
+                for h in self.handlers:
+                    h(self, resp)
+
+        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+        sub_gfile = Gio.File.new_for_path(str(tmp_path / "new.srt"))
+        (tmp_path / "new.srt").write_text(SRT_CONTENT, encoding="utf-8")
+        vid_gfile = Gio.File.new_for_path(str(tmp_path / "clip.mp4"))
+        monkeypatch.setattr(
+            window,
+            "_is_video_file",
+            lambda gf: gf is vid_gfile,
+        )
+        drop_val = SimpleNamespace(get_files=lambda: [sub_gfile, vid_gfile])
+        try:
+            window._on_home_files_drop(None, drop_val, 0, 0)
+            assert opened_videos == []
+            assert len(prompts) == 1
+            prompts[-1].respond("cancel")
+            assert opened_videos == []
+        finally:
+            window._save_guard_active = False
+            window.document.modified = False
+
+    def test_multi_cue_metadata_and_margin_handlers_preserve_none_fields(
+        self, window, tmp_path
+    ):
+        _open(window, tmp_path, "multi.ass", ASS_CONTENT)
+        window.document.entries[0].layer = 1
+        window.document.entries[0].actor = "Alice"
+        window.document.entries[0].effect = "Fade"
+        window.document.entries[0].margin_l = 10
+        window.document.entries[0].margin_r = 20
+        window.document.entries[0].margin_v = 30
+        window.document.entries[1].layer = 5
+        window.document.entries[1].actor = "Bob"
+        window.document.entries[1].effect = "Scroll"
+        window.document.entries[1].margin_l = 40
+        window.document.entries[1].margin_r = 50
+        window.document.entries[1].margin_v = 60
+
+        # Change ONLY layer -> actor and effect stay distinct per entry!
+        window._on_multi_metadata_changed(None, [0, 1], 9, None, None)
+        assert window.document.entries[0].layer == 9
+        assert window.document.entries[1].layer == 9
+        assert window.document.entries[0].actor == "Alice"
+        assert window.document.entries[1].actor == "Bob"
+        assert window.document.entries[0].effect == "Fade"
+        assert window.document.entries[1].effect == "Scroll"
+
+        # Change ONLY margin_r -> margin_l and margin_v stay distinct per entry!
+        window._on_multi_position_changed(None, [0, 1], None, 77, None)
+        assert window.document.entries[0].margin_l == 10
+        assert window.document.entries[0].margin_r == 77
+        assert window.document.entries[0].margin_v == 30
+        assert window.document.entries[1].margin_l == 40
+        assert window.document.entries[1].margin_r == 77
+        assert window.document.entries[1].margin_v == 60
+
+    def test_low_polish_srt_cue_style_none_autosave_queue_and_batch_replace_action(
+        self, window, tmp_path
+    ):
+        # _create_cue_with_range leaves style=None on SRT/VTT.
+        _open(window, tmp_path, "cue_style.srt", SRT_CONTENT)
+        window._create_cue_with_range(9000, 11000)
+        assert window.document.entries[-1].style is None
+
+        # _queue_recovery respects autosave_recovery_enabled=False.
+        orig_enabled = window._preferences.autosave_recovery_enabled
+        try:
+            window._preferences.autosave_recovery_enabled = False
+            window._update_recovery_timer()
+            window._queue_recovery()
+            assert window._recovery_debounce_id is None
+        finally:
+            window._preferences.autosave_recovery_enabled = orig_enabled
+
+        # Batch win.replace follows get_selected_files().
+        window.batch_file_list.clear()
+        f = tmp_path / "rep.srt"
+        f.write_text(SRT_CONTENT, encoding="utf-8")
+        window._add_batch_files([Gio.File.new_for_path(str(f))])
+        window._navigate_to_batch()
+        item = window.batch_file_list.get_all_files()[0]
+        item.selected = True
+        window._update_document_actions()
+        assert window.lookup_action("replace").get_enabled() is True
+        item.selected = False
+        window._update_document_actions()
+        assert window.lookup_action("replace").get_enabled() is False
+        window.batch_file_list.clear()
+        window._navigate_to_editor()

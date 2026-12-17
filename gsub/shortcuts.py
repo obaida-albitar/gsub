@@ -36,13 +36,19 @@ The module deliberately imports no GTK so tests can use it headlessly.
 
 from dataclasses import dataclass
 
+
+def N_(message: str) -> str:
+    """Mark a string literal for xgettext extraction without importing GTK."""
+    return message
+
+
 # Dialog sections, in display order.
-SECTION_FILE = "File"
-SECTION_EDITING = "Editing"
-SECTION_BATCH = "Batch"
-SECTION_VIDEO = "Video"
-SECTION_TIMELINE = "Timeline"
-SECTION_NAVIGATION = "Navigation"
+SECTION_FILE = N_("File")
+SECTION_EDITING = N_("Editing")
+SECTION_BATCH = N_("Batch")
+SECTION_VIDEO = N_("Video")
+SECTION_TIMELINE = N_("Timeline")
+SECTION_NAVIGATION = N_("Navigation")
 
 SECTION_ORDER = (SECTION_FILE, SECTION_EDITING, SECTION_BATCH, SECTION_VIDEO,
                  SECTION_TIMELINE, SECTION_NAVIGATION)
@@ -77,94 +83,94 @@ class Shortcut:
 
 SHORTCUTS = (
     # File
-    Shortcut("win.new", ("<Ctrl>N",), "New", SECTION_FILE),
-    Shortcut("win.open", ("<Ctrl>O",), "Open…", SECTION_FILE),
-    Shortcut("win.save", ("<Ctrl>S",), "Save", SECTION_FILE),
-    Shortcut("win.save-as", ("<Ctrl><Shift>S",), "Save As…", SECTION_FILE),
-    Shortcut("win.preferences", ("<Ctrl>comma",), "Preferences…", SECTION_FILE),
+    Shortcut("win.new", ("<Ctrl>N",), N_("New"), SECTION_FILE),
+    Shortcut("win.open", ("<Ctrl>O",), N_("Open…"), SECTION_FILE),
+    Shortcut("win.save", ("<Ctrl>S",), N_("Save"), SECTION_FILE),
+    Shortcut("win.save-as", ("<Ctrl><Shift>S",), N_("Save As…"), SECTION_FILE),
+    Shortcut("win.preferences", ("<Ctrl>comma",), N_("Preferences…"), SECTION_FILE),
     # Editing
-    Shortcut("win.undo", ("<Ctrl>Z",), "Undo", SECTION_EDITING),
-    Shortcut("win.redo", ("<Ctrl><Shift>Z", "<Ctrl>Y"), "Redo", SECTION_EDITING),
-    Shortcut("win.add-entry", ("<Ctrl><Shift>N",), "Add Subtitle", SECTION_EDITING),
+    Shortcut("win.undo", ("<Ctrl>Z",), N_("Undo"), SECTION_EDITING),
+    Shortcut("win.redo", ("<Ctrl><Shift>Z", "<Ctrl>Y"), N_("Redo"), SECTION_EDITING),
+    Shortcut("win.add-entry", ("<Ctrl><Shift>N",), N_("Add Subtitle"), SECTION_EDITING),
     # Window key: as a plain accel, Delete would win over text input and
     # delete the whole subtitle entry while the user edits text (the same
     # class of problem as space and the arrow keys; see the docstring).
-    Shortcut("win.remove-entry", ("Delete",), "Remove Subtitle", SECTION_EDITING,
+    Shortcut("win.remove-entry", ("Delete",), N_("Remove Subtitle"), SECTION_EDITING,
              window_key=True),
-    Shortcut("win.duplicate-entry", ("<Ctrl>D",), "Duplicate Subtitle", SECTION_EDITING),
-    Shortcut("win.split-entry", ("<Ctrl><Shift>K",), "Split Subtitle at Cursor", SECTION_EDITING),
-    Shortcut("win.merge-entries", ("<Ctrl>M",), "Merge Selected Subtitles", SECTION_EDITING),
-    Shortcut("win.rebalance-text", ("<Ctrl><Shift>B",), "Rebalance Subtitle Text", SECTION_EDITING),
-    Shortcut("win.quality-check", ("<Ctrl><Shift>Q",), "Subtitle Quality Check", SECTION_EDITING),
-    Shortcut("win.move-up", ("<Ctrl>Up",), "Move Up", SECTION_EDITING),
-    Shortcut("win.move-down", ("<Ctrl>Down",), "Move Down", SECTION_EDITING),
-    Shortcut(None, ("Menu", "<Shift>F10"), "Open Subtitle Row Menu", SECTION_EDITING),
+    Shortcut("win.duplicate-entry", ("<Ctrl>D",), N_("Duplicate Subtitle"), SECTION_EDITING),
+    Shortcut("win.split-entry", ("<Ctrl><Shift>K",), N_("Split Subtitle at Cursor"), SECTION_EDITING),
+    Shortcut("win.merge-entries", ("<Ctrl>M",), N_("Merge Selected Subtitles"), SECTION_EDITING),
+    Shortcut("win.rebalance-text", ("<Ctrl><Shift>B",), N_("Rebalance Subtitle Text"), SECTION_EDITING),
+    Shortcut("win.quality-check", ("<Ctrl><Shift>Q",), N_("Subtitle Quality Check"), SECTION_EDITING),
+    Shortcut("win.move-up", ("<Ctrl>Up",), N_("Move Up"), SECTION_EDITING),
+    Shortcut("win.move-down", ("<Ctrl>Down",), N_("Move Down"), SECTION_EDITING),
+    Shortcut(None, ("Menu", "<Shift>F10"), N_("Open Subtitle Row Menu"), SECTION_EDITING),
     # Batch: handled by the batch file list's key controller, not action
     # accels. win.remove-entry is a window key (never an accel), and the
     # list's own controller consumes Delete first while it has focus.
-    Shortcut("win.batch-add-files", ("<Ctrl><Shift>A",), "Batch: Add Subtitle Files…", SECTION_BATCH),
-    Shortcut(None, ("Delete",), "Batch: Remove Selected File", SECTION_BATCH),
-    Shortcut(None, ("<Ctrl><Shift>Delete",), "Batch: Clear All Files", SECTION_BATCH),
+    Shortcut("win.batch-add-files", ("<Ctrl><Shift>A",), N_("Batch: Add Subtitle Files…"), SECTION_BATCH),
+    Shortcut(None, ("Delete",), N_("Batch: Remove Selected File"), SECTION_BATCH),
+    Shortcut(None, ("<Ctrl><Shift>Delete",), N_("Batch: Clear All Files"), SECTION_BATCH),
     # Video
-    Shortcut("win.open-video", ("<Ctrl><Shift>O",), "Open Video…", SECTION_VIDEO),
+    Shortcut("win.open-video", ("<Ctrl><Shift>O",), N_("Open Video…"), SECTION_VIDEO),
     # Window key: as a plain accel, space would win over text input and
     # steal typing in the subtitle text editor; see the module docstring.
-    Shortcut("win.play-pause", ("space",), "Play/Pause", SECTION_VIDEO,
+    Shortcut("win.play-pause", ("space",), N_("Play/Pause"), SECTION_VIDEO,
              window_key=True),
-    Shortcut("win.toggle-video", ("<Ctrl><Shift>V",), "Toggle Video Player", SECTION_VIDEO),
-    Shortcut("win.select-tracks", ("<Ctrl><Shift>T",), "Select Audio/Subtitle Tracks…", SECTION_VIDEO),
+    Shortcut("win.toggle-video", ("<Ctrl><Shift>V",), N_("Toggle Video Player"), SECTION_VIDEO),
+    Shortcut("win.select-tracks", ("<Ctrl><Shift>T",), N_("Select Audio/Subtitle Tracks…"), SECTION_VIDEO),
     # Handled by the video player's key controller, not an action accel.
     Shortcut(None, ("plus", "equal", "minus", "0"),
-             "Subtitle Size: Increase / Decrease / Reset", SECTION_VIDEO),
+             N_("Subtitle Size: Increase / Decrease / Reset"), SECTION_VIDEO),
     # Timeline: precise navigation on the custom timeline. The arrow keys
     # are window keys, not accels: as application accels they won over
     # widget keybindings and stole Left/Right from the subtitle text
     # editor's caret (same class of problem as space/period/comma above).
-    Shortcut("win.seek-nudge-back", ("Left",), "Nudge Back 0.1 s", SECTION_TIMELINE,
+    Shortcut("win.seek-nudge-back", ("Left",), N_("Nudge Back 0.1 s"), SECTION_TIMELINE,
              window_key=True),
-    Shortcut("win.seek-nudge-forward", ("Right",), "Nudge Forward 0.1 s", SECTION_TIMELINE,
+    Shortcut("win.seek-nudge-forward", ("Right",), N_("Nudge Forward 0.1 s"), SECTION_TIMELINE,
              window_key=True),
-    Shortcut("win.seek-nudge-back-large", ("<Shift>Left",), "Jump Back 5 s", SECTION_TIMELINE,
+    Shortcut("win.seek-nudge-back-large", ("<Shift>Left",), N_("Jump Back 5 s"), SECTION_TIMELINE,
              window_key=True),
-    Shortcut("win.seek-nudge-forward-large", ("<Shift>Right",), "Jump Forward 5 s", SECTION_TIMELINE,
+    Shortcut("win.seek-nudge-forward-large", ("<Shift>Right",), N_("Jump Forward 5 s"), SECTION_TIMELINE,
              window_key=True),
-    Shortcut("win.frame-step", ("period",), "Step One Frame Forward", SECTION_TIMELINE,
+    Shortcut("win.frame-step", ("period",), N_("Step One Frame Forward"), SECTION_TIMELINE,
              window_key=True),
-    Shortcut("win.frame-back-step", ("comma",), "Step One Frame Back", SECTION_TIMELINE,
+    Shortcut("win.frame-back-step", ("comma",), N_("Step One Frame Back"), SECTION_TIMELINE,
              window_key=True),
-    Shortcut("win.seek-to-selection", ("<Ctrl>J",), "Play from Selected Subtitle", SECTION_TIMELINE),
-    Shortcut("win.go-to-time", ("<Ctrl>G",), "Go to Timestamp", SECTION_TIMELINE),
-    Shortcut("win.set-start-here", ("<Ctrl><Alt>S",), "Set Subtitle Start at Playhead", SECTION_TIMELINE),
-    Shortcut("win.set-end-here", ("<Ctrl><Alt>E",), "Set Subtitle End at Playhead", SECTION_TIMELINE),
-    Shortcut("win.create-cue-at-playhead", ("<Ctrl><Alt>N",), "Create Subtitle at Playhead", SECTION_TIMELINE),
-    Shortcut("win.play-cue", ("<Ctrl><Alt>P",), "Play Selected Subtitle with Context", SECTION_VIDEO),
-    Shortcut("win.loop-cue", ("<Ctrl><Alt>L",), "Loop / Stop Selected Subtitle", SECTION_VIDEO),
+    Shortcut("win.seek-to-selection", ("<Ctrl>J",), N_("Play from Selected Subtitle"), SECTION_TIMELINE),
+    Shortcut("win.go-to-time", ("<Ctrl>G",), N_("Go to Timestamp"), SECTION_TIMELINE),
+    Shortcut("win.set-start-here", ("<Ctrl><Alt>S",), N_("Set Subtitle Start at Playhead"), SECTION_TIMELINE),
+    Shortcut("win.set-end-here", ("<Ctrl><Alt>E",), N_("Set Subtitle End at Playhead"), SECTION_TIMELINE),
+    Shortcut("win.create-cue-at-playhead", ("<Ctrl><Alt>N",), N_("Create Subtitle at Playhead"), SECTION_TIMELINE),
+    Shortcut("win.play-cue", ("<Ctrl><Alt>P",), N_("Play Selected Subtitle with Context"), SECTION_VIDEO),
+    Shortcut("win.loop-cue", ("<Ctrl><Alt>L",), N_("Loop / Stop Selected Subtitle"), SECTION_VIDEO),
     # Mouse gestures on the timeline widget, documented in the dialog only
     # (see the module docstring about their accel approximations).
-    Shortcut(None, ("ScrollUp", "ScrollDown"), "Seek 1 s", SECTION_TIMELINE,
-             "Scroll Wheel"),
-    Shortcut(None, ("<Ctrl>ScrollUp", "<Ctrl>ScrollDown"), "Zoom Timeline",
-             SECTION_TIMELINE, "Ctrl + Scroll"),
-    Shortcut(None, ("<Shift>ScrollUp", "<Shift>ScrollDown"), "Pan Timeline",
-             SECTION_TIMELINE, "Shift + Scroll; Middle or Right Drag"),
-    Shortcut(None, ("Pointer_Button1",), "Scrub (Drag)", SECTION_TIMELINE,
-             "Left Drag"),
-    Shortcut(None, ("<Ctrl>Pointer_Button1",), "Move Subtitle", SECTION_TIMELINE,
-             "Ctrl + Drag on a subtitle region"),
-    Shortcut(None, ("Pointer_Button1",), "Resize Subtitle (Start/End)",
-             SECTION_TIMELINE, "Drag the selected subtitle's edge handles"),
-    Shortcut(None, ("<Ctrl>Pointer_Button1",), "Select Subtitle on Timeline",
-             SECTION_TIMELINE, "Ctrl + Click"),
-    Shortcut(None, ("<Shift>Pointer_Button1",), "Create Subtitle on Timeline",
-             SECTION_TIMELINE, "Shift + Drag on timeline"),
+    Shortcut(None, ("ScrollUp", "ScrollDown"), N_("Seek 1 s"), SECTION_TIMELINE,
+             N_("Scroll Wheel")),
+    Shortcut(None, ("<Ctrl>ScrollUp", "<Ctrl>ScrollDown"), N_("Zoom Timeline"),
+             SECTION_TIMELINE, N_("Ctrl + Scroll")),
+    Shortcut(None, ("<Shift>ScrollUp", "<Shift>ScrollDown"), N_("Pan Timeline"),
+             SECTION_TIMELINE, N_("Shift + Scroll; Middle or Right Drag")),
+    Shortcut(None, ("Pointer_Button1",), N_("Scrub (Drag)"), SECTION_TIMELINE,
+             N_("Left Drag")),
+    Shortcut(None, ("<Ctrl>Pointer_Button1",), N_("Move Subtitle"), SECTION_TIMELINE,
+             N_("Ctrl + Drag on a subtitle region")),
+    Shortcut(None, ("Pointer_Button1",), N_("Resize Subtitle (Start/End)"),
+             SECTION_TIMELINE, N_("Drag the selected subtitle's edge handles")),
+    Shortcut(None, ("<Ctrl>Pointer_Button1",), N_("Select Subtitle on Timeline"),
+             SECTION_TIMELINE, N_("Ctrl + Click")),
+    Shortcut(None, ("<Shift>Pointer_Button1",), N_("Create Subtitle on Timeline"),
+             SECTION_TIMELINE, N_("Shift + Drag on timeline")),
     # Navigation
-    Shortcut("win.home", ("<Ctrl><Shift>H",), "Home Screen", SECTION_NAVIGATION),
-    Shortcut("win.find", ("<Ctrl>F",), "Find in Subtitles", SECTION_NAVIGATION),
-    Shortcut("win.replace", ("<Ctrl>H",), "Find and Replace", SECTION_NAVIGATION),
+    Shortcut("win.home", ("<Ctrl><Shift>H",), N_("Home Screen"), SECTION_NAVIGATION),
+    Shortcut("win.find", ("<Ctrl>F",), N_("Find in Subtitles"), SECTION_NAVIGATION),
+    Shortcut("win.replace", ("<Ctrl>H",), N_("Find and Replace"), SECTION_NAVIGATION),
     # Handled by the search entry's key controller, not an action accel.
     Shortcut(None, ("Return", "<Shift>Return"),
-             "Next / Previous Search Match", SECTION_NAVIGATION),
-    Shortcut("win.show-help-overlay", ("<Ctrl>question",), "Keyboard Shortcuts", SECTION_NAVIGATION),
+             N_("Next / Previous Search Match"), SECTION_NAVIGATION),
+    Shortcut("win.show-help-overlay", ("<Ctrl>question",), N_("Keyboard Shortcuts"), SECTION_NAVIGATION),
 )
 
 

@@ -6,6 +6,7 @@ import time
 from gi.repository import Adw, GLib
 
 from gsub.logger import get_logger
+from gsub.models import SubtitleFormat
 from gsub.recovery import RecoveredBatch, RecoveryStore, atomic_write_text
 from gsub.resources import get_translator
 
@@ -48,6 +49,11 @@ class SaveWorkflowMixin:
         self._update_recovery_timer()
         GLib.idle_add(self._offer_recovery)
 
+    def _autosave_recovery_enabled(self) -> bool:
+        """Return whether automatic recovery snapshots are enabled in preferences."""
+        prefs = getattr(self, "_preferences", None)
+        return bool(getattr(prefs, "autosave_recovery_enabled", True)) if prefs is not None else True
+
     def _update_recovery_timer(self):
         """Start, restart, or stop the periodic autosave recovery timer from preferences."""
         timer = getattr(self, "_recovery_timer", None)
@@ -55,19 +61,32 @@ class SaveWorkflowMixin:
             GLib.source_remove(timer)
             self._recovery_timer = None
         prefs = getattr(self, "_preferences", None)
-        enabled = getattr(prefs, "autosave_recovery_enabled", True) if prefs is not None else True
+        enabled = self._autosave_recovery_enabled()
         interval = max(2, int(getattr(prefs, "autosave_interval_seconds", 10))) if prefs is not None else 10
         if enabled:
             self._recovery_timer = GLib.timeout_add_seconds(interval, self._autosave_recovery)
+        else:
+            debounce = getattr(self, "_recovery_debounce_id", None)
+            if debounce is not None:
+                GLib.source_remove(debounce)
+                self._recovery_debounce_id = None
 
     def _dirty_batch_items(self):
         return [item for item in self.batch_file_list.get_all_files()
                 if item.modified or item.document.modified]
 
-    def _request_document_replacement(self, continuation, include_batch=False, include_editor=True):
+    def _request_document_replacement(
+        self,
+        continuation,
+        include_batch=False,
+        include_editor=True,
+        on_decline=None,
+    ):
         """Run only after all relevant changes have been saved or discarded."""
         self.editor_panel.flush_pending_changes()
         if self._save_guard_active or self._save_dialog_pending:
+            if callable(on_decline):
+                on_decline()
             return False
         dirty_editor = include_editor and self.document is not None and self.document.modified
         dirty_batch = self._dirty_batch_items() if include_batch else []
@@ -91,13 +110,19 @@ class SaveWorkflowMixin:
         dialog.set_close_response("cancel")
         dialog.connect("response", lambda _dialog, response:
                        self._resolve_unsaved_response(response, continuation, include_batch,
-                                                      include_editor))
+                                                      include_editor, on_decline=on_decline))
         self._save_guard_dialog = dialog
         dialog.present()
         return False
 
-    def _resolve_unsaved_response(self, response, continuation, include_batch=False,
-                                  include_editor=True):
+    def _resolve_unsaved_response(
+        self,
+        response,
+        continuation,
+        include_batch=False,
+        include_editor=True,
+        on_decline=None,
+    ):
         if response == "discard":
             document = self.document if include_editor else None
             was_modified = bool(document and document.modified)
@@ -121,6 +146,8 @@ class SaveWorkflowMixin:
             return
         if response != "save":
             self._save_guard_active = False
+            if callable(on_decline):
+                on_decline()
             return
 
         save_editor = include_editor and self.document is not None and self.document.modified
@@ -131,6 +158,8 @@ class SaveWorkflowMixin:
             except (OSError, ValueError, TypeError) as error:
                 self._save_guard_active = False
                 self._show_error(_("Cannot save all changes: %s") % error)
+                if callable(on_decline):
+                    on_decline()
                 return
 
         def after_editor(saved):
@@ -140,6 +169,8 @@ class SaveWorkflowMixin:
             self._save_guard_active = False
             if saved:
                 continuation()
+            elif callable(on_decline):
+                on_decline()
 
         if save_editor:
             if self.current_file:
@@ -216,7 +247,8 @@ class SaveWorkflowMixin:
         saved = 0
         for item, content in plan:
             try:
-                atomic_write_text(item.file_path, content)
+                item_encoding = getattr(item.document, "encoding", None) or "utf-8"
+                atomic_write_text(item.file_path, content, item_encoding)
                 item.modified = item.document.modified = False
                 self._batch_saved_content[id(item)] = content
                 saved += 1
@@ -283,6 +315,11 @@ class SaveWorkflowMixin:
         )
 
     def _queue_recovery(self):
+        if not self._autosave_recovery_enabled():
+            if self._recovery_debounce_id is not None:
+                GLib.source_remove(self._recovery_debounce_id)
+                self._recovery_debounce_id = None
+            return
         if (hasattr(self, "_recovery_store")
                 and self._recovery_debounce_id is None):
             delay_ms = (
@@ -401,6 +438,7 @@ class SaveWorkflowMixin:
     def _restore_recovery(self, session):
         self.editor_panel.flush_pending_changes()
         previous_document, previous_file = self.document, self.current_file
+        previous_raw_bytes = getattr(self, "_raw_file_bytes", None)
         previous_batch = self.batch_file_list.get_all_files()
         previous_baselines = dict(self._batch_saved_content)
         previous_batch_format = self.batch_format
@@ -416,6 +454,7 @@ class SaveWorkflowMixin:
                 self.document = session.editor
                 self.document.modified = True
                 self.current_file = self.document.file_path
+                self._raw_file_bytes = None
                 self.command_manager.clear()
                 self.subtitle_list.set_document(self.document)
                 self._reset_playback_highlight()
@@ -443,7 +482,13 @@ class SaveWorkflowMixin:
                     item.document.modified = item.modified = True
                     self._batch_saved_content[id(item)] = (
                         recovered.saved_content if recovered.saved_content is not None else "")
-                self.batch_format = session.batch[0].document.format
+                formats = {recovered.document.format for recovered in session.batch}
+                if len(formats) == 1:
+                    self.batch_format = next(iter(formats))
+                elif formats <= {SubtitleFormat.ASS, SubtitleFormat.SSA}:
+                    self.batch_format = SubtitleFormat.ASS
+                else:
+                    self.batch_format = None
                 self.batch_command_manager.clear()
                 self.batch_file_list.update_ui()
                 self._refresh_batch_context()
@@ -459,6 +504,7 @@ class SaveWorkflowMixin:
             # installed. Restore model references before attempting UI repair,
             # so even a second widget failure cannot discard current work.
             self.document, self.current_file = previous_document, previous_file
+            self._raw_file_bytes = previous_raw_bytes
             self.batch_file_list._files = previous_batch
             self.batch_file_list._list_store.splice(
                 0, self.batch_file_list._list_store.get_n_items(), previous_batch)

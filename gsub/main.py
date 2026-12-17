@@ -63,18 +63,26 @@ class GsubApplication(Adw.Application):
         self.do_activate()
         if not files:
             return
-        videos = [f for f in files if self._is_video_file(f)]
-        subtitles = [f for f in files if not self._is_video_file(f)]
+        videos = []
+        subtitles = []
+        for gfile in files:
+            if self._is_video_file(gfile):
+                videos.append(gfile)
+            else:
+                subtitles.append(gfile)
 
-        if videos:
+        if videos and subtitles:
+            video = videos[0]
+            self.window.open_file(
+                subtitles[0],
+                on_opened=lambda: self.window.open_video(video),
+            )
+        elif videos:
             self.window.open_video(videos[0])
-        if len(subtitles) == 1:
+        elif len(subtitles) == 1:
             self.window.open_file(subtitles[0])
         elif len(subtitles) > 1:
-            if videos:
-                self.window.open_file(subtitles[0])
-            else:
-                self.window.open_batch_files(subtitles)
+            self.window.open_batch_files(subtitles)
 
     @staticmethod
     def _is_video_file(gfile) -> bool:

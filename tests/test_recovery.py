@@ -282,3 +282,47 @@ def test_recovery_store_revision_skips_serialization_when_unchanged(tmp_path, do
     store.clear()
     assert store._last_digest is None
     assert store._last_revision is None
+
+
+@pytest.mark.parametrize(
+    "encoding,expected_bom,sample",
+    [
+        ("utf-8", b"", "Hello 世界\r\n"),
+        ("utf-8-sig", b"\xef\xbb\xbf", "Hello 世界\n"),
+        ("utf-16-le", b"\xff\xfe", "Hello مرحبا\n"),
+        ("utf-16-be", b"\xfe\xff", "Hello مرحبا\n"),
+        ("utf-32-le", b"\xff\xfe\x00\x00", "Hello 日本語\n"),
+        ("utf-32-be", b"\x00\x00\xfe\xff", "Hello 日本語\n"),
+        ("cp1256", b"", "مرحبا بالعالم\n"),
+        ("cp1251", b"", "Привет мир\n"),
+        ("shift_jis", b"", "こんにちは\n"),
+    ],
+)
+def test_atomic_write_text_preserves_encodings_and_boms(
+    tmp_path, encoding, expected_bom, sample
+):
+    path = tmp_path / f"sub_{encoding}.srt"
+    atomic_write_text(path, sample, encoding=encoding)
+    raw = path.read_bytes()
+    if expected_bom:
+        assert raw.startswith(expected_bom)
+        assert raw[len(expected_bom):].decode(encoding.replace("-sig", "")) == sample
+    else:
+        assert raw.decode(encoding) == sample
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_atomic_write_text_utf8_sig_does_not_double_bom(tmp_path):
+    path = tmp_path / "bom.srt"
+    atomic_write_text(path, "\ufeffAlready BOM", encoding="utf-8-sig")
+    raw = path.read_bytes()
+    assert raw == b"\xef\xbb\xbfAlready BOM"
+
+
+def test_atomic_write_text_encode_error_leaves_original_and_no_temp(tmp_path):
+    path = tmp_path / "legacy.srt"
+    path.write_text("original", encoding="utf-8")
+    with pytest.raises(UnicodeEncodeError):
+        atomic_write_text(path, "مرحبا", encoding="ascii")
+    assert path.read_text(encoding="utf-8") == "original"
+    assert list(tmp_path.iterdir()) == [path]

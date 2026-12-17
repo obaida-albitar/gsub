@@ -139,6 +139,25 @@ foreach src : package_files
   )
 endforeach
 
+# Inject the configured localedir into the installed package so custom
+# Meson prefixes (--prefix=/opt/gsub) discover translations without relying
+# on XDG_DATA_DIRS.
+localedir_abs = get_option('prefix') / get_option('localedir')
+custom_target(
+  '_build_config.py',
+  output: '_build_config.py',
+  command: [
+    python,
+    '-c',
+    'import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('
+    + 'f"LOCALEDIR = {sys.argv[2]!r}" + chr(10), encoding="utf-8")',
+    '@OUTPUT@',
+    localedir_abs,
+  ],
+  install: true,
+  install_dir: python_dir / 'gsub',
+)
+
 # --- Translations -----------------------------------------------------------
 subdir('po')
 

@@ -32,10 +32,13 @@ pot:
 	for f in data/blueprints/*.blp; do \
 		blueprint-compiler compile --output "$$tmpdir/$$(basename "$${f%.blp}.ui")" "$$f"; \
 	done; \
+	(cd "$$tmpdir" && LC_ALL=C ls -1 *.ui) > "$$tmpdir/ui_files.txt"; \
 	xgettext --language=Glade --from-code=UTF-8 --keyword=_ --keyword=C_:1c,2 \
+		--directory="$$tmpdir" --files-from="$$tmpdir/ui_files.txt" \
 		--package-name=gsub --package-version=$(VERSION) \
-		--output=po/gsub.pot "$$tmpdir"/*.ui; \
-	xgettext --language=Python --from-code=UTF-8 --keyword=_ \
+		--output=po/gsub.pot; \
+	xgettext --language=Python --from-code=UTF-8 \
+		--keyword=_ --keyword=N_ --keyword=ngettext:1,2 \
 		--join-existing --package-name=gsub --package-version=$(VERSION) \
 		--files-from=po/POTFILES.in --output=po/gsub.pot; \
 	echo "Updated po/gsub.pot"

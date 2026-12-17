@@ -7,7 +7,7 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('PangoCairo', '1.0')
 
-from gi.repository import Gtk, Adw, PangoCairo, Gdk, GObject
+from gi.repository import Gtk, Adw, PangoCairo, Gdk, GLib, GObject
 from gsub.commands import (
     TimeShiftCommand,
     ScaleTimingCommand,
@@ -16,7 +16,7 @@ from gsub.commands import (
     BulkUpdateStylePropsCommand,
 )
 from gsub.models import ASSStyle
-from gsub.resources import get_translator, template_resource_path
+from gsub.resources import N_, get_ngettext, get_translator, template_resource_path
 from gsub.shortcuts import SECTION_ORDER, entries_for_section
 from gsub.timing_operations import fps_scale_factor
 from gsub.utils import merge_font_families, is_font_installed
@@ -38,24 +38,25 @@ import copy
 from typing import Optional
 
 _ = get_translator()
+ngettext = get_ngettext()
 
 
 _SHIFT_TARGETS: tuple[tuple[str, str], ...] = (
-    ("both", _("Both (Start & End)")),
-    ("start", _("Start Only")),
-    ("end", _("End Only")),
+    ("both", N_("Both (Start & End)")),
+    ("start", N_("Start Only")),
+    ("end", N_("End Only")),
 )
 
 _FPS_PRESETS: tuple[tuple[str, Optional[float]], ...] = (
-    ("23.976 fps (NTSC Film)", 24000.0 / 1001.0),
-    ("24.000 fps (Film)", 24.0),
-    ("25.000 fps (PAL)", 25.0),
-    ("29.970 fps (NTSC)", 30000.0 / 1001.0),
-    ("30.000 fps", 30.0),
-    ("50.000 fps", 50.0),
-    ("59.940 fps", 60000.0 / 1001.0),
-    ("60.000 fps", 60.0),
-    ("Custom", None),
+    (N_("23.976 fps (NTSC Film)"), 24000.0 / 1001.0),
+    (N_("24.000 fps (Film)"), 24.0),
+    (N_("25.000 fps (PAL)"), 25.0),
+    (N_("29.970 fps (NTSC)"), 30000.0 / 1001.0),
+    (N_("30.000 fps"), 30.0),
+    (N_("50.000 fps"), 50.0),
+    (N_("59.940 fps"), 60000.0 / 1001.0),
+    (N_("60.000 fps"), 60.0),
+    (N_("Custom"), None),
 )
 
 
@@ -156,7 +157,7 @@ class TimeShiftDialog(Adw.Dialog):
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
-        self.parent_window._show_toast(f"Time shifted by {offset_ms}ms")
+        self.parent_window._show_toast(_("Time shifted by %dms") % offset_ms)
 
         self.close()
 
@@ -252,7 +253,6 @@ class ScaleTimingDialog(Adw.Dialog):
         )
         self.multiplier_spin = Adw.SpinRow(
             title=_("Scale Factor"),
-            subtitle=_("1.0 keeps original speed; >1.0 stretches, <1.0 compresses"),
             digits=6,
             numeric=True,
             adjustment=Gtk.Adjustment(
@@ -263,10 +263,16 @@ class ScaleTimingDialog(Adw.Dialog):
                 page_increment=0.05,
             ),
         )
+        self.multiplier_spin.set_use_markup(False)
+        self.multiplier_spin.set_subtitle(
+            _("1.0 keeps original speed; >1.0 stretches, <1.0 compresses")
+        )
         self.multiplier_group.add(self.multiplier_spin)
         page.add(self.multiplier_group)
 
-        options_group = Adw.PreferencesGroup(title=_("Pivot & Preview"))
+        options_group = Adw.PreferencesGroup(
+            title=GLib.markup_escape_text(_("Pivot & Preview"))
+        )
         self.pivot_spin = Adw.SpinRow(
             title=_("Pivot Time (ms)"),
             subtitle=_("Anchor timestamp kept fixed during scaling (usually 0)"),
@@ -285,6 +291,7 @@ class ScaleTimingDialog(Adw.Dialog):
             subtitle="1.000000×",
             activatable=False,
         )
+        self.factor_preview_row.set_use_markup(False)
         options_group.add(self.pivot_spin)
         options_group.add(self.factor_preview_row)
         page.add(options_group)
@@ -475,7 +482,7 @@ class BulkApplyStyleDialog(Adw.Dialog):
 
         positions = self._resolve_positions()
         if not positions:
-            self.parent_window._show_toast("No subtitles selected")
+            self.parent_window._show_toast(_("No subtitles selected"))
             self.close()
             return
 
@@ -489,7 +496,7 @@ class BulkApplyStyleDialog(Adw.Dialog):
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
-        self.parent_window._show_toast(f"Applied style '{style_name}'")
+        self.parent_window._show_toast(_("Applied style '%s'") % style_name)
 
         self.close()
 
@@ -545,7 +552,7 @@ class BatchStylePropsDialog(Adw.Dialog):
         target_styles = self.style_props.get_target_styles()
         props = self.style_props.get_checked_props()
         if not target_styles or not props:
-            self.parent_window._show_toast("Nothing to apply")
+            self.parent_window._show_toast(_("Nothing to apply"))
             return
 
         cmd = BulkUpdateStylePropsCommand(self.document, target_styles, props)
@@ -555,8 +562,9 @@ class BatchStylePropsDialog(Adw.Dialog):
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
+        count = len(target_styles)
         self.parent_window._show_toast(
-            f"Updated {len(target_styles)} style{'s' if len(target_styles) != 1 else ''}"
+            ngettext("Updated %d style", "Updated %d styles", count) % count
         )
 
         self.close()
@@ -569,13 +577,13 @@ class ASSInfoDialog(Adw.Dialog):
     __gtype_name__ = 'GsubASSInfoDialog'
 
     COMMON_KEYS = [
-        ('Title', 'Title'),
-        ('ScriptType', 'Script Type'),
-        ('PlayResX', 'PlayResX (Width)'),
-        ('PlayResY', 'PlayResY (Height)'),
-        ('WrapStyle', 'Wrap Style'),
-        ('ScaledBorderAndShadow', 'Scaled Border And Shadow'),
-        ('YCbCr Matrix', 'YCbCr Matrix'),
+        ('Title', N_('Title')),
+        ('ScriptType', N_('Script Type')),
+        ('PlayResX', N_('PlayResX (Width)')),
+        ('PlayResY', N_('PlayResY (Height)')),
+        ('WrapStyle', N_('Wrap Style')),
+        ('ScaledBorderAndShadow', N_('Scaled Border And Shadow')),
+        ('YCbCr Matrix', N_('YCbCr Matrix')),
     ]
 
     # Template children (static editor rows).
@@ -595,7 +603,7 @@ class ASSInfoDialog(Adw.Dialog):
         self._info_rows = {}
         for key, label in self.COMMON_KEYS:
             row = Adw.EntryRow()
-            row.set_title(label)
+            row.set_title(_(label))
             row.set_text(str(self._metadata.get(key, "")))
             self.info_group.add(row)
             self._info_rows[key] = row
@@ -749,7 +757,7 @@ class ASSInfoDialog(Adw.Dialog):
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
-        self.parent_window._show_toast("Updated ASS metadata")
+        self.parent_window._show_toast(_("Updated ASS metadata"))
 
         self.close()
 
@@ -803,14 +811,20 @@ class ASSStylesDialog(Adw.Dialog):
 
         # Local editable copies of the styles.
         self._styles = [copy.deepcopy(s) for s in (self.document.styles or [])]
+        had_styles = bool(self._styles)
         if not self._styles:
             self._styles = [ASSStyle()]
 
         self._selected_style_index = 0
         self._updating_style_ui = False
-        # old name -> new name for styles renamed during this edit; applied
-        # on Apply so dialogue entries keep referencing the renamed style.
-        self._renames: dict = {}
+        self._preview_css_provider = None
+        # Track each original style copy's name at dialog open so style_renames
+        # is computed once on Apply without recording keystroke prefixes.
+        self._original_names: dict[int, str] = (
+            {id(s): s.name for s in self._styles} if had_styles else {}
+        )
+        self.connect("closed", self._cleanup_preview_css)
+        self.connect("destroy", self._cleanup_preview_css)
 
         # --- Style selector (dropdown) ---
         self._style_model = Gtk.StringList.new([s.name for s in self._styles])
@@ -961,8 +975,8 @@ class ASSStylesDialog(Adw.Dialog):
         else:
             self.font_warning.set_visible(True)
             self.font_warning.set_text(
-                f"Font “{fontname}” is not installed on this system — the "
-                f"preview may differ and it will be kept as-is in the file."
+                _("Font “%s” is not installed on this system — the "
+                  "preview may differ and it will be kept as-is in the file.") % fontname
             )
 
     def _on_style_field_changed(self, *args):
@@ -1002,19 +1016,25 @@ class ASSStylesDialog(Adw.Dialog):
 
         # Keep the dropdown label in sync when the name changes.
         if new_name != prev_name:
-            self._style_model.splice(self._selected_style_index, 1, [new_name])
-            self._record_rename(prev_name, new_name)
+            self._updating_style_ui = True
+            try:
+                self._style_model.splice(self._selected_style_index, 1, [new_name])
+            finally:
+                self._updating_style_ui = False
 
         self._clear_error()
         self._update_font_warning(style.fontname)
         self._update_preview()
 
-    def _record_rename(self, old_name: str, new_name: str) -> None:
-        """Track a style rename, resolving chains (a→b then b→c to a→c)."""
-        for prev_old, prev_new in list(self._renames.items()):
-            if prev_new == old_name:
-                self._renames[prev_old] = new_name
-        self._renames[old_name] = new_name
+    def _compute_style_renames(self) -> dict[str, str]:
+        """Compute original-to-final style renames once on Apply."""
+        renames: dict[str, str] = {}
+        for style in self._styles:
+            orig_name = self._original_names.get(id(style))
+            final_name = (style.name or "").strip()
+            if orig_name is not None and final_name and final_name != orig_name:
+                renames[orig_name] = final_name
+        return renames
 
     # --- Add / remove ------------------------------------------------------
 
@@ -1089,7 +1109,8 @@ class ASSStylesDialog(Adw.Dialog):
         if len(self._styles) <= 1:
             return
         idx = self._selected_style_index
-        self._styles.pop(idx)
+        removed = self._styles.pop(idx)
+        self._original_names.pop(id(removed), None)
         self._style_model.splice(idx, 1, [])
         self._set_selected_style_index(max(0, idx - 1))
         self._load_style_into_editor()
@@ -1123,16 +1144,27 @@ class ASSStylesDialog(Adw.Dialog):
 
     # --- Preview -----------------------------------------------------------
 
+    def _cleanup_preview_css(self, *_args) -> None:
+        """Remove the display-level preview CSS provider when the dialog closes."""
+        provider = getattr(self, "_preview_css_provider", None)
+        if provider is not None:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                Gtk.StyleContext.remove_provider_for_display(display, provider)
+            self._preview_css_provider = None
+
     def _update_preview(self) -> None:
         if not hasattr(self, 'preview_label'):
             return
-        if not hasattr(self, '_preview_css_provider'):
+        if getattr(self, '_preview_css_provider', None) is None:
             self._preview_css_provider = Gtk.CssProvider()
-            Gtk.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(),
-                self._preview_css_provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-            )
+            display = Gdk.Display.get_default()
+            if display is not None:
+                Gtk.StyleContext.add_provider_for_display(
+                    display,
+                    self._preview_css_provider,
+                    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+                )
         try:
             style = self._styles[self._selected_style_index]
         except IndexError:
@@ -1163,6 +1195,7 @@ class ASSStylesDialog(Adw.Dialog):
 
         # Sanitize every edited style defensively before applying.
         sanitized = [ASSStyle.from_fields(s.to_fields()) for s in self._styles]
+        style_renames = self._compute_style_renames()
 
         cmd = ReplaceASSHeaderCommand(
             self.document,
@@ -1170,7 +1203,7 @@ class ASSStylesDialog(Adw.Dialog):
             aegisub_project_garbage=getattr(self.document, 'aegisub_project_garbage', {}),
             styles=sanitized,
             fallback_style='Default',
-            style_renames=self._renames,
+            style_renames=style_renames,
         )
         self.parent_window.command_manager.execute(cmd)
 
@@ -1179,10 +1212,12 @@ class ASSStylesDialog(Adw.Dialog):
         self.parent_window.editor_panel.set_document_context(self.document.format, style_names)
 
         self.parent_window.subtitle_list.refresh(preserve_selection=True)
+        if hasattr(self.parent_window, "_update_editor_after_change"):
+            self.parent_window._update_editor_after_change()
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
-        self.parent_window._show_toast("Updated ASS styles")
+        self.parent_window._show_toast(_("Updated ASS styles"))
 
         self.close()
 
@@ -1224,10 +1259,10 @@ class TrackSelectionDialog(Adw.Dialog):
         self.selected_subtitle = current_subtitle
 
         self.audio_group.set_description(
-            f"Select an audio track ({len(audio_tracks)} available)"
+            _("Select an audio track (%d available)") % len(audio_tracks)
         )
         self.subtitle_group.set_description(
-            f"Select a subtitle track ({len(subtitle_tracks)} available)"
+            _("Select a subtitle track (%d available)") % len(subtitle_tracks)
         )
 
         # "None / Mute" option for audio
@@ -1245,17 +1280,16 @@ class TrackSelectionDialog(Adw.Dialog):
         self.audio_check_group = [none_audio_check]
         for i, track in enumerate(audio_tracks):
             row = Adw.ActionRow()
+            row.set_use_markup(False)
 
             # Track dictionaries are produced by libmpv track discovery
             # (see VideoPlayerWidget.get_available_tracks).
             track_index = track.get('index', 0)
-            track_title = track.get('title') or f"Track {track_index}"
+            track_title = track.get('title') or (_("Track %d") % track_index)
             track_language = track.get('language')
             track_codec = track.get('codec')
 
-            # Escape ampersands in title to prevent markup parsing errors
-            title = track_title.replace('&', '&amp;')
-            row.set_title(title)
+            row.set_title(track_title)
 
             # Build subtitle with language and codec info
             subtitle_parts = []
@@ -1279,8 +1313,8 @@ class TrackSelectionDialog(Adw.Dialog):
 
         # "None" option for subtitles
         none_row = Adw.ActionRow()
-        none_row.set_title("None")
-        none_row.set_subtitle("No embedded subtitles")
+        none_row.set_title(_("None"))
+        none_row.set_subtitle(_("No embedded subtitles"))
         none_check = Gtk.CheckButton()
         none_check.set_active(current_subtitle == -1)
         none_check.connect("toggled", self._on_subtitle_track_selected, -1)
@@ -1293,17 +1327,16 @@ class TrackSelectionDialog(Adw.Dialog):
         # Create radio buttons for subtitle tracks
         for i, track in enumerate(subtitle_tracks):
             row = Adw.ActionRow()
+            row.set_use_markup(False)
 
             # Track dictionaries are produced by libmpv track discovery
             # (see VideoPlayerWidget.get_available_tracks).
             track_index = track.get('index', 0)
-            track_title = track.get('title') or f"Track {track_index}"
+            track_title = track.get('title') or (_("Track %d") % track_index)
             track_language = track.get('language')
             track_codec = track.get('codec')
 
-            # Escape ampersands in title to prevent markup parsing errors
-            title = track_title.replace('&', '&amp;')
-            row.set_title(title)
+            row.set_title(track_title)
 
             # Build subtitle with language and codec info
             subtitle_parts = []

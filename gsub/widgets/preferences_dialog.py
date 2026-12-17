@@ -17,31 +17,31 @@ from gsub.preferences import (  # noqa: E402
     save_preferences,
 )
 from gsub.quality import QualitySettings  # noqa: E402
-from gsub.resources import get_translator, template_resource_path  # noqa: E402
+from gsub.resources import N_, get_translator, template_resource_path  # noqa: E402
 
 _ = get_translator()
 
 FORMAT_CHOICES: tuple[tuple[str, str], ...] = (
-    ("srt", "SubRip (.srt)"),
-    ("ass", "Advanced SubStation Alpha (.ass)"),
-    ("ssa", "SubStation Alpha (.ssa)"),
-    ("vtt", "WebVTT (.vtt)"),
+    ("srt", N_("SubRip (.srt)")),
+    ("ass", N_("Advanced SubStation Alpha (.ass)")),
+    ("ssa", N_("SubStation Alpha (.ssa)")),
+    ("vtt", N_("WebVTT (.vtt)")),
 )
 
 ENCODING_CHOICES: tuple[tuple[str, str], ...] = (
-    ("auto", "Auto-detect"),
-    ("utf-8", "UTF-8"),
-    ("utf-8-sig", "UTF-8 with BOM"),
-    ("utf-16-le", "UTF-16 LE"),
-    ("utf-16-be", "UTF-16 BE"),
-    ("cp1252", "Windows-1252"),
-    ("cp1256", "Windows-1256 (Arabic)"),
-    ("cp1251", "Windows-1251 (Cyrillic)"),
-    ("iso-8859-1", "ISO-8859-1"),
-    ("iso-8859-6", "ISO-8859-6"),
-    ("shift_jis", "Shift-JIS"),
-    ("gbk", "GBK"),
-    ("euc-kr", "EUC-KR"),
+    ("auto", N_("Auto-detect")),
+    ("utf-8", N_("UTF-8")),
+    ("utf-8-sig", N_("UTF-8 with BOM")),
+    ("utf-16-le", N_("UTF-16 LE")),
+    ("utf-16-be", N_("UTF-16 BE")),
+    ("cp1252", N_("Windows-1252")),
+    ("cp1256", N_("Windows-1256 (Arabic)")),
+    ("cp1251", N_("Windows-1251 (Cyrillic)")),
+    ("iso-8859-1", N_("ISO-8859-1")),
+    ("iso-8859-6", N_("ISO-8859-6")),
+    ("shift_jis", N_("Shift-JIS")),
+    ("gbk", N_("GBK")),
+    ("euc-kr", N_("EUC-KR")),
 )
 
 
@@ -121,9 +121,10 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
     def _rebuild_encoding_model(self, current_encoding: str) -> None:
         choices = list(ENCODING_CHOICES)
-        known_codes = {code.lower() for code, _label in choices}
-        if current_encoding and current_encoding.lower() not in known_codes:
-            choices.append((current_encoding, current_encoding))
+        known_codes = {code.lower().replace("_", "-") for code, _label in choices}
+        norm = (current_encoding or "").strip().lower().replace("_", "-")
+        if norm and norm not in known_codes:
+            choices.append((current_encoding.strip(), current_encoding.strip()))
         self._encoding_choices = choices
         self.default_encoding_row.set_model(
             Gtk.StringList.new([_(label) for _code, label in choices])
@@ -139,8 +140,9 @@ class PreferencesDialog(Adw.PreferencesDialog):
             self.default_new_format_row.set_selected(fmt_idx)
 
             self._rebuild_encoding_model(prefs.default_encoding)
-            enc_codes = [code.lower() for code, _label in self._encoding_choices]
-            enc_idx = enc_codes.index(prefs.default_encoding.lower()) if prefs.default_encoding.lower() in enc_codes else 0
+            enc_codes = [code.lower().replace("_", "-") for code, _label in self._encoding_choices]
+            norm_enc = (prefs.default_encoding or "").strip().lower().replace("_", "-")
+            enc_idx = enc_codes.index(norm_enc) if norm_enc in enc_codes else 0
             self.default_encoding_row.set_selected(enc_idx)
 
             self.recent_files_limit_row.set_value(prefs.recent_files_limit)
