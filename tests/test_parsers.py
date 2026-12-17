@@ -648,3 +648,76 @@ Dialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Top center
         doc = ASSParser.parse(ssa_content)
         assert doc.format == SubtitleFormat.SSA
         assert doc.styles[0].alignment == 8  # SSA 6 -> ASS 8
+
+    @pytest.mark.unit
+    @pytest.mark.parser
+    def test_ass_fonts_and_graphics_uuencoded_bracket_lines_do_not_hijack_section(self):
+        """Regression: uuencoded [Fonts]/[Graphics] lines matching [...] must stay in section."""
+        content = """[Script Info]
+Title: Embedded Font Test
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello
+
+[Fonts]
+fontname: TestFont_0.ttf
+[A8!2#4567890ABCDEFGHIJ]
+[ABCDEF123456+._-XYZ]
+[[BRACKETED]]
+
+[Graphics]
+filename: badge.png
+[G9@!$%^&*()_+-=123]
+[PUREUPPER12345]
+
+[Aegisub Extradata]
+Data: 0,Key,Val
+"""
+        doc = ASSParser.parse(content)
+        assert list(doc.extra_sections.keys()) == [
+            "[Fonts]",
+            "[Graphics]",
+            "[Aegisub Extradata]",
+        ]
+        assert "[A8!2#4567890ABCDEFGHIJ]" in doc.extra_sections["[Fonts]"]
+        assert "[ABCDEF123456+._-XYZ]" in doc.extra_sections["[Fonts]"]
+        assert "[[BRACKETED]]" in doc.extra_sections["[Fonts]"]
+        assert "[G9@!$%^&*()_+-=123]" in doc.extra_sections["[Graphics]"]
+        assert "[PUREUPPER12345]" in doc.extra_sections["[Graphics]"]
+
+        serialized = ASSParser.serialize(doc)
+        assert "\n\n[A8!2#4567890ABCDEFGHIJ]" not in serialized
+        assert "\n\n[ABCDEF123456+._-XYZ]" not in serialized
+        doc2 = ASSParser.parse(serialized)
+        assert doc2.extra_sections == doc.extra_sections
+
+    @pytest.mark.unit
+    @pytest.mark.parser
+    def test_ass_lowercase_scripttype_with_v4_styles_stays_ass_and_strips_cr_on_serialize(self):
+        """Regression: case-insensitive ScriptType lookup and \\r stripping in ASS text."""
+        content = """[Script Info]
+Title: Case Test
+scripttype: v4.00+
+
+[V4 Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,1,2,0,2,10,10,10,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello
+"""
+        doc = ASSParser.parse(content)
+        assert doc.format == SubtitleFormat.ASS
+
+        doc.entries[0].text = "Line 1\r\nLine 2\rEnd"
+        serialized = ASSParser.serialize(doc)
+        assert "\r" not in serialized
+        assert "Line 1\\NLine 2End" in serialized
+        assert serialized.lower().count("scripttype:") == 1

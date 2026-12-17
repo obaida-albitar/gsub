@@ -179,10 +179,41 @@ def _family_matches(a: Optional[str], b: Optional[str]) -> bool:
     return a in ("ass", "ssa") and b in ("ass", "ssa")
 
 
+def _pick_candidate(
+    candidates: List[tuple[int, SubtitleTrack]], title: str, idx: object
+) -> SubtitleTrack:
+    """Disambiguate multiple matching tracks by title, then subtitle/stream index."""
+    if len(candidates) == 1:
+        return candidates[0][1]
+
+    if title:
+        title_matches = [
+            (pos, track)
+            for pos, track in candidates
+            if (track.title or "").strip().lower() == title
+        ]
+        if len(title_matches) == 1:
+            return title_matches[0][1]
+        if title_matches:
+            candidates = title_matches
+
+    if isinstance(idx, int):
+        for pos, track in candidates:
+            if pos == idx:
+                return track
+        for _pos, track in candidates:
+            if track.index == idx:
+                return track
+
+    return candidates[0][1]
+
+
 def _match_track(tracks: List[SubtitleTrack], gst_track_info: dict) -> Optional[SubtitleTrack]:
     if not tracks:
         return None
     lang = (gst_track_info.get("language") or "").lower()
+    title = (gst_track_info.get("title") or "").strip().lower()
+    idx = gst_track_info.get("index")
     raw_codec = gst_track_info.get("codec")
     has_codec = bool(raw_codec and str(raw_codec).strip())
     fam = _gst_family(raw_codec)
@@ -190,20 +221,29 @@ def _match_track(tracks: List[SubtitleTrack], gst_track_info: dict) -> Optional[
     if has_codec and fam is None:
         return None
 
+    indexed_tracks = list(enumerate(tracks))
+
     if lang:
-        for track in tracks:
-            if (track.language or "").lower() == lang and (
-                fam is None or _family_matches(track.codec_family, fam)
-            ):
-                return track
+        lang_candidates = [
+            (pos, track)
+            for pos, track in indexed_tracks
+            if (track.language or "").lower() == lang
+            and (fam is None or _family_matches(track.codec_family, fam))
+        ]
+        if lang_candidates:
+            return _pick_candidate(lang_candidates, title, idx)
+
     if fam:
-        for track in tracks:
-            if _family_matches(track.codec_family, fam):
-                return track
+        fam_candidates = [
+            (pos, track)
+            for pos, track in indexed_tracks
+            if _family_matches(track.codec_family, fam)
+        ]
+        if fam_candidates:
+            return _pick_candidate(fam_candidates, title, idx)
 
     # Positional fallback only when codec metadata is absent.
     if fam is None:
-        idx = gst_track_info.get("index")
         if isinstance(idx, int) and 0 <= idx < len(tracks):
             return tracks[idx]
     return None
@@ -249,4 +289,9 @@ def extract_track_by_gst(path: str, gst_track_info: dict, out_path: str) -> str:
             )
         raise ExtractionError("Selected subtitle track was not found in the file")
 
-    return backend.extract_track(path, match.index, out_path)
+    try:
+        return backend.extract_track(path, match.index, out_path)
+    except ExtractionError:
+        raise
+    except Exception as exc:
+        raise ExtractionError(f"Failed to extract subtitle track: {exc}") from exc

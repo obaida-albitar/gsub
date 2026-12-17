@@ -146,3 +146,42 @@ class TestExtractMkvFonts:
     def test_cleanup_font_dir_tolerates_none_and_missing(self, tmp_path):
         mkv_fonts.cleanup_font_dir(None)
         mkv_fonts.cleanup_font_dir(str(tmp_path / "nonexistent"))
+
+    def test_collision_loop_never_overwrites_existing_suffixed_font(
+        self, monkeypatch, tmp_path
+    ):
+        streams = [
+            _FakeAttachmentStream(name="Foo_2.ttf", mimetype="font/ttf", data=b"ORIG_FOO_2"),
+            _FakeAttachmentStream(name="Foo.ttf", mimetype="font/ttf", data=b"ORIG_FOO"),
+            _FakeAttachmentStream(name="Foo.ttf", mimetype="font/ttf", data=b"DUP_FOO"),
+        ]
+        container = _FakeContainer(streams)
+        monkeypatch.setattr(mkv_fonts, "av", types.SimpleNamespace(open=lambda _p: container))
+
+        dest = tmp_path / "fonts"
+        font_dir, paths = mkv_fonts.extract_mkv_fonts("/movie.mkv", dest_dir=str(dest))
+        assert font_dir == str(dest)
+        assert sorted(os.path.basename(p) for p in paths) == [
+            "Foo.ttf", "Foo_2.ttf", "Foo_3.ttf",
+        ]
+        assert (dest / "Foo_2.ttf").read_bytes() == b"ORIG_FOO_2"
+        assert (dest / "Foo.ttf").read_bytes() == b"ORIG_FOO"
+        assert (dest / "Foo_3.ttf").read_bytes() == b"DUP_FOO"
+
+    def test_single_bad_attachment_does_not_discard_other_fonts(
+        self, monkeypatch, tmp_path
+    ):
+        streams = [
+            _FakeAttachmentStream(name="Good1.ttf", mimetype="font/ttf", data=b"G1"),
+            _FakeAttachmentStream(name=("A" * 300) + ".ttf", mimetype="font/ttf", data=b"BAD"),
+            _FakeAttachmentStream(name="Good2.ttf", mimetype="font/ttf", data=b"G2"),
+        ]
+        container = _FakeContainer(streams)
+        monkeypatch.setattr(mkv_fonts, "av", types.SimpleNamespace(open=lambda _p: container))
+
+        dest = tmp_path / "fonts"
+        font_dir, paths = mkv_fonts.extract_mkv_fonts("/movie.mkv", dest_dir=str(dest))
+        assert font_dir == str(dest)
+        assert sorted(os.path.basename(p) for p in paths) == ["Good1.ttf", "Good2.ttf"]
+        assert (dest / "Good1.ttf").read_bytes() == b"G1"
+        assert (dest / "Good2.ttf").read_bytes() == b"G2"

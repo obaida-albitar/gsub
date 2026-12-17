@@ -18,7 +18,6 @@ from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCod
 logger = logging.getLogger(__name__)
 
 _ASS_ONLY_METADATA_KEYS = frozenset({
-    "Title",
     "ScriptType",
     "WrapStyle",
     "ScaledBorderAndShadow",
@@ -53,7 +52,7 @@ class VTTParser:
             content = content[1:]
         content = content.replace('\r\n', '\n').replace('\r', '\n')
 
-        raw_blocks = re.split(r'\n[ \t]*\n', content.strip())
+        raw_blocks = re.split(r'\n(?:[ \t]*\n)+', content.strip())
         if not raw_blocks:
             return document
 
@@ -79,11 +78,24 @@ class VTTParser:
                 continue
 
             lines = block.split('\n')
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            if not lines:
+                continue
             head = lines[0].strip()
 
             # Preserve NOTE / STYLE / REGION blocks in extra_sections.
             if head == 'NOTE' or head.startswith(('NOTE ', 'NOTE\t')):
-                note_body = '\n'.join(lines)[4:].lstrip(' \t\n')
+                first_rest = head[4:].lstrip(' \t')
+                remaining = lines[1:]
+                if first_rest and remaining:
+                    note_body = '\n'.join([first_rest, *remaining])
+                elif first_rest:
+                    note_body = first_rest
+                elif remaining:
+                    note_body = '\n'.join(remaining).lstrip('\n')
+                else:
+                    note_body = ''
                 document.extra_sections.setdefault('NOTE', []).append(note_body)
                 continue
             if head == 'STYLE' or head.startswith(('STYLE ', 'STYLE\t')):
@@ -177,14 +189,20 @@ class VTTParser:
 
         for entry in document.entries:
             if entry.identifier:
-                lines.append(entry.identifier)
+                ident = re.sub(r'[\r\n]+', ' ', entry.identifier)
+                ident = re.sub(r'-{2,}>', '->', ident).strip()
+                if ident:
+                    lines.append(ident)
             start_str = cls._format_timecode(entry.start_time)
             end_str = cls._format_timecode(entry.end_time)
             if entry.cue_settings:
                 lines.append(f"{start_str} --> {end_str} {entry.cue_settings}")
             else:
                 lines.append(f"{start_str} --> {end_str}")
-            lines.append(entry.text)
+            cue_text = (entry.text or "").replace('\r\n', '\n').replace('\r', '\n')
+            cue_text = re.sub(r'\n(?:[ \t]*\n)+', '\n', cue_text).strip('\n')
+            if cue_text.strip():
+                lines.append(cue_text)
             lines.append('')
 
         return '\n'.join(lines)

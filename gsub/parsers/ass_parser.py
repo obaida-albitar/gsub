@@ -26,6 +26,14 @@ _KNOWN_SECTIONS = frozenset({
     '[v4 styles]',
     '[events]',
 })
+_BINARY_SECTIONS = frozenset({
+    '[fonts]',
+    '[graphics]',
+})
+_STANDARD_SECTIONS = _KNOWN_SECTIONS | _BINARY_SECTIONS | frozenset({
+    '[aegisub extradata]',
+})
+_SECTION_HEADER_RE = re.compile(r'^\[[A-Za-z][A-Za-z0-9 +._-]*\]$')
 
 
 class ASSParser:
@@ -138,18 +146,28 @@ class ASSParser:
                 continue
 
             first = line[0]
-            # Section headers (must end with ']' so ASS uuencoded '[' lines
-            # inside [Fonts]/[Graphics] cannot hijack current_section).
+            # Section headers: restrict to valid ASS section syntax and, while
+            # inside [Fonts]/[Graphics], require either a standard section name
+            # or a lowercase letter/space (ASS uuencoding maps 6-bit values to
+            # ASCII 33..96 which can start with '[' and end with ']' but never
+            # contains lowercase letters or spaces).
             if first == '[' and line.endswith(']'):
-                current_section_raw = line
-                current_section = line.lower()
-                if current_section == '[v4 styles]':
-                    saw_v4_styles = True
-                elif current_section == '[v4+ styles]':
-                    saw_v4_plus_styles = True
-                elif current_section not in known_sections:
-                    document.extra_sections.setdefault(current_section_raw, [])
-                continue
+                is_header = bool(_SECTION_HEADER_RE.match(line))
+                if is_header and current_section in _BINARY_SECTIONS:
+                    is_header = (
+                        line.lower() in _STANDARD_SECTIONS
+                        or any(ch.islower() or ch == ' ' for ch in line)
+                    )
+                if is_header:
+                    current_section_raw = line
+                    current_section = line.lower()
+                    if current_section == '[v4 styles]':
+                        saw_v4_styles = True
+                    elif current_section == '[v4+ styles]':
+                        saw_v4_plus_styles = True
+                    elif current_section not in known_sections:
+                        document.extra_sections.setdefault(current_section_raw, [])
+                    continue
 
             # Unknown/raw sections ([Fonts], [Graphics], [Aegisub Extradata], etc.)
             # are preserved verbatim, including lines starting with ';'.
@@ -362,10 +380,14 @@ class ASSParser:
 
         # Infer SSA format if [V4 Styles] was present without [V4+ Styles]
         # and ScriptType was not explicitly v4.00+.
+        script_type_val = next(
+            (v for k, v in document.metadata.items() if k.lower() == 'scripttype'),
+            '',
+        )
         if (
             saw_v4_styles
             and not saw_v4_plus_styles
-            and document.metadata.get('ScriptType', '').strip().lower() != 'v4.00+'
+            and script_type_val.strip().lower() != 'v4.00+'
         ):
             document.format = SubtitleFormat.SSA
 
@@ -640,14 +662,17 @@ class ASSParser:
             'YCbCr Matrix': 'None',
         }
 
-        merged = dict(defaults)
-        merged.update(document.metadata or {})
+        meta = document.metadata or {}
+        meta_lower_keys = {k.lower(): k for k in meta}
+        merged = {k: v for k, v in defaults.items() if k.lower() not in meta_lower_keys}
+        merged.update(meta)
+        st_key = meta_lower_keys.get('scripttype', 'ScriptType')
         if is_ssa:
-            if merged.get('ScriptType', '').strip().lower() in ('', 'v4.00+'):
-                merged['ScriptType'] = 'v4.00'
+            if merged.get(st_key, '').strip().lower() in ('', 'v4.00+'):
+                merged[st_key] = 'v4.00'
         else:
-            if merged.get('ScriptType', '').strip().lower() in ('', 'v4.00'):
-                merged['ScriptType'] = 'v4.00+'
+            if merged.get(st_key, '').strip().lower() in ('', 'v4.00'):
+                merged[st_key] = 'v4.00+'
 
         # Preserve the original [Script Info] key order; only then emit any
         # keys not seen in the source (defaults / newly added) deterministically.
@@ -707,6 +732,8 @@ class ASSParser:
         append = lines.append
         for entry in document.entries:
             text = entry.text
+            if '\r' in text:
+                text = text.replace('\r', '')
             if '\n' in text:
                 text = text.replace('\n', '\\N')
             st = entry.start_time

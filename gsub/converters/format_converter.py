@@ -42,8 +42,7 @@ _NAMED_COLORS_BGR = {
 }
 
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
-_FONT_OPEN_RE = re.compile(r"<font\b([^>]*)>", re.IGNORECASE)
-_FONT_CLOSE_RE = re.compile(r"</font\s*>", re.IGNORECASE)
+_FONT_TAG_RE = re.compile(r"<(/?)font(?=\s|/?>)([^>]*)>", re.IGNORECASE)
 _FONT_COLOR_ATTR_RE = re.compile(
     r"""color\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE
 )
@@ -89,24 +88,53 @@ def srt_to_ass_text(text: str) -> str:
 
     result = _SIMPLE_HTML_TAG_RE.sub(_replace_simple, result)
 
-    def _replace_font(match: re.Match) -> str:
-        attrs = match.group(1) or ""
+    font_stack: list[dict[str, str]] = []
+
+    def _replace_font_tag(match: re.Match) -> str:
+        is_closing = bool(match.group(1))
+        attrs = match.group(2) or ""
+        if is_closing:
+            if not font_stack:
+                return ""
+            closed = font_stack.pop()
+            if not closed:
+                return ""
+            reset_parts: list[str] = []
+            for key in closed:
+                restored = None
+                for frame in reversed(font_stack):
+                    if key in frame:
+                        restored = frame[key]
+                        break
+                if restored is not None:
+                    reset_parts.append(f"\\{key}{restored}")
+                else:
+                    reset_parts.append(f"\\{key}")
+            return f"{{{''.join(reset_parts)}}}"
+
+        self_closing = attrs.rstrip().endswith("/")
+        opened: dict[str, str] = {}
         parts: list[str] = []
         color_m = _FONT_COLOR_ATTR_RE.search(attrs)
         if color_m:
             raw_color = next((g for g in color_m.groups() if g is not None), "")
             bgr = _html_color_to_ass_bgr(raw_color)
             if bgr is not None:
-                parts.append(f"\\c&H{bgr}&")
+                val = f"&H{bgr}&"
+                opened["c"] = val
+                parts.append(f"\\c{val}")
         size_m = _FONT_SIZE_ATTR_RE.search(attrs)
         if size_m:
             raw_size = next((g for g in size_m.groups() if g is not None), "").strip()
             if raw_size.isdigit() and int(raw_size) > 0:
-                parts.append(f"\\fs{int(raw_size)}")
+                val = str(int(raw_size))
+                opened["fs"] = val
+                parts.append(f"\\fs{val}")
+        if not self_closing:
+            font_stack.append(opened)
         return f"{{{''.join(parts)}}}" if parts else ""
 
-    result = _FONT_OPEN_RE.sub(_replace_font, result)
-    result = _FONT_CLOSE_RE.sub(r"{\\c}", result)
+    result = _FONT_TAG_RE.sub(_replace_font_tag, result)
     return html.unescape(result)
 
 
@@ -164,8 +192,8 @@ class FormatConverter:
 
             target.entries.append(SubtitleEntry(
                 index=len(target.entries) + 1,
-                start_time=entry.start_time,
-                end_time=entry.end_time,
+                start_time=copy.copy(entry.start_time),
+                end_time=copy.copy(entry.end_time),
                 text=clean_text,
             ))
 
@@ -188,8 +216,8 @@ class FormatConverter:
 
             target.entries.append(SubtitleEntry(
                 index=len(target.entries) + 1,
-                start_time=entry.start_time,
-                end_time=entry.end_time,
+                start_time=copy.copy(entry.start_time),
+                end_time=copy.copy(entry.end_time),
                 text=clean_text,
                 cue_settings=entry.cue_settings,
                 identifier=entry.identifier,
@@ -223,8 +251,8 @@ class FormatConverter:
             for entry in source.entries:
                 target.entries.append(SubtitleEntry(
                     index=entry.index,
-                    start_time=entry.start_time,
-                    end_time=entry.end_time,
+                    start_time=copy.copy(entry.start_time),
+                    end_time=copy.copy(entry.end_time),
                     text=entry.text,
                     style=entry.style or "Default",
                     margin_l=entry.margin_l,
@@ -275,8 +303,8 @@ class FormatConverter:
             for entry in source.entries:
                 target.entries.append(SubtitleEntry(
                     index=entry.index,
-                    start_time=entry.start_time,
-                    end_time=entry.end_time,
+                    start_time=copy.copy(entry.start_time),
+                    end_time=copy.copy(entry.end_time),
                     text=srt_to_ass_text(entry.text),
                     style=entry.style or "Default",
                     margin_l=getattr(entry, "margin_l", 0),
@@ -340,13 +368,16 @@ class FormatConverter:
                     break
                 block = text[i + 1:close]
                 for tag in parse_override_block(block):
-                    if tag.name == "p" and tag.args:
-                        try:
-                            drawing = int(tag.args[0]) >= 1
-                            if drawing:
-                                had_drawing = True
-                        except ValueError:
-                            pass
+                    if tag.name == "p":
+                        if not tag.args or not tag.args[0].strip():
+                            drawing = False
+                        else:
+                            try:
+                                drawing = float(tag.args[0]) >= 1
+                                if drawing:
+                                    had_drawing = True
+                            except ValueError:
+                                pass
                     elif tag.name == "r":
                         drawing = False
                 i = close + 1

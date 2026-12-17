@@ -29,12 +29,13 @@ _KNOWN_TAG_NAMES = frozenset({
     '1a', '1c', '2a', '2c', '3a', '3c', '4a', '4c', 'a', 'alpha', 'an', 'b',
     'be', 'blur', 'bord', 'c', 'clip', 'fax', 'fay', 'fe', 'fn', 'fr', 'frx',
     'fry', 'frz', 'fs', 'fscx', 'fscy', 'fsp', 'i', 'iclip', 'k', 'kf', 'ko',
-    'move', 'org', 'p', 'pbo', 'pos', 'q', 'r', 's', 'shad', 't', 'u',
+    'kt', 'move', 'org', 'p', 'pbo', 'pos', 'q', 'r', 's', 'shad', 't', 'u',
     'wrapstyle', 'xbord', 'xshad', 'ybord', 'yshad', 'K',
 })
 _KNOWN_TAG_RE = re.compile(
     r'^(' + '|'.join(sorted(_KNOWN_TAG_NAMES, key=len, reverse=True)) + r')'
-    r'(?:\((.*)\))?(.*)$'
+    r'(?:\((.*)\))?(.*)$',
+    re.IGNORECASE,
 )
 # Generic fallback: an optional digit prefix 1-4 (colour/alpha tags like \3c)
 # followed by letters only, so "\fs12" splits as name "fs" + args "12" rather
@@ -89,11 +90,11 @@ def _parse_paren_args(arg_str: str) -> List[str]:
 
 
 def _parse_t_children(args: List[str], block_index: int) -> List[OverrideTag]:
-    """Parse nested override tags inside a ``\\t(...)`` tag's arguments."""
+    """Parse direct nested override tags inside a ``\\t(...)`` tag's arguments."""
     children: List[OverrideTag] = []
     for arg in args:
         if '\\' in arg:
-            _append_block_tags(arg, block_index, children, recursive=True)
+            _append_block_tags(arg, block_index, children, recursive=True, flatten=False)
     return children
 
 
@@ -125,11 +126,10 @@ def parse_tag_segment(
         arg_str = match.group(2)
         if arg_str is not None:
             args = _parse_paren_args(arg_str)
-            raw = '\\' + raw_name + '(' + arg_str + ')'
         else:
             trailing = match.group(3) or ''
             args = [trailing] if trailing else []
-            raw = '\\' + raw_name + trailing
+        raw = '\\' + segment
         children = _parse_t_children(args, block_index) if (recursive and name == 't') else None
         return OverrideTag(name=name, args=args, raw=raw, block_index=block_index, children=children)
 
@@ -145,12 +145,7 @@ def parse_tag_segment(
                     if close != -1:
                         arg_str = rest[1:close]
                         args = _parse_paren_args(arg_str)
-                        raw_prefix = segment[:len(prefix)]
-                        raw = (
-                            '\\' + segment
-                            if close == len(rest) - 1
-                            else '\\' + raw_prefix + '(' + arg_str + ')'
-                        )
+                        raw = '\\' + segment
                         children = (
                             _parse_t_children(args, block_index)
                             if (recursive and prefix == 't')
@@ -179,11 +174,10 @@ def parse_tag_segment(
     arg_str = match.group(2)
     if arg_str is not None:
         args = _parse_paren_args(arg_str)
-        raw = '\\' + raw_name + '(' + arg_str + ')'
     else:
         trailing = match.group(3) or ''
         args = [trailing] if trailing else []
-        raw = '\\' + raw_name + trailing
+    raw = '\\' + segment
     name = raw_name.lower()
     children = _parse_t_children(args, block_index) if (recursive and name == 't') else None
     return OverrideTag(name=name, args=args, raw=raw, block_index=block_index, children=children)
@@ -283,12 +277,21 @@ def _parse_block(body: str, block_index: int, *, recursive: bool = False) -> Lis
     return pieces
 
 
+def _extend_descendants(out: List[OverrideTag], children: List[OverrideTag]) -> None:
+    """Append nested child tags in pre-order without duplicating nodes."""
+    for child in children:
+        out.append(child)
+        if child.children:
+            _extend_descendants(out, child.children)
+
+
 def _append_block_tags(
     body: str,
     block_index: int,
     out: List[OverrideTag],
     *,
     recursive: bool = False,
+    flatten: bool = True,
 ) -> None:
     """Append only valid (non-opaque) tags from ``body`` to ``out``."""
     if '\\' not in body:
@@ -301,8 +304,8 @@ def _append_block_tags(
         tag = parse_tag_segment(segment, block_index, recursive=recursive)
         if tag is not None:
             append(tag)
-            if recursive and tag.children:
-                out.extend(tag.children)
+            if recursive and flatten and tag.children:
+                _extend_descendants(out, tag.children)
 
 
 def parse_override_block(body: str, *, recursive: bool = False) -> List[OverrideTag]:

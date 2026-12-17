@@ -267,15 +267,42 @@ class ASSStyle:
         style.fontsize = cls._coerce_int(
             raw.get("fontsize"), 20, 1, 10000, warnings, label("Font Size"))
 
-        # Colours are passed through untouched; the editor degrades gracefully
-        # on unparseable colour strings, so we don't risk silent data loss here.
-        style.primary_color = (raw.get("primarycolour") or "&H00FFFFFF").strip()
-        style.secondary_color = (raw.get("secondarycolour") or "&H00000000").strip()
+        # Colours are passed through untouched (except SSA v4 decimal integer
+        # colours such as '16777215', which normalize to '&HAABBGGRR'); the
+        # editor degrades gracefully on unparseable colour strings, so we
+        # don't risk silent data loss here.
+        def normalize_ssa_color(
+            raw_val: Optional[str], default: str, *, allow_6digit: bool = False
+        ) -> str:
+            val = (raw_val or default).strip()
+            if not ssa_v4 or not val:
+                return val
+            s = val
+            if s[0] in ("+", "-"):
+                is_dec = len(s) > 1 and s[1:].isdigit()
+            else:
+                is_dec = s.isdigit()
+            if is_dec:
+                num = int(s)
+                if -2147483648 <= num <= 0xFFFFFFFF:
+                    u = num & 0xFFFFFFFF
+                    if allow_6digit and 0 <= num <= 0xFFFFFF:
+                        return f"&H{u:06X}"
+                    return f"&H{u:08X}"
+            return val
+
+        primary_was_decimal = ssa_v4 and (
+            (raw.get("primarycolour") or "").strip().lstrip("+-").isdigit()
+        )
+        style.primary_color = normalize_ssa_color(
+            raw.get("primarycolour"), "&H00FFFFFF", allow_6digit=True
+        )
+        style.secondary_color = normalize_ssa_color(raw.get("secondarycolour"), "&H00000000")
         outline_raw = raw.get("outlinecolour")
         if ssa_v4 and not outline_raw:
             outline_raw = raw.get("tertiarycolour")
-        style.outline_color = (outline_raw or "&H00000000").strip()
-        style.back_color = (raw.get("backcolour") or "&H00000000").strip()
+        style.outline_color = normalize_ssa_color(outline_raw, "&H00000000")
+        style.back_color = normalize_ssa_color(raw.get("backcolour"), "&H00000000")
 
         if ssa_v4 and raw.get("alphalevel") not in (None, ""):
             alpha_val = cls._coerce_int(
@@ -287,6 +314,8 @@ class ASSStyle:
                     hex_body = hex_body[:-1]
                 if len(hex_body) == 6 and all(c in "0123456789ABCDEF" for c in hex_body):
                     style.primary_color = f"&H{alpha_val:02X}{hex_body}"
+        elif primary_was_decimal and len(style.primary_color) == 8 and style.primary_color.startswith("&H"):
+            style.primary_color = f"&H00{style.primary_color[2:]}"
 
         # Boolean flags: ASS uses -1/0, but some editors use 1/0. Non-zero = on.
         style.bold = cls._coerce_int(raw.get("bold"), 0, warnings=warnings,
@@ -326,12 +355,21 @@ class ASSStyle:
             try:
                 ssa_align = int(round(float(raw_align)))
             except (ValueError, TypeError):
-                pass
+                style.alignment = cls._coerce_int(
+                    raw_align, 2, 1, 9, warnings, label("Alignment"))
             else:
                 if ssa_align in _SSA_TO_ASS_ALIGNMENT:
-                    raw_align = str(_SSA_TO_ASS_ALIGNMENT[ssa_align])
-        style.alignment = cls._coerce_int(
-            raw_align, 2, 1, 9, warnings, label("Alignment"))
+                    style.alignment = _SSA_TO_ASS_ALIGNMENT[ssa_align]
+                else:
+                    if warnings is not None:
+                        warnings.append(
+                            f"{label('Alignment')}: invalid SSA v4 alignment "
+                            f"{ssa_align}, reset to 2"
+                        )
+                    style.alignment = 2
+        else:
+            style.alignment = cls._coerce_int(
+                raw_align, 2, 1, 9, warnings, label("Alignment"))
 
         style.margin_l = cls._coerce_int(
             raw.get("marginl"), 10, 0, 9999, warnings, label("MarginL"))

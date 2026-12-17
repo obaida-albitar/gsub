@@ -148,3 +148,24 @@ def test_decode_explicit_encoding_override_and_strict_errors():
 
     with pytest.raises(LookupError):
         decode_subtitle_text(raw, encoding="nonexistent-encoding-xyz")
+
+
+def test_decode_polish_cp1250_not_overridden_by_cp1252_tiebreaker():
+    """Regression: cp1252 tie-breaker must not clobber genuinely superior cp1250 Polish text."""
+    sample = (
+        "1\n00:00:01,000 --> 00:00:03,000\n"
+        "Cześć, jak się dzisiaj masz?\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\n"
+        "Wszystko w porządku, dziękuję bardzo.\n\n"
+        "3\n00:00:07,000 --> 00:00:09,000\n"
+        "Czy widziałeś już ten nowy film w kinie?\n\n"
+        "4\n00:00:10,000 --> 00:00:12,000\n"
+        "Tak, był naprawdę świetny i bardzo wzruszający.\n\n"
+        "5\n00:00:13,000 --> 00:00:15,000\n"
+        "Może pójdziemy jutro na kawę po pracy?\n"
+    )
+    raw = sample.encode("cp1250")
+    text, enc = detect_subtitle_encoding(raw)
+    assert enc == "cp1250"
+    assert text == sample
+    assert decode_subtitle_text(raw) == sample

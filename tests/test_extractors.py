@@ -204,6 +204,35 @@ def test_extract_ass_preserves_comment_and_null_duration(monkeypatch, tmp_path):
     assert "Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,Spoken" in content
 
 
+def test_extract_ass_handles_legacy_non_utf8_extradata(monkeypatch, tmp_path):
+    """Regression: non-UTF-8 ASS CodecPrivate extradata (e.g. Shift-JIS/CP1256) must decode cleanly."""
+    import gsub.extractors.pyav_extractor as pyav_mod
+
+    for enc, title in (
+        ("shift_jis", "こんにちは世界、字幕テストです。"),
+        ("cp1256", "مرحبا بكم في هذا الفيلم الرائع"),
+    ):
+        legacy_header = (
+            "[Script Info]\n"
+            f"Title: {title}\n"
+            "ScriptType: v4.00+\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+        ).encode(enc)
+        stream = _FakeStream(0, "ass", extradata=legacy_header)
+        packets = [_FakePacket(b"0,0,Default,,0,0,0,,Hello", pts=1000, duration=1000)]
+        container = _FakeContainer(stream, packets)
+        monkeypatch.setattr(pyav_mod.av, "open", lambda _p, c=container: c)
+
+        out = tmp_path / f"legacy_{enc}.ass"
+        fmt = pyav_extract_track("dummy.mkv", 0, str(out))
+        assert fmt == "ass"
+        content = out.read_text(encoding="utf-8-sig")
+        assert title in content
+        assert "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello" in content
+
+
 @pytest.mark.skipif(not os.path.exists(TEST_MKV), reason="test MKV not present")
 def test_list_and_detect(tmp_path):
     tracks = list_subtitle_tracks(TEST_MKV)

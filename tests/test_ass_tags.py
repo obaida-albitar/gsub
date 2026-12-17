@@ -129,13 +129,16 @@ class TestSerializeRoundTrip:
     @pytest.mark.parametrize('text', [
         EXAMPLE_LINE,
         '{\\t(\\fs20,\\fs30,1)}text',
-        '{\\p1}m 0 0 l 100 0{\p0}',
+        '{\\p1}m 0 0 l 100 0{\\p0}',
         '{note}text',
         '{\\bord.1}x',
         '{\\bord(2.5)}x',
         '{\\clip(m 0 0 l 100 0 100 100)}x',
         '{\\t(0,1000,\\frz(30deg))}x',
         '{\\pos(338,103)}x',
+        '{\\pos(10,20) }x',
+        '{\\pos(10,20)comment}x',
+        '{\\fad(100,200) }x',
         '{\\fnGeorgia\\fs12}x',
         '{}e',
         '{\\fs12\\\\b1}z',          # doubled backslash
@@ -316,6 +319,8 @@ class TestCaseInsensitiveAndRecursiveTags:
         ('AN8', 'an', ['8'], '\\AN8'),
         ('FSCX125', 'fscx', ['125'], '\\FSCX125'),
         ('K20', 'k', ['20'], '\\K20'),
+        ('kt50', 'kt', ['50'], '\\kt50'),
+        ('KT50', 'kt', ['50'], '\\KT50'),
         ('Pos(10,20)', 'pos', ['10', '20'], '\\Pos(10,20)'),
     ])
     def test_case_insensitive_known_tag_lookup(self, seg, expected_name, expected_args, expected_raw):
@@ -324,6 +329,13 @@ class TestCaseInsensitiveAndRecursiveTags:
         assert tag.name == expected_name
         assert tag.args == expected_args
         assert tag.raw == expected_raw
+
+    def test_newline_segment_uses_case_insensitive_known_tag_regex(self):
+        tag = parse_tag_segment('FNGeorgia\n')
+        assert tag is not None
+        assert tag.name == 'fn'
+        assert tag.args == ['Georgia']
+        assert tag.raw == '\\FNGeorgia\n'
 
     def test_recursive_t_extraction(self):
         text = r'{\t(0,500,\blur25\fscy50\t(100,200,\frz45))}hello'
@@ -334,6 +346,9 @@ class TestCaseInsensitiveAndRecursiveTags:
         rec = extract_override_tags(text, recursive=True)
         assert [t.name for t in rec] == ['t', 'blur', 'fscy', 't', 'frz']
         assert rec[0].children is not None
-        assert [c.name for c in rec[0].children] == ['blur', 'fscy', 't', 'frz']
+        # tag.children holds direct children only (no duplicated descendants).
+        assert [c.name for c in rec[0].children] == ['blur', 'fscy', 't']
+        assert rec[0].children[2].children is not None
+        assert [c.name for c in rec[0].children[2].children] == ['frz']
         assert rec[1].args == ['25']
         assert rec[4].args == ['45']

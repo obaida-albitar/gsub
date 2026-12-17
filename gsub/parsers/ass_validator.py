@@ -19,7 +19,6 @@ from gsub.parsers.ass_tags import (
     parse_tag_segment,
     has_unbalanced_braces,
     RENDERER_DEPENDENT_TAGS,
-    _TAG_PATTERN,
     _advance_paren_depth,
 )
 from gsub.text_operations import SRT_BREAK_RE, SRT_CONTAINER_TAGS
@@ -74,9 +73,45 @@ EMOJI_RE = re.compile(
 
 # Both tag spellings are legal ASS: parenthesized ``\blur(20)`` and bare
 # ``\blur20``. The validator flags both, so the fix helpers must handle both.
-_NUM = r"-?[0-9]+(?:\.[0-9]+)?"
+_NUM = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
 _BLUR_RE = re.compile(rf"\\blur(?:\(\s*({_NUM})\s*\)|({_NUM}))", re.IGNORECASE)
 _FSP_RE = re.compile(rf"\\fsp(?:\([^)]*\)|{_NUM})", re.IGNORECASE)
+
+
+def _is_nonzero_fsp(arg: Optional[str]) -> bool:
+    """Return True if an ``\\fsp`` argument represents a non-zero spacing value."""
+    if arg is None:
+        return False
+    s = arg.strip()
+    if not s or s == "0":
+        return False
+    try:
+        return float(s) != 0.0
+    except ValueError:
+        return True
+
+
+def _parse_ssa_decimal_color(value: str) -> Optional[Tuple[int, int, int, int]]:
+    """Parse an SSA v4 decimal integer color (e.g. '16777215') as (r, g, b, a)."""
+    if not value:
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    if s[0] in ("+", "-"):
+        if len(s) == 1 or not s[1:].isdigit():
+            return None
+    elif not s.isdigit():
+        return None
+    num = int(s)
+    if num < -2147483648 or num > 0xFFFFFFFF:
+        return None
+    u = num & 0xFFFFFFFF
+    aa = (u >> 24) & 0xFF
+    bb = (u >> 16) & 0xFF
+    gg = (u >> 8) & 0xFF
+    rr = u & 0xFF
+    return (rr, gg, bb, aa)
 
 
 def fix_color(fix: dict, style: ASSStyle) -> str:
@@ -88,7 +123,8 @@ def fix_color(fix: dict, style: ASSStyle) -> str:
     """
     field = fix["field"]
     if fix.get("alpha") is not None:
-        parsed = parse_ass_color(getattr(style, field))
+        raw_val = getattr(style, field)
+        parsed = parse_ass_color(raw_val) or _parse_ssa_decimal_color(raw_val)
         if parsed is None:
             return DEFAULT_COLORS.get(field, "&H00FFFFFF")
         r, g, b, _ = parsed
@@ -142,7 +178,7 @@ class CompatIssue:
 
 
 _VALIDATOR_TAG_NAMES = RENDERER_DEPENDENT_TAGS | frozenset({
-    "fsp", "pos", "move", "an", "a", "b", "blur", "c", "1c", "2c", "3c", "4c",
+    "fsp", "pos", "move", "an", "a", "b", "blur", "clip", "c", "1c", "2c", "3c", "4c",
 })
 _VALIDATOR_FIRST_UPPER = frozenset(n[0].upper() for n in _VALIDATOR_TAG_NAMES)
 _COORD_TAG_NAMES = frozenset({"pos", "move", "clip", "iclip", "org"})
@@ -247,9 +283,14 @@ def _apply_fallback_tags(
                 state[7] = {"t"}
             else:
                 rset.add("t")
-            if tag.children:
+            children = tag.children
+            if children is None and tag.args:
+                raw_seg = tag.raw[1:] if tag.raw.startswith("\\") else tag.raw
+                parsed_t = parse_tag_segment(raw_seg, tag.block_index, recursive=True)
+                children = parsed_t.children if parsed_t is not None else None
+            if children:
                 _apply_fallback_tags(
-                    tag.children, state, res_w, res_h,
+                    children, state, res_w, res_h,
                     inside_t=True, block_index=block_index,
                 )
             continue
@@ -329,7 +370,7 @@ def _apply_fallback_tags(
                     else:
                         blurs.append(arg)
         elif name == "fsp":
-            if state[0] is None and tag.args and tag.args[0] != "0":
+            if state[0] is None and tag.args and _is_nonzero_fsp(tag.args[0]):
                 state[0] = tag.args[0]
 
 
@@ -424,7 +465,7 @@ def _validate_entry(
             bold_by_block,
         ]
         _apply_fallback_tags(
-            extract_override_tags(text, recursive=True), state, res_w, res_h
+            extract_override_tags(text, recursive=False), state, res_w, res_h
         )
         (
             first_nonzero_fsp, has_pos, has_move, an_count, a_count,
@@ -435,7 +476,6 @@ def _validate_entry(
     elif blocks is not None:
         first_upper = _VALIDATOR_FIRST_UPPER
         validator_names = _VALIDATOR_TAG_NAMES
-        tag_pattern_match = _TAG_PATTERN.match
         advance_depth = _advance_paren_depth
         first_arg_fn = _first_arg
         all_args_fn = _all_args
@@ -587,9 +627,9 @@ def _validate_entry(
                             renderer_set.add("p")
                     continue
                 if c0 == "c":
-                    if seg.startswith("clip"):
+                    if seg.startswith("clip") or seg[:4].lower() == "clip":
                         uses_coords = True
-                    elif len(seg) == 1 or seg[1] in ("&", "(") or not seg[1].isalpha():
+                    else:
                         arg0 = first_arg_fn(seg[1:])
                         if arg0 is not None and arg0.strip() and not is_valid_ass_color(arg0):
                             if invalid_inline_colors is None:
@@ -597,13 +637,13 @@ def _validate_entry(
                             else:
                                 invalid_inline_colors.append(("c", arg0.strip()))
                     continue
-                if c0 in ("1", "2", "3", "4") and len(seg) >= 2 and seg[1] == "c":
+                if c0 in ("1", "2", "3", "4") and len(seg) >= 2 and seg[1] in ("c", "C"):
                     arg0 = first_arg_fn(seg[2:])
                     if arg0 is not None and arg0.strip() and not is_valid_ass_color(arg0):
                         if invalid_inline_colors is None:
-                            invalid_inline_colors = [(seg[:2], arg0.strip())]
+                            invalid_inline_colors = [(seg[:2].lower(), arg0.strip())]
                         else:
-                            invalid_inline_colors.append((seg[:2], arg0.strip()))
+                            invalid_inline_colors.append((seg[:2].lower(), arg0.strip()))
                     continue
                 if c0 == "f":
                     c1 = seg[1:2]
@@ -623,7 +663,7 @@ def _validate_entry(
                         elif seg.startswith("fsp"):
                             if first_nonzero_fsp is None:
                                 arg0 = first_arg_fn(seg[3:])
-                                if arg0 is not None and arg0 != "0":
+                                if _is_nonzero_fsp(arg0):
                                     first_nonzero_fsp = arg0
                         continue
                     if c1 == "r":
@@ -723,8 +763,8 @@ def _validate_entry(
                     continue
 
                 # Rare mixed-case / uppercase validator tag fallback.
-                m = tag_pattern_match(seg)
-                if m and m.group(1).lower() in validator_names:
+                tag = parse_tag_segment(seg, block_idx, recursive=True)
+                if tag is not None and tag.name in validator_names:
                     state = [
                         first_nonzero_fsp, has_pos, has_move, an_count, a_count,
                         contradictory_bold, excessive_blurs, renderer_set,
@@ -732,7 +772,7 @@ def _validate_entry(
                         bold_by_block,
                     ]
                     _apply_fallback_tags(
-                        parse_override_block("\\" + seg, recursive=True),
+                        (tag,),
                         state, res_w, res_h,
                         block_index=block_idx,
                     )
@@ -932,6 +972,7 @@ def _validate_entry(
 def validate_srt_document(doc: SubtitleDocument) -> List[CompatIssue]:
     """Validate an SRT or WebVTT document for stray ASS tags, inverted timings, and broken HTML."""
     issues: List[CompatIssue] = []
+    is_vtt = doc.format == SubtitleFormat.VTT
     for entry in doc.entries:
         idx = entry.index
         location = f"Subtitle {idx}"
@@ -957,19 +998,23 @@ def validate_srt_document(doc: SubtitleDocument) -> List[CompatIssue]:
             unbalanced = False
             for m in _SRT_TAG_TOKEN_RE.finditer(text):
                 raw = m.group(0)
-                tag_name = m.group(1).lower()
+                tag_name = m.group(1).split(".", 1)[0].lower()
                 if SRT_BREAK_RE.fullmatch(raw) or raw.endswith("/>"):
                     continue
                 if tag_name not in SRT_CONTAINER_TAGS:
                     continue
                 if raw.startswith("</"):
+                    if is_vtt and tag_name != "v":
+                        while stack and stack[-1] == "v":
+                            stack.pop()
                     if not stack or stack[-1] != tag_name:
                         unbalanced = True
                         break
                     stack.pop()
                 else:
                     stack.append(tag_name)
-            if unbalanced or stack:
+            remaining = [t for t in stack if t != "v"] if is_vtt else stack
+            if unbalanced or remaining:
                 issues.append(CompatIssue(
                     severity=CompatSeverity.WARNING,
                     code="srt.unbalanced_tags",
@@ -999,11 +1044,12 @@ def validate_document(
         return validate_srt_document(doc)
 
     issues: List[CompatIssue] = []
+    is_ssa = doc.format == SubtitleFormat.SSA
     # Build O(1) style spacing lookup (first-wins, matching get_style_by_name).
     style_spacing: Dict[str, str] = {}
     style_names: set[str] = set()
     for style in doc.styles:
-        issues.extend(_check_colors(style))
+        issues.extend(_check_colors(style, is_ssa=is_ssa))
         issues.extend(_check_scales(style))
         style_names.add(style.name)
         if style.name not in style_spacing:
@@ -1040,6 +1086,8 @@ def validate_document(
     if old_cache is not None and new_cache is not None:
         old_get = old_cache.get
         for entry in doc.entries:
+            if entry.is_comment:
+                continue
             eid = id(entry)
             idx = entry.index
             text = entry.text
@@ -1078,6 +1126,8 @@ def validate_document(
                 _DOC_VALIDATION_CACHE[doc_id] = (doc_ref, new_cache)
     else:
         for entry in doc.entries:
+            if entry.is_comment:
+                continue
             idx = entry.index
             text = entry.text
             style_name = entry.style
@@ -1120,7 +1170,7 @@ def validate_document(
     return issues
 
 
-def _check_colors(style: ASSStyle) -> List[CompatIssue]:
+def _check_colors(style: ASSStyle, *, is_ssa: bool = False) -> List[CompatIssue]:
     issues: List[CompatIssue] = []
     fields = (
         (style.primary_color, "PrimaryColour"),
@@ -1129,7 +1179,10 @@ def _check_colors(style: ASSStyle) -> List[CompatIssue]:
         (style.back_color, "BackColour"),
     )
     for value, field_name in fields:
-        if not is_valid_ass_color(value):
+        parsed = parse_ass_color(value)
+        if parsed is None and is_ssa:
+            parsed = _parse_ssa_decimal_color(value)
+        if parsed is None:
             issues.append(CompatIssue(
                 severity=CompatSeverity.WARNING,
                 code="color.unknown_format",
@@ -1142,10 +1195,7 @@ def _check_colors(style: ASSStyle) -> List[CompatIssue]:
                 fix={"kind": "color", "field": COLOR_FIELD_ATTR[field_name],
                      "style": style.name},
             ))
-        elif (
-            field_name == "PrimaryColour"
-            and parse_ass_color(value)[3] == 255
-        ):
+        elif field_name == "PrimaryColour" and parsed[3] == 255:
             issues.append(CompatIssue(
                 severity=CompatSeverity.WARNING,
                 code="color.invisible_text",

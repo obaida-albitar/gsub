@@ -494,3 +494,108 @@ class TestNewValidatorChecksAndSrt:
         issues = validate_document(doc)
         assert {i.code for i in issues} == {"timing.inverted", "srt.stray_ass_tags", "srt.unbalanced_tags"}
         assert all(i.entry_index == 1 for i in issues)
+
+    def test_vtt_class_tags_and_optional_voice_closing_are_valid(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.VTT,
+            entries=[
+                SubtitleEntry(
+                    1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                    "<v Speaker>Hello <c.loud>world</c></v>",
+                ),
+                SubtitleEntry(
+                    2, TimeCode(0, 0, 3, 0), TimeCode(0, 0, 4, 0),
+                    "<v Alice>Unclosed voice tag is spec-valid",
+                ),
+                SubtitleEntry(
+                    3, TimeCode(0, 0, 5, 0), TimeCode(0, 0, 6, 0),
+                    "<v.loud Bob><i.whisper>Whispered</i> and <c.yellow.bg_blue>styled</c>",
+                ),
+                SubtitleEntry(
+                    4, TimeCode(0, 0, 7, 0), TimeCode(0, 0, 8, 0),
+                    "<v Alice><i>still unclosed italic",
+                ),
+                SubtitleEntry(
+                    5, TimeCode(0, 0, 9, 0), TimeCode(0, 0, 10, 0),
+                    "Stray voice close</v>",
+                ),
+            ],
+        )
+        unbalanced = [i for i in validate_document(doc) if i.code == "srt.unbalanced_tags"]
+        assert [i.entry_index for i in unbalanced] == [4, 5]
+
+    def test_nested_t_and_fallback_t_do_not_duplicate_issues_or_false_bold(self):
+        doc = make_doc(entries_text=[
+            r"{\t(0,500,\t(100,200,\blur25\c#BAD))}nested",
+            r"{\t(0,500,\t(100,400,\t(200,300,\blur25\c#BAD)))}deep",
+            r"{\t(0,500,\blur25\c#BAD)} {unbalanced",
+            r"{\t(0,500,\b1\b0)} {unbalanced",
+        ])
+        issues = validate_document(doc)
+        assert [i.entry_index for i in issues if i.code == "tags.excessive_blur"] == [1, 2, 3]
+        assert [i.entry_index for i in issues if i.code == "color.inline_invalid"] == [1, 2, 3]
+        assert not any(i.code == "tags.contradictory_bold" for i in issues)
+
+    def test_ass_comment_entries_skipped_during_validation(self):
+        doc = make_doc(entries_text=["Visible line"])
+        comment = SubtitleEntry(
+            index=2,
+            start_time=TimeCode(0, 0, 5, 0),
+            end_time=TimeCode(0, 0, 1, 0),
+            style="UndefinedTemplateStyle",
+            text=r"{lua={a=1} \blur50 \c#BAD \pos(9999,9999)} مرحبا 😀",
+            is_comment=True,
+        )
+        doc.entries.append(comment)
+        assert validate_document(doc) == []
+
+    def test_alphabetic_and_uppercase_invalid_inline_colors_detected(self):
+        doc = make_doc(entries_text=[
+            r"{\cRed}bad",
+            r"{\cNOTACOLOR}bad",
+            r"{\CRed}bad",
+            r"{\1CRed}bad",
+            r"{\c}{\C}{\1c}{\1C}{\1C&H00FF00&}valid",
+        ])
+        bad = [i for i in validate_document(doc) if i.code == "color.inline_invalid"]
+        assert [i.entry_index for i in bad] == [1, 2, 3, 4]
+
+    def test_clamp_blur_and_strip_fsp_signed_and_leading_dot_numbers(self):
+        assert clamp_blur(r"{\blur+20} hi") == r"{\blur(10)} hi"
+        assert clamp_blur(r"{\blur(+20)} hi") == r"{\blur(10)} hi"
+        assert clamp_blur(r"{\blur.5} hi") == r"{\blur.5} hi"
+        assert strip_fsp(r"{\fsp.5} hi") == r"{} hi"
+        assert strip_fsp(r"{\fsp+2.5} hi") == r"{} hi"
+        assert strip_fsp(r"{\fsp-.5} hi") == r"{} hi"
+
+    def test_uppercase_clip_triggers_playres_missing_and_fsp_zero_float_ignored(self):
+        doc_clip = make_doc(entries_text=[r"{\CLIP(0,0,100,100)}Hi"])
+        assert any(i.code == "metadata.playres_missing" for i in validate_document(doc_clip))
+
+        doc_fsp = make_doc(entries_text=[
+            r"{\fsp0.0}مرحبا",
+            r"{\fsp-0.0}مرحبا",
+            r"{\FSP0.0}مرحبا",
+            r"{\fsp.5}مرحبا",
+        ])
+        spacing_issues = [i for i in validate_document(doc_fsp) if i.code == "text.arabic_spacing"]
+        assert [i.entry_index for i in spacing_issues] == [4]
+
+    def test_ssa_v4_decimal_colors_accepted_by_validator(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.SSA,
+            styles=[
+                ASSStyle(
+                    name="Default",
+                    primary_color="16777215",
+                    secondary_color="255",
+                    outline_color="65535",
+                    back_color="0",
+                )
+            ],
+        )
+        assert validate_document(doc) == []
+
+        # Same decimal string is still invalid in ASS v4+.
+        ass_doc = make_doc(styles=[ASSStyle(name="Default", primary_color="16777215")])
+        assert any(i.code == "color.unknown_format" for i in validate_document(ass_doc))

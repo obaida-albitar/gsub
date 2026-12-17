@@ -81,17 +81,21 @@ def _iter_font_segments(
                 if name == "fn":
                     arg = tag.args[0].strip() if tag.args else ""
                     cur_font = arg if arg else base_style.fontname
-                elif name == "b" and tag.args:
-                    arg = tag.args[0].strip()
-                    if arg == "0":
+                elif name == "b":
+                    arg = tag.args[0].strip() if tag.args else ""
+                    if not arg:
+                        cur_bold = bool(base_style.bold)
+                    elif arg == "0":
                         cur_bold = False
-                    elif arg:
+                    else:
                         cur_bold = True
-                elif name == "i" and tag.args:
-                    arg = tag.args[0].strip()
-                    if arg == "0":
+                elif name == "i":
+                    arg = tag.args[0].strip() if tag.args else ""
+                    if not arg:
+                        cur_italic = bool(base_style.italic)
+                    elif arg == "0":
                         cur_italic = False
-                    elif arg:
+                    else:
                         cur_italic = True
                 elif name == "r":
                     reset_name = tag.args[0].strip() if tag.args else ""
@@ -99,11 +103,16 @@ def _iter_font_segments(
                     cur_font = target.fontname
                     cur_bold = bool(target.bold)
                     cur_italic = bool(target.italic)
-                elif name == "p" and tag.args:
-                    try:
-                        drawing = float(tag.args[0]) > 0
-                    except ValueError:
-                        pass
+                    drawing = False
+                elif name == "p":
+                    arg = tag.args[0].strip() if tag.args else ""
+                    if not arg:
+                        drawing = False
+                    else:
+                        try:
+                            drawing = float(arg) >= 1
+                        except ValueError:
+                            pass
         offset = block.end()
 
     if not drawing and offset < len(text):
@@ -113,7 +122,8 @@ def _iter_font_segments(
 
 
 def _build_font_description(fontname: str, bold: bool, italic: bool) -> Pango.FontDescription:
-    desc = Pango.FontDescription.from_string(fontname)
+    desc = Pango.FontDescription()
+    desc.set_family(fontname)
     if bold:
         desc.set_weight(Pango.Weight.BOLD)
     if italic:

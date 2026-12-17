@@ -119,39 +119,50 @@ def extract_mkv_fonts(
     try:
         container = av.open(video_path)
         for idx, stream in enumerate(getattr(container, "streams", ())):
-            if not _is_font_attachment(stream):
+            try:
+                if not _is_font_attachment(stream):
+                    continue
+                payload = _stream_payload(stream)
+                if not payload:
+                    continue
+
+                if target_dir is None:
+                    target_dir = tempfile.mkdtemp(prefix="gsub_fonts_")
+                    created_temp = True
+                else:
+                    os.makedirs(target_dir, exist_ok=True)
+
+                filename = _sanitize_filename(
+                    _stream_filename(stream), idx, _stream_mimetype(stream)
+                )
+                out_path = os.path.join(target_dir, filename)
+                if os.path.exists(out_path):
+                    stem, ext = os.path.splitext(filename)
+                    suffix = idx
+                    out_path = os.path.join(target_dir, f"{stem}_{suffix}{ext}")
+                    while os.path.exists(out_path):
+                        suffix += 1
+                        out_path = os.path.join(target_dir, f"{stem}_{suffix}{ext}")
+
+                real_dir = os.path.realpath(target_dir)
+                real_out = os.path.realpath(out_path)
+                if os.path.dirname(real_out) != real_dir:
+                    continue
+
+                with open(out_path, "wb") as fh:
+                    fh.write(payload)
+                extracted.append(out_path)
+            except Exception as exc:
+                logger.debug(
+                    f"Skipping MKV font attachment #{idx} from {video_path}: {exc}"
+                )
                 continue
-            payload = _stream_payload(stream)
-            if not payload:
-                continue
-
-            if target_dir is None:
-                target_dir = tempfile.mkdtemp(prefix="gsub_fonts_")
-                created_temp = True
-            else:
-                os.makedirs(target_dir, exist_ok=True)
-
-            filename = _sanitize_filename(
-                _stream_filename(stream), idx, _stream_mimetype(stream)
-            )
-            out_path = os.path.join(target_dir, filename)
-            if os.path.exists(out_path):
-                stem, ext = os.path.splitext(filename)
-                out_path = os.path.join(target_dir, f"{stem}_{idx}{ext}")
-
-            real_dir = os.path.realpath(target_dir)
-            real_out = os.path.realpath(out_path)
-            if os.path.dirname(real_out) != real_dir:
-                continue
-
-            with open(out_path, "wb") as fh:
-                fh.write(payload)
-            extracted.append(out_path)
     except Exception as exc:
         logger.debug(f"Could not extract MKV font attachments from {video_path}: {exc}")
-        if created_temp and target_dir:
+        if not extracted and created_temp and target_dir:
             cleanup_font_dir(target_dir)
-        return (None, [])
+        if not extracted:
+            return (None, [])
     finally:
         if container is not None:
             try:

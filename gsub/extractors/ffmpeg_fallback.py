@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from subprocess import TimeoutExpired as _TimeoutExpired
 
 from . import (
     AudioTrack,
@@ -18,7 +19,15 @@ from . import (
 )
 
 
+def _safe_ffmpeg_path(path: str) -> str:
+    """Guard relative paths starting with '-' so ffmpeg/ffprobe won't parse them as flags."""
+    if path.startswith("-"):
+        return f"./{path}"
+    return path
+
+
 def _probe(path: str, codec_type: str = "subtitle") -> list:
+    safe_path = _safe_ffmpeg_path(path)
     try:
         out = subprocess.run(
             [
@@ -29,7 +38,7 @@ def _probe(path: str, codec_type: str = "subtitle") -> list:
                 "stream=index,codec_name,codec_type,language:stream_tags=language,title",
                 "-of",
                 "json",
-                path,
+                safe_path,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -37,6 +46,8 @@ def _probe(path: str, codec_type: str = "subtitle") -> list:
         )
     except FileNotFoundError as exc:
         raise ExtractionError("ffprobe not found") from exc
+    except _TimeoutExpired as exc:
+        raise ExtractionError("ffprobe timed out") from exc
 
     if out.returncode != 0:
         raise ExtractionError(out.stderr.decode("utf-8", "ignore"))
@@ -99,24 +110,29 @@ def extract_track(path: str, track_index: int, out_path: str) -> str:
 
     codec_lower = (match.codec or "").lower()
     if codec_lower in ("mov_text", "tx3g"):
-        sub_codec = (
-            "webvtt" if (out_path.lower().endswith(".vtt") or family == "vtt") else "srt"
-        )
+        if out_path.lower().endswith(".vtt") or family == "vtt":
+            sub_codec = "webvtt"
+            out_family = "vtt"
+        else:
+            sub_codec = "srt"
+            out_family = "srt"
     elif codec_lower == "webvtt" and out_path.lower().endswith(".srt"):
         sub_codec = "srt"
+        out_family = "srt"
     else:
         sub_codec = "copy"
+        out_family = family
 
     cmd = [
         "ffmpeg",
         "-i",
-        path,
+        _safe_ffmpeg_path(path),
         "-map",
         f"0:{track_index}",
         "-c:s",
         sub_codec,
         "-y",
-        out_path,
+        _safe_ffmpeg_path(out_path),
     ]
     try:
         result = subprocess.run(
@@ -127,7 +143,9 @@ def extract_track(path: str, track_index: int, out_path: str) -> str:
         )
     except FileNotFoundError as exc:
         raise ExtractionError("ffmpeg not found") from exc
+    except _TimeoutExpired as exc:
+        raise ExtractionError("ffmpeg timed out") from exc
 
     if result.returncode != 0:
         raise ExtractionError(result.stderr.decode("utf-8", "ignore"))
-    return family
+    return out_family

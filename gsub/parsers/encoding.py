@@ -64,9 +64,11 @@ def _try_charset_normalizer_match(raw: bytes) -> tuple[str, str] | None:
     best = filtered[0]
 
     # When Western single-byte text (e.g. French/Portuguese accents or smart
-    # quotes) decodes cleanly as cp1252 and ties or nearly ties with Central/
-    # Eastern European codepages like cp1250/cp1257 in charset-normalizer,
-    # prefer cp1252 to avoid silent character corruption (e.g. ï -> ď).
+    # quotes) decodes cleanly as cp1252 and truly ties with Central/Eastern
+    # European codepages like cp1250/cp1257 in charset-normalizer (no worse in
+    # either coherence or chaos), prefer cp1252 to avoid silent character
+    # corruption (e.g. ï -> ď) without overriding genuinely superior cp1250
+    # detections (e.g. Polish/Czech/Hungarian).
     try:
         cp1252_text = raw.decode("cp1252")
     except UnicodeDecodeError:
@@ -75,8 +77,8 @@ def _try_charset_normalizer_match(raw: bytes) -> tuple[str, str] | None:
     if cp1252_text is not None:
         for match in filtered:
             if (
-                match.coherence >= best.coherence - 0.05
-                and match.chaos <= best.chaos + 0.1
+                match.coherence >= best.coherence
+                and match.chaos <= best.chaos
                 and (match.encoding == "cp1252" or str(match) == cp1252_text)
             ):
                 return cp1252_text, "cp1252"

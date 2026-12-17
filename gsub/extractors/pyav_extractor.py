@@ -20,6 +20,8 @@ from typing import Optional
 
 import av
 
+from gsub.parsers.encoding import decode_subtitle_text
+
 from . import (
     AudioTrack,
     ExtractionError,
@@ -200,11 +202,11 @@ def _write_ass(container, stream, out_path: str) -> None:
     time_base = stream.time_base or Fraction(1, 1000)
     extra = stream.codec_context.extradata
     if extra:
-        header = extra.decode("utf-8-sig")
+        header = decode_subtitle_text(bytes(extra))
     else:
         header = ""
 
-    header = header.replace("\r\n", "\n").replace("\n", "\r\n")
+    header = header.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
     if header and not header.endswith("\r\n"):
         header += "\r\n"
 

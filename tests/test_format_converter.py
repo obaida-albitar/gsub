@@ -383,3 +383,61 @@ class TestFormatConverter:
         ]
         srt = FormatConverter.convert(doc, SubtitleFormat.SRT)
         assert [e.text for e in srt.entries] == ["Visible"]
+
+    def test_srt_to_ass_font_size_and_face_stack_reset(self):
+        """Regression: <font size> resets \\fs without stray {\\c}, <font face> emits no stray {\\c}."""
+        from gsub.converters.format_converter import srt_to_ass_text
+
+        assert srt_to_ass_text('<font size="24">Big</font> normal') == r"{\fs24}Big{\fs} normal"
+        assert srt_to_ass_text('<font face="Georgia">Text</font>') == "Text"
+        assert (
+            srt_to_ass_text('<font color="red" size="24">Both</font> normal')
+            == r"{\c&H0000FF&\fs24}Both{\c\fs} normal"
+        )
+        assert (
+            srt_to_ass_text('<font color="red">Red <font size="24">Big</font> red</font>')
+            == r"{\c&H0000FF&}Red {\fs24}Big{\fs} red{\c}"
+        )
+        assert (
+            srt_to_ass_text('<font color="red">R <font color="blue">B</font> R</font>')
+            == r"{\c&H0000FF&}R {\c&HFF0000&}B{\c&H0000FF&} R{\c}"
+        )
+
+    def test_ass_to_srt_handles_bare_p_reset_and_float_p_scale(self):
+        """Regression: bare {\\p} ends drawing mode and float {\\p1.0} enters drawing mode."""
+        doc = SubtitleDocument(format=SubtitleFormat.ASS)
+        doc.entries = [
+            SubtitleEntry(
+                1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                r"{\p1}m 0 0 l 100 100{\p}After bare p",
+            ),
+            SubtitleEntry(
+                2, TimeCode(0, 0, 3, 0), TimeCode(0, 0, 4, 0),
+                r"{\p1.0}m 0 0 l 50 50{\p0}After float p",
+            ),
+            SubtitleEntry(
+                3, TimeCode(0, 0, 5, 0), TimeCode(0, 0, 6, 0),
+                r"{\p1.0}m 0 0 l 50 50",
+            ),
+        ]
+        srt = FormatConverter.convert(doc, SubtitleFormat.SRT)
+        assert [e.text for e in srt.entries] == ["After bare p", "After float p"]
+
+    def test_convert_copies_timecodes_instead_of_aliasing(self):
+        """Regression: mutating converted TimeCode must not mutate the source document."""
+        for src_fmt, dst_fmt in (
+            (SubtitleFormat.SRT, SubtitleFormat.ASS),
+            (SubtitleFormat.ASS, SubtitleFormat.SRT),
+            (SubtitleFormat.ASS, SubtitleFormat.SSA),
+            (SubtitleFormat.ASS, SubtitleFormat.VTT),
+            (SubtitleFormat.SRT, SubtitleFormat.VTT),
+        ):
+            doc = SubtitleDocument(format=src_fmt)
+            doc.entries.append(
+                SubtitleEntry(1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "Hello")
+            )
+            converted = FormatConverter.convert(doc, dst_fmt)
+            assert converted.entries[0].start_time is not doc.entries[0].start_time
+            assert converted.entries[0].end_time is not doc.entries[0].end_time
+            converted.entries[0].start_time.seconds = 59
+            assert doc.entries[0].start_time.seconds == 1

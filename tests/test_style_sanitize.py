@@ -135,6 +135,38 @@ class TestAssStyleSanitization:
 
     @pytest.mark.unit
     @pytest.mark.models
+    @pytest.mark.parametrize("bad_ssa_align", ["4", "8", "0", "12"])
+    def test_ssa_v4_invalid_alignment_warns_and_resets(self, bad_ssa_align):
+        warnings = []
+        style = ASSStyle.from_fields(
+            {'name': 'BadAlign', 'alignment': bad_ssa_align},
+            warnings=warnings,
+            ssa_v4=True,
+        )
+        assert style.alignment == 2
+        assert any('Alignment' in w and 'SSA v4' in w for w in warnings)
+
+    @pytest.mark.unit
+    @pytest.mark.models
+    def test_ssa_v4_decimal_colors_normalize_to_ass_hex(self):
+        style = ASSStyle.from_fields(
+            {
+                'name': 'DecSSA',
+                'primarycolour': '16777215',
+                'secondarycolour': '255',
+                'tertiarycolour': '65535',
+                'backcolour': '0',
+                'alphalevel': '64',
+            },
+            ssa_v4=True,
+        )
+        assert style.primary_color == '&H40FFFFFF'
+        assert style.secondary_color == '&H000000FF'
+        assert style.outline_color == '&H0000FFFF'
+        assert style.back_color == '&H00000000'
+
+    @pytest.mark.unit
+    @pytest.mark.models
     def test_newly_exposed_fields_round_trip(self):
         """The style editor now exposes the full set of numeric/flag fields.
 
