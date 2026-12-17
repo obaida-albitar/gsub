@@ -7,12 +7,14 @@ converts them to ``\\N`` on disk. None of these helpers changes document state.
 from dataclasses import dataclass
 import html
 import re
+import unicodedata
 
 from gsub.models import SubtitleFormat
 from gsub.parsers.ass_tags import (
     BLOCK_PATTERN,
     extract_override_tags,
     has_unbalanced_braces,
+    parse_override_block,
 )
 
 
@@ -43,17 +45,43 @@ class _Piece:
     visible: str
 
 
+def _update_ass_drawing(body: str, drawing: bool) -> bool:
+    """Track ASS vector drawing mode (``\\p>=1``, ``\\p0``/``\\p``, ``\\r``)."""
+    if "\\" not in body:
+        return drawing
+    for tag in parse_override_block(body):
+        if tag.name == "r":
+            drawing = False
+        elif tag.name == "p":
+            if not tag.args:
+                drawing = False
+            else:
+                try:
+                    drawing = int(float(tag.args[0].strip())) >= 1
+                except ValueError:
+                    pass
+    return drawing
+
+
 def _pieces(text: str, format_: SubtitleFormat) -> list[_Piece]:
     """Tokenize markup and escape sequences without rewriting their spelling."""
     result = []
     offset = 0
     ass = is_ass(format_)
+    drawing = False
     while offset < len(text):
         if ass:
             token = BLOCK_PATTERN.match(text, offset)
             if token:
                 result.append(_Piece(token.group(), ""))
+                drawing = _update_ass_drawing(token.group(1), drawing)
                 offset = token.end()
+                continue
+            if drawing:
+                next_block = BLOCK_PATTERN.search(text, offset)
+                end = next_block.start() if next_block else len(text)
+                result.append(_Piece(text[offset:end], ""))
+                offset = end
                 continue
             if text[offset:offset + 2] in (r"\N", r"\n", r"\h"):
                 raw = text[offset:offset + 2]
@@ -99,15 +127,16 @@ def _check_ass(text: str, *, retiming: bool) -> None:
 
 
 def _srt_stack(text: str, end: int | None = None) -> list[tuple[str, str]]:
-    """Validate nested SRT tags, returning tags still open at ``end``."""
+    """Validate nested SRT/WebVTT tags, returning tags still open at ``end``."""
     stack = []
     at_end = None
     for match in _HTML_TAG.finditer(text):
         if end is not None and at_end is None and match.start() >= end:
             at_end = list(stack)
-        raw, name = match.group(), match.group(1).lower()
+        raw, raw_name = match.group(), match.group(1).lower()
+        name = raw_name.split(".", 1)[0]
         if name not in _SRT_CONTAINER_TAGS:
-            raise ValueError(f"The <{name}> tag cannot be split safely.")
+            raise ValueError(f"The <{raw_name}> tag cannot be split safely.")
         if raw.endswith("/>"):
             raise ValueError("Self-closing formatting tags cannot be split safely.")
         if raw.startswith("</"):
@@ -332,7 +361,10 @@ def rebalance_text(
                         if len(breaks) >= k - 1:
                             break
                         next_pos = gap_positions[gi + 1] if gi + 1 < len(gap_positions) else total
-                        if pos - line_start <= max_line_length < next_pos - line_start:
+                        if (
+                            pos - line_start > max_line_length
+                            or next_pos - line_start > max_line_length
+                        ):
                             breaks.append(gi)
                             line_start = pos + 1
                     if breaks:
@@ -391,6 +423,8 @@ def transform_case(text: str, fmt: SubtitleFormat, mode: str) -> str:
                     out.append(ch.lower())
                 prev_was_word_char = True
                 prev_was_apostrophe_in_word = False
+            elif unicodedata.category(ch).startswith("M"):
+                out.append(ch)
             elif ch in ("'", "\u2019") and prev_was_word_char:
                 out.append(ch)
                 prev_was_word_char = False
@@ -415,11 +449,21 @@ def transform_case(text: str, fmt: SubtitleFormat, mode: str) -> str:
 
 
 def strip_formatting_tags(text: str, fmt: SubtitleFormat) -> str:
-    """Remove formatting tags while keeping line breaks and visible text."""
+    """Remove formatting tags (and ASS vector drawings) while keeping visible text."""
     if not text:
         return text
     if is_ass(fmt):
-        return BLOCK_PATTERN.sub("", text)
+        parts: list[str] = []
+        drawing = False
+        offset = 0
+        for block in BLOCK_PATTERN.finditer(text):
+            if not drawing and block.start() > offset:
+                parts.append(text[offset:block.start()])
+            drawing = _update_ass_drawing(block.group(1), drawing)
+            offset = block.end()
+        if not drawing and offset < len(text):
+            parts.append(text[offset:])
+        return "".join(parts)
     result = SRT_BREAK_RE.sub("\n", text)
     return SRT_TAG_RE.sub("", result)
 
@@ -428,57 +472,149 @@ _SDH_BRACKET_RE = re.compile(r"\[[^\[\]\n]*\]|\([^\(\)\n]*\)")
 _SDH_SPEAKER_RE = re.compile(r"^(?:[A-Z][A-Z0-9 .'\-]{0,29}):[ \t]*")
 
 
+def _extract_unmatched_srt_tags(tags: list[str]) -> tuple[list[str], list[str]]:
+    """Return ``(unmatched_closing, unclosed_opening)`` from dropped SRT/VTT tags."""
+    unmatched_closing: list[str] = []
+    open_stack: list[tuple[str, str]] = []
+    for raw in tags:
+        m = _HTML_TAG.fullmatch(raw)
+        if not m or raw.endswith("/>"):
+            continue
+        base = m.group(1).lower().split(".", 1)[0]
+        if raw.startswith("</"):
+            if open_stack and open_stack[-1][0] == base:
+                open_stack.pop()
+            else:
+                unmatched_closing.append(raw)
+        else:
+            open_stack.append((base, raw))
+    return unmatched_closing, [raw for _base, raw in open_stack]
+
+
+def _tokenize_sdh_segments(
+    text: str, ass: bool
+) -> tuple[list[list[tuple[str, str]]], list[str]]:
+    """Split *text* into break-separated segments of ``(kind, raw)`` tokens.
+
+    ``kind`` is ``"tag"`` (ASS override block, ASS drawing run, or SRT/VTT
+    non-break tag), ``"escape"`` (ASS ``\\h``), or ``"text"``.
+    """
+    segments: list[list[tuple[str, str]]] = [[]]
+    breaks: list[str] = []
+    pos = 0
+    n = len(text)
+    drawing = False
+    while pos < n:
+        if text[pos] == "\n":
+            breaks.append("\n")
+            segments.append([])
+            pos += 1
+            continue
+        if ass:
+            m = BLOCK_PATTERN.match(text, pos)
+            if m:
+                segments[-1].append(("tag", m.group()))
+                drawing = _update_ass_drawing(m.group(1), drawing)
+                pos = m.end()
+                continue
+            if drawing:
+                next_nl = text.find("\n", pos)
+                next_blk = BLOCK_PATTERN.search(text, pos)
+                end = n
+                if next_nl != -1:
+                    end = min(end, next_nl)
+                if next_blk is not None:
+                    end = min(end, next_blk.start())
+                segments[-1].append(("tag", text[pos:end]))
+                pos = end
+                continue
+            if text[pos:pos + 2] in (r"\N", r"\n"):
+                breaks.append(text[pos:pos + 2])
+                segments.append([])
+                pos += 2
+                continue
+            if text[pos:pos + 2] == r"\h":
+                segments[-1].append(("escape", r"\h"))
+                pos += 2
+                continue
+            next_nl = text.find("\n", pos)
+            next_blk = BLOCK_PATTERN.search(text, pos)
+            end = n
+            if next_nl != -1:
+                end = min(end, next_nl)
+            if next_blk is not None:
+                end = min(end, next_blk.start())
+            esc_idx = text.find("\\", pos, end)
+            while esc_idx != -1:
+                if text[esc_idx:esc_idx + 2] in (r"\N", r"\n", r"\h"):
+                    end = esc_idx
+                    break
+                esc_idx = text.find("\\", esc_idx + 1, end)
+            segments[-1].append(("text", text[pos:end]))
+            pos = end
+        else:
+            br = SRT_BREAK_RE.match(text, pos)
+            if br:
+                breaks.append(br.group())
+                segments.append([])
+                pos = br.end()
+                continue
+            m = SRT_TAG_RE.match(text, pos)
+            if m:
+                segments[-1].append(("tag", m.group()))
+                pos = m.end()
+                continue
+            next_nl = text.find("\n", pos)
+            next_tag = SRT_TAG_RE.search(text, pos)
+            end = n
+            if next_nl != -1:
+                end = min(end, next_nl)
+            if next_tag is not None:
+                end = min(end, next_tag.start())
+            segments[-1].append(("text", text[pos:end]))
+            pos = end
+    return segments, breaks
+
+
+def _segment_has_visible(tokens: list[tuple[str, str]]) -> bool:
+    for kind, raw in tokens:
+        if kind == "escape":
+            return True
+        if kind == "text" and raw.strip():
+            return True
+    return False
+
+
 def strip_sdh_annotations(text: str, fmt: SubtitleFormat) -> str:
     """Remove SDH/CC cues ([...], (...), SPEAKER:) while preserving markup."""
     if not text:
         return text
 
     ass = is_ass(fmt)
-    tag_re = BLOCK_PATTERN if ass else SRT_TAG_RE
-    lines = text.split("\n")
-    cleaned_lines: list[str] = []
+    segments, breaks = _tokenize_sdh_segments(text, ass)
+    kept: list[tuple[str | None, list[str], bool]] = []  # (break_before, parts, is_blank)
+    pending_break: str | None = None
+    pending_dropped_tags: list[str] = []
 
-    for line in lines:
-        # Walk segments separating formatting tags / ASS escapes from plain text
-        tokens: list[tuple[bool, str]] = []
-        pos = 0
-        n = len(line)
-        while pos < n:
-            m = tag_re.match(line, pos)
-            if m:
-                tokens.append((True, m.group()))
-                pos = m.end()
-                continue
-            if ass and line[pos:pos + 2] in (r"\N", r"\n", r"\h"):
-                tokens.append((True, line[pos:pos + 2]))
-                pos += 2
-                continue
-            next_tag = tag_re.search(line, pos)
-            end = next_tag.start() if next_tag else n
-            if ass:
-                esc_idx = line.find("\\", pos, end)
-                while esc_idx != -1:
-                    if line[esc_idx:esc_idx + 2] in (r"\N", r"\n", r"\h"):
-                        end = esc_idx
-                        break
-                    esc_idx = line.find("\\", esc_idx + 1, end)
-            tokens.append((False, line[pos:end]))
-            pos = end
+    for idx, seg in enumerate(segments):
+        brk_after = breaks[idx] if idx < len(breaks) else None
+        had_visible_before = _segment_has_visible(seg)
 
         # Strip bracketed/parenthesized cues in plain text runs
-        tokens = [
-            (is_tag, raw if is_tag else _SDH_BRACKET_RE.sub("", raw))
-            for is_tag, raw in tokens
+        cleaned: list[tuple[str, str]] = [
+            (kind, _SDH_BRACKET_RE.sub("", raw) if kind == "text" else raw)
+            for kind, raw in seg
         ]
 
-        # Strip leading speaker label at start of line or right after \N / \n
+        # Strip leading speaker label at start of segment (including after \N or <br>)
         at_line_start = True
-        new_tokens: list[tuple[bool, str]] = []
-        for is_tag, raw in tokens:
-            if is_tag:
-                new_tokens.append((True, raw))
-                if raw in (r"\N", r"\n"):
-                    at_line_start = True
+        after_speaker: list[tuple[str, str]] = []
+        for kind, raw in cleaned:
+            if kind == "tag":
+                after_speaker.append((kind, raw))
+            elif kind == "escape":
+                after_speaker.append((kind, raw))
+                at_line_start = False
             else:
                 if at_line_start:
                     stripped = raw.lstrip(" \t")
@@ -488,21 +624,98 @@ def strip_sdh_annotations(text: str, fmt: SubtitleFormat) -> str:
                         raw = leading_ws + stripped[m_spk.end():]
                     if raw.strip():
                         at_line_start = False
-                new_tokens.append((False, raw))
+                after_speaker.append((kind, raw))
 
-        # Collapse double spaces inside plain text runs and trim ends
-        collapsed = "".join(
-            raw if is_tag else re.sub(r"[ \t]{2,}", " ", raw)
-            for is_tag, raw in new_tokens
-        )
-        # Clean stray whitespace around line boundaries (including right after leading tags)
-        collapsed = re.sub(r"[ \t]+(?=\n|$)", "", collapsed)
-        collapsed = re.sub(r"^((?:\{[^{}]*\}|<[^>]+>)*)[ \t]+", r"\1", collapsed)
-        # Check whether visible content remains on this line
-        if visible_text(collapsed, fmt).strip() or not visible_text(line, fmt).strip():
-            if visible_text(collapsed, fmt).strip():
-                cleaned_lines.append(collapsed)
-            elif not line.strip():
-                cleaned_lines.append("")
+        # Collapse double spaces inside plain text runs
+        after_speaker = [
+            (kind, re.sub(r"[ \t]{2,}", " ", raw) if kind == "text" else raw)
+            for kind, raw in after_speaker
+        ]
 
-    return "\n".join(cleaned_lines).strip()
+        has_visible_after = _segment_has_visible(after_speaker)
+        has_tags = any(kind == "tag" for kind, _raw in after_speaker)
+
+        if had_visible_before and not has_visible_after:
+            # Segment was emptied by SDH removal: drop it and preserve its tags.
+            pending_dropped_tags.extend(
+                raw for kind, raw in after_speaker if kind == "tag"
+            )
+            if kept and pending_break is None:
+                pending_break = brk_after
+            continue
+
+        if not has_visible_after and not has_tags:
+            # Pure blank segment: ignore leading blanks, keep interior blanks.
+            if not kept:
+                continue
+            brk_to_use = pending_break
+            kept.append((brk_to_use, [""], True))
+            pending_break = brk_after
+            continue
+
+        # Trim stray horizontal whitespace at segment boundaries (even around tags)
+        first_vis: int | None = None
+        last_vis: int | None = None
+        for t_idx, (kind, raw) in enumerate(after_speaker):
+            if kind == "escape" or (kind == "text" and raw.strip()):
+                if first_vis is None:
+                    first_vis = t_idx
+                last_vis = t_idx
+
+        parts: list[str] = []
+        for t_idx, (kind, raw) in enumerate(after_speaker):
+            if kind == "text" and first_vis is not None and last_vis is not None:
+                if t_idx < first_vis or t_idx > last_vis:
+                    raw = ""
+                else:
+                    if t_idx == first_vis:
+                        raw = raw.lstrip(" \t")
+                    if t_idx == last_vis:
+                        raw = raw.rstrip(" \t")
+            if raw:
+                parts.append(raw)
+
+        if pending_dropped_tags:
+            if ass:
+                parts = pending_dropped_tags + parts
+            else:
+                unmatched_closing, unclosed_opening = _extract_unmatched_srt_tags(
+                    pending_dropped_tags
+                )
+                if unmatched_closing and kept:
+                    # Attach unmatched closing tags to the last non-blank kept segment
+                    target_idx = len(kept) - 1
+                    while target_idx > 0 and kept[target_idx][2]:
+                        target_idx -= 1
+                    kept[target_idx][1].extend(unmatched_closing)
+                if unclosed_opening:
+                    parts = unclosed_opening + parts
+            pending_dropped_tags = []
+
+        brk_to_use = pending_break if kept else None
+        kept.append((brk_to_use, parts, False))
+        pending_break = brk_after
+
+    # Drop trailing blank segments before attaching any trailing dropped tags
+    while kept and kept[-1][2]:
+        kept.pop()
+
+    if pending_dropped_tags and kept:
+        if ass:
+            kept[-1][1].extend(pending_dropped_tags)
+        else:
+            unmatched_closing, _unclosed_opening = _extract_unmatched_srt_tags(
+                pending_dropped_tags
+            )
+            if unmatched_closing:
+                kept[-1][1].extend(unmatched_closing)
+
+    if not kept:
+        return ""
+
+    out: list[str] = []
+    for brk, parts, _is_blank in kept:
+        if brk is not None:
+            out.append(brk)
+        out.extend(parts)
+    return "".join(out)

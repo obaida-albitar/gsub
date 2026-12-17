@@ -167,3 +167,97 @@ def test_merge_player_conf_overlays_and_validates_player_keys(tmp_path):
 
     # Missing conf file returns an equal copy without error.
     assert merge_player_conf(base, conf_path=str(tmp_path / "missing.conf")) == base
+
+
+@pytest.mark.unit
+def test_preferences_validates_default_encoding_and_font_types():
+    bad = AppPreferences.from_dict({
+        "default_encoding": "not-a-real-codec",
+        "default_font": ["Arial"],
+        "default_new_format": ["ass"],
+    })
+    assert bad.default_encoding == "auto"
+    assert bad.default_font == "Arial"
+    assert bad.default_new_format == "srt"
+
+    bad_types = AppPreferences.from_dict({
+        "default_encoding": 123,
+        "default_font": 456,
+    })
+    assert bad_types.default_encoding == "auto"
+    assert bad_types.default_font == "Arial"
+
+    for enc in ("auto", "AUTO", "utf-8", "utf-8-sig", "cp1256", "shift_jis"):
+        prefs = AppPreferences(default_encoding=enc)
+        expected = "auto" if enc.lower() == "auto" else enc
+        assert prefs.default_encoding == expected
+
+
+@pytest.mark.unit
+def test_load_preferences_respects_live_preferences_conf_updates(tmp_path):
+    cfg_dir = str(tmp_path / "gsub")
+    base = AppPreferences(
+        default_new_format="ass",
+        default_volume=0.8,
+        player_muted=False,
+        default_waveform_enabled=False,
+        playback_speed=1.0,
+        subtitle_scale=1.0,
+    )
+    save_preferences(base, cfg_dir)
+
+    # Simulate VideoPlayerWidget writing live updates to preferences.conf
+    conf_path = tmp_path / "gsub" / "preferences.conf"
+    conf_path.write_text(
+        "player_volume=0.35\n"
+        "player_muted=true\n"
+        "waveform_enabled=true\n"
+        "playback_speed=1.25\n"
+        "cue_pre_roll_ms=200\n"
+        "cue_post_roll_ms=300\n"
+        "subtitle_scale=1.2\n"
+        "ass_preview_text=KeepMe\n",
+        encoding="utf-8",
+    )
+
+    # Even if config.json is later rewritten by add_recent_file, live conf wins.
+    sample = tmp_path / "sample.srt"
+    sample.write_text("", encoding="utf-8")
+    add_recent_file(str(sample), "subtitle", config_dir=cfg_dir)
+
+    reloaded = load_preferences(cfg_dir)
+    assert reloaded.default_new_format == "ass"
+    assert reloaded.default_volume == pytest.approx(0.35)
+    assert reloaded.player_muted is True
+    assert reloaded.default_waveform_enabled is True
+    assert reloaded.playback_speed == pytest.approx(1.25)
+    assert reloaded.cue_pre_roll_ms == 200
+    assert reloaded.cue_post_roll_ms == 300
+    assert reloaded.subtitle_scale == pytest.approx(1.2)
+
+
+@pytest.mark.unit
+def test_atomic_writes_clean_up_temp_files_on_failure(tmp_path, monkeypatch):
+    from gsub.preferences import _write_legacy_conf, save_config_dict
+
+    cfg_dir = str(tmp_path / "gsub")
+    save_config_dict({"original": True}, cfg_dir)
+    _write_legacy_conf({"player_volume": "0.5"}, cfg_dir)
+
+    def fail_replace(src, dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="simulated replace failure"):
+        save_config_dict({"original": False}, cfg_dir)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        _write_legacy_conf({"player_volume": "0.9"}, cfg_dir)
+
+    # Original files must remain intact and no stray .tmp files left behind.
+    with open(os.path.join(cfg_dir, "config.json"), "r", encoding="utf-8") as f:
+        assert json.load(f) == {"original": True}
+    with open(os.path.join(cfg_dir, "preferences.conf"), "r", encoding="utf-8") as f:
+        assert f.read() == "player_volume=0.5\n"
+    leftovers = [name for name in os.listdir(cfg_dir) if name.endswith(".tmp")]
+    assert leftovers == []

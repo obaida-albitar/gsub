@@ -116,6 +116,20 @@ def test_common_resolution_ignores_srt():
     assert common_resolution([_srt_doc()]) == (None, None)
 
 
+def test_common_resolution_requires_all_ass_docs_and_accepts_decimal_playres():
+    # If one ASS doc has PlayRes and another ASS doc lacks it, there is no common resolution
+    with_res = _ass_doc([], playres=(1920, 1080))
+    without_res = _ass_doc([])
+    assert common_resolution([with_res, without_res]) == (None, None)
+
+    # Decimal PlayRes values are parsed and rounded cleanly
+    dec_a = _ass_doc([])
+    dec_a.metadata["PlayResX"] = "1920.0"
+    dec_a.metadata["PlayResY"] = "1080.0"
+    dec_b = _ass_doc([], playres=(1920, 1080))
+    assert common_resolution([dec_a, dec_b]) == (1920, 1080)
+
+
 # --- apply_font_size --------------------------------------------------------
 
 def test_apply_font_size_updates_matching_style():

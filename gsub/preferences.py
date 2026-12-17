@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import codecs
 from dataclasses import asdict, dataclass, field
 import json
 import math
 import os
+import tempfile
 import time
 from typing import Any, Optional
 
@@ -53,14 +55,39 @@ def load_config_dict(config_dir: Optional[str] = None) -> dict[str, Any]:
     return {}
 
 
+def _atomic_write_text(target: str, content: str) -> None:
+    """Write ``content`` to ``target`` atomically via a unique temp file."""
+    parent = os.path.dirname(os.path.abspath(target))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def save_config_dict(config: dict[str, Any], config_dir: Optional[str] = None) -> None:
-    """Write ``config.json`` safely."""
+    """Write ``config.json`` atomically."""
     active_dir = get_config_dir(config_dir)
     target = os.path.join(active_dir, _CONFIG_FILENAME)
-    tmp = f"{target}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-    os.replace(tmp, target)
+    _atomic_write_text(target, json.dumps(config, indent=2))
 
 
 def _parse_conf_file(path: str) -> dict[str, str]:
@@ -91,9 +118,8 @@ def _read_legacy_conf(config_dir: Optional[str] = None) -> dict[str, str]:
 def _write_legacy_conf(prefs: dict[str, str], config_dir: Optional[str] = None) -> None:
     active_dir = get_config_dir(config_dir)
     target = os.path.join(active_dir, _PREFERENCES_FILENAME)
-    with open(target, "w", encoding="utf-8") as f:
-        for key, val in prefs.items():
-            f.write(f"{key}={val}\n")
+    content = "".join(f"{key}={val}\n" for key, val in prefs.items())
+    _atomic_write_text(target, content)
 
 
 def _coerce_bool(val: Any, default: bool) -> bool:
@@ -167,18 +193,37 @@ class AppPreferences:
     quality_settings: QualitySettings = field(default_factory=QualitySettings)
 
     def __post_init__(self):
-        fmt = str(self.default_new_format or "srt").strip().lower()
-        self.default_new_format = fmt if fmt in VALID_NEW_FORMATS else "srt"
-        enc = str(self.default_encoding or "auto").strip()
-        self.default_encoding = enc if enc else "auto"
+        if isinstance(self.default_new_format, str):
+            fmt = self.default_new_format.strip().lower()
+            self.default_new_format = fmt if fmt in VALID_NEW_FORMATS else "srt"
+        else:
+            self.default_new_format = "srt"
+
+        if isinstance(self.default_encoding, str):
+            enc = self.default_encoding.strip()
+            if not enc or enc.lower() == "auto":
+                self.default_encoding = "auto"
+            else:
+                try:
+                    codecs.lookup(enc)
+                except LookupError:
+                    self.default_encoding = "auto"
+                else:
+                    self.default_encoding = enc
+        else:
+            self.default_encoding = "auto"
+
         self.autosave_recovery_enabled = _coerce_bool(self.autosave_recovery_enabled, True)
         self.autosave_interval_seconds = _coerce_int(self.autosave_interval_seconds, 10, 2, 3600)
         self.recent_files_limit = _coerce_int(self.recent_files_limit, 10, 0, 50)
 
         self.default_play_res_x = _coerce_int(self.default_play_res_x, 1920, 16, 16384)
         self.default_play_res_y = _coerce_int(self.default_play_res_y, 1080, 16, 16384)
-        font = str(self.default_font or "Arial").strip()
-        self.default_font = font if font else "Arial"
+        if isinstance(self.default_font, str):
+            font = self.default_font.strip()
+            self.default_font = font if font else "Arial"
+        else:
+            self.default_font = "Arial"
         self.default_fontsize = _coerce_int(self.default_fontsize, 52, 1, 10000)
 
         self.text_undo_coalesce_ms = _coerce_int(self.text_undo_coalesce_ms, 1500, 0, 10000)
@@ -258,20 +303,10 @@ class AppPreferences:
         )
 
 
-def merge_player_conf(
-    prefs: AppPreferences,
-    conf_path: Optional[str | os.PathLike[str]] = None,
-) -> AppPreferences:
-    """Overlay present player keys from ``preferences.conf`` onto ``prefs``."""
-    if conf_path is None:
-        conf = _read_legacy_conf()
-    else:
-        path_str = os.fspath(conf_path)
-        if os.path.isdir(path_str):
-            conf = _read_legacy_conf(path_str)
-        else:
-            conf = _parse_conf_file(path_str)
-
+def _overlay_player_conf(prefs: AppPreferences, conf: dict[str, str]) -> AppPreferences:
+    """Return a copy of ``prefs`` with present keys from ``conf`` overlaid."""
+    if not conf:
+        return AppPreferences.from_dict(prefs.to_dict())
     data = prefs.to_dict()
     data["quality_settings"] = prefs.quality_settings
     if "waveform_enabled" in conf:
@@ -305,33 +340,65 @@ def merge_player_conf(
     return AppPreferences.from_dict(data)
 
 
+def merge_player_conf(
+    prefs: AppPreferences,
+    conf_path: Optional[str | os.PathLike[str]] = None,
+) -> AppPreferences:
+    """Overlay present player keys from ``preferences.conf`` onto ``prefs``."""
+    if conf_path is None:
+        conf = _read_legacy_conf()
+    else:
+        path_str = os.fspath(conf_path)
+        if os.path.isdir(path_str):
+            conf = _read_legacy_conf(path_str)
+        else:
+            conf = _parse_conf_file(path_str)
+    return _overlay_player_conf(prefs, conf)
+
+
 def load_preferences(config_dir: Optional[str] = None) -> AppPreferences:
-    """Load unified preferences from ``config.json`` and ``preferences.conf``."""
+    """Load unified preferences from ``config.json`` and ``preferences.conf``.
+
+    Live player updates written to the active ``preferences.conf`` take
+    precedence over stale player values in ``config.json["preferences"]``
+    (matching :func:`merge_player_conf`), while a read-only legacy
+    ``subtitle-editor/preferences.conf`` only fills missing keys.
+    """
+    active_dir = get_config_dir(config_dir)
     config = load_config_dict(config_dir)
-    conf = _read_legacy_conf(config_dir)
 
     raw_prefs: dict[str, Any] = {}
     if isinstance(config.get("preferences"), dict):
         raw_prefs.update(config["preferences"])
 
-    # Fall back to preferences.conf keys when not explicitly set in config.json.
-    if "default_waveform_enabled" not in raw_prefs and "waveform_enabled" in conf:
-        raw_prefs["default_waveform_enabled"] = _coerce_bool(conf["waveform_enabled"], False)
-    if "default_volume" not in raw_prefs and "player_volume" in conf:
-        raw_prefs["default_volume"] = conf["player_volume"]
-    if "player_muted" not in raw_prefs and "player_muted" in conf:
-        raw_prefs["player_muted"] = conf["player_muted"]
-    if "playback_speed" not in raw_prefs and "playback_speed" in conf:
-        raw_prefs["playback_speed"] = conf["playback_speed"]
-    if "cue_pre_roll_ms" not in raw_prefs and "cue_pre_roll_ms" in conf:
-        raw_prefs["cue_pre_roll_ms"] = conf["cue_pre_roll_ms"]
-    if "cue_post_roll_ms" not in raw_prefs and "cue_post_roll_ms" in conf:
-        raw_prefs["cue_post_roll_ms"] = conf["cue_post_roll_ms"]
-    if "subtitle_scale" not in raw_prefs and "subtitle_scale" in conf:
-        raw_prefs["subtitle_scale"] = conf["subtitle_scale"]
-
     if "quality_settings" in config and "quality_settings" not in raw_prefs:
         raw_prefs["quality_settings"] = config["quality_settings"]
+
+    active_conf_path = os.path.join(active_dir, _PREFERENCES_FILENAME)
+    if os.path.isfile(active_conf_path):
+        base = AppPreferences.from_dict(raw_prefs)
+        return _overlay_player_conf(base, _parse_conf_file(active_conf_path))
+
+    if config_dir is None:
+        legacy_conf = _parse_conf_file(
+            os.path.join(_legacy_config_dir(active_dir), _PREFERENCES_FILENAME)
+        )
+        if "default_waveform_enabled" not in raw_prefs and "waveform_enabled" in legacy_conf:
+            raw_prefs["default_waveform_enabled"] = _coerce_bool(
+                legacy_conf["waveform_enabled"], False
+            )
+        if "default_volume" not in raw_prefs and "player_volume" in legacy_conf:
+            raw_prefs["default_volume"] = legacy_conf["player_volume"]
+        if "player_muted" not in raw_prefs and "player_muted" in legacy_conf:
+            raw_prefs["player_muted"] = legacy_conf["player_muted"]
+        if "playback_speed" not in raw_prefs and "playback_speed" in legacy_conf:
+            raw_prefs["playback_speed"] = legacy_conf["playback_speed"]
+        if "cue_pre_roll_ms" not in raw_prefs and "cue_pre_roll_ms" in legacy_conf:
+            raw_prefs["cue_pre_roll_ms"] = legacy_conf["cue_pre_roll_ms"]
+        if "cue_post_roll_ms" not in raw_prefs and "cue_post_roll_ms" in legacy_conf:
+            raw_prefs["cue_post_roll_ms"] = legacy_conf["cue_post_roll_ms"]
+        if "subtitle_scale" not in raw_prefs and "subtitle_scale" in legacy_conf:
+            raw_prefs["subtitle_scale"] = legacy_conf["subtitle_scale"]
 
     return AppPreferences.from_dict(raw_prefs)
 

@@ -391,6 +391,29 @@ class TestDuplicateEntryCommand:
         
         assert len(sample_srt_document.entries) == initial_count
 
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_duplicate_inverted_cue_clamps_duration_without_negative_timecode(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.SRT,
+            entries=[
+                SubtitleEntry(
+                    1,
+                    TimeCode(0, 0, 5, 0),
+                    TimeCode(0, 0, 1, 0),
+                    "Inverted",
+                ),
+            ],
+        )
+        cmd = DuplicateEntryCommand(doc, 0)
+        cmd.execute()
+        dup = doc.entries[1]
+        assert dup.start_time.hours >= 0
+        assert dup.end_time.hours >= 0
+        assert dup.start_time.total_milliseconds == 1100
+        assert dup.end_time.total_milliseconds == 1100
+        assert not str(dup.end_time).startswith("-")
+
 
 class TestMoveEntryCommand:
     """Tests for MoveEntryCommand."""

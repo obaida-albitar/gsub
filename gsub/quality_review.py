@@ -57,6 +57,7 @@ class RebalancePreview:
     before: str
     after: str
     max_line_length: int
+    max_lines: int = 2
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class QualityFixPreview:
     settings_snapshot: tuple
     related_token: str | None = None
     related_fingerprint: tuple | None = None
+    action_signature: tuple | None = None
 
 
 class QualityReview:
@@ -259,12 +261,23 @@ class QualityReview:
         if issue is None or issue.code not in REBALANCE_CODES:
             raise ValueError("Select a line-length or line-count issue to rebalance.")
         entry = self.document.entries[issue.position]
-        after = rebalance_text(entry.text, self.document.format,
-                               self.settings.max_chars_per_line)
+        after = rebalance_text(
+            entry.text,
+            self.document.format,
+            self.settings.max_chars_per_line,
+            self.settings.max_lines,
+        )
         if after == entry.text:
             raise ValueError("This subtitle is already balanced; edit or split it manually.")
-        return RebalancePreview(id(self.document), getattr(entry, _TOKEN_ATTR),
-            _fingerprint(entry), entry.text, after, self.settings.max_chars_per_line)
+        return RebalancePreview(
+            id(self.document),
+            getattr(entry, _TOKEN_ATTR),
+            _fingerprint(entry),
+            entry.text,
+            after,
+            self.settings.max_chars_per_line,
+            self.settings.max_lines,
+        )
 
     def command_for_preview(self, preview):
         """Validate the preview and build a fresh command, keeping newer edits.
@@ -278,11 +291,16 @@ class QualityReview:
                    if getattr(entry, _TOKEN_ATTR, None) == preview.entry_token]
         if len(matches) != 1 or _fingerprint(matches[0][1]) != preview.fingerprint:
             raise ValueError("The subtitle changed. Preview the fix again.")
-        if preview.max_line_length != self.settings.max_chars_per_line:
+        if (preview.max_line_length != self.settings.max_chars_per_line
+                or preview.max_lines != self.settings.max_lines):
             raise ValueError("The quality limits changed. Preview the fix again.")
         position = matches[0][0]
-        command = RebalanceTextCommand(self.document, [position],
-                                       preview.max_line_length)
+        command = RebalanceTextCommand(
+            self.document,
+            [position],
+            preview.max_line_length,
+            preview.max_lines,
+        )
         if command.resulting_text(position) != preview.after:
             raise ValueError("The subtitle changed. Preview the fix again.")
         return command
@@ -337,7 +355,7 @@ class QualityReview:
         return (int(ms) // step_ms) * step_ms
 
     def _compute_fix(self, position: int, code: str, related_pos: int | None):
-        """Return ``(before_str, after_str, description, command)`` for an issue."""
+        """Return ``(before_str, after_str, description, command, action_signature)``."""
         entries = self.document.entries
         entry = entries[position]
         fmt = self.document.format
@@ -353,11 +371,21 @@ class QualityReview:
             )
 
         if code in REBALANCE_CODES:
-            after = rebalance_text(entry.text, fmt, self.settings.max_chars_per_line)
+            after = rebalance_text(
+                entry.text,
+                fmt,
+                self.settings.max_chars_per_line,
+                self.settings.max_lines,
+            )
             if after == entry.text:
                 raise ValueError("This subtitle is already balanced; edit or split it manually.")
-            cmd = RebalanceTextCommand(self.document, [position], self.settings.max_chars_per_line)
-            return entry.text, after, "Rebalance text", cmd
+            cmd = RebalanceTextCommand(
+                self.document,
+                [position],
+                self.settings.max_chars_per_line,
+                self.settings.max_lines,
+            )
+            return entry.text, after, "Rebalance text", cmd, ("rebalance", after)
 
         if code == "text.empty":
             return (
@@ -365,6 +393,7 @@ class QualityReview:
                 "(Remove empty subtitle)",
                 "Remove Empty Subtitle",
                 RemoveEntryCommand(self.document, position),
+                ("remove",),
             )
 
         if code == "timing.invalid_duration":
@@ -375,7 +404,13 @@ class QualityReview:
                 position,
                 new_end=TimeCode.from_milliseconds(new_e),
             )
-            return fmt_span(position, cur_s, cur_e), fmt_span(position, cur_s, new_e), "Fix invalid duration", cmd
+            return (
+                fmt_span(position, cur_s, cur_e),
+                fmt_span(position, cur_s, new_e),
+                "Fix invalid duration",
+                cmd,
+                ("timing", "entry", cur_s, new_e),
+            )
 
         if code == "timing.too_long":
             new_e = max(cur_s + step_ms, self._floor_step(cur_s + self.settings.max_duration_ms, step_ms))
@@ -386,7 +421,13 @@ class QualityReview:
                 position,
                 new_end=TimeCode.from_milliseconds(new_e),
             )
-            return fmt_span(position, cur_s, cur_e), fmt_span(position, cur_s, new_e), "Cap maximum duration", cmd
+            return (
+                fmt_span(position, cur_s, cur_e),
+                fmt_span(position, cur_s, new_e),
+                "Cap maximum duration",
+                cmd,
+                ("timing", "entry", cur_s, new_e),
+            )
 
         if code == "timing.too_short":
             target_e = quantize_ms(cur_s + self.settings.min_duration_ms, step_ms)
@@ -407,7 +448,13 @@ class QualityReview:
                 position,
                 new_end=TimeCode.from_milliseconds(new_e),
             )
-            return fmt_span(position, cur_s, cur_e), fmt_span(position, cur_s, new_e), "Extend duration", cmd
+            return (
+                fmt_span(position, cur_s, cur_e),
+                fmt_span(position, cur_s, new_e),
+                "Extend duration",
+                cmd,
+                ("timing", "entry", cur_s, new_e),
+            )
 
         if code == "text.reading_speed":
             metrics = text_metrics(entry.text, max(1, cur_e - cur_s), fmt)
@@ -431,7 +478,13 @@ class QualityReview:
                 position,
                 new_end=TimeCode.from_milliseconds(target_e),
             )
-            return fmt_span(position, cur_s, cur_e), fmt_span(position, cur_s, target_e), "Extend duration for reading speed", cmd
+            return (
+                fmt_span(position, cur_s, cur_e),
+                fmt_span(position, cur_s, target_e),
+                "Extend duration for reading speed",
+                cmd,
+                ("timing", "entry", cur_s, target_e),
+            )
 
         if code == "timing.overlap":
             if related_pos is None or not 0 <= related_pos < len(entries):
@@ -439,7 +492,58 @@ class QualityReview:
             prev = entries[related_pos]
             prev_s = prev.start_time.total_milliseconds
             prev_e = prev.end_time.total_milliseconds
+            min_dur = max(step_ms, self.settings.min_duration_ms)
             target_prev_e = self._floor_step(max(0, cur_s - q_gap), step_ms)
+            if target_prev_e - prev_s >= min_dur:
+                cmd = EditTimingCommand(
+                    self.document,
+                    related_pos,
+                    new_end=TimeCode.from_milliseconds(target_prev_e),
+                )
+                return (
+                    fmt_span(related_pos, prev_s, prev_e),
+                    fmt_span(related_pos, prev_s, target_prev_e),
+                    "Resolve overlap by trimming previous subtitle",
+                    cmd,
+                    ("timing", "related", prev_s, target_prev_e),
+                )
+            new_cur_s = self._ceil_step(prev_e + q_gap, step_ms)
+            if cur_e - new_cur_s >= min_dur:
+                cmd = EditTimingCommand(
+                    self.document,
+                    position,
+                    new_start=TimeCode.from_milliseconds(new_cur_s),
+                )
+                return (
+                    fmt_span(position, cur_s, cur_e),
+                    fmt_span(position, new_cur_s, cur_e),
+                    "Resolve overlap by adjusting start time",
+                    cmd,
+                    ("timing", "entry", new_cur_s, cur_e),
+                )
+            dur = max(min_dur, cur_e - cur_s)
+            shifted_end = self._ceil_step(max(cur_e, new_cur_s + dur), step_ms)
+            next_s = self._next_neighbor_start(position)
+            can_shift_cleanly = next_s is None
+            if next_s is not None:
+                limit_e = self._floor_step(max(0, next_s - q_gap), step_ms)
+                if limit_e - new_cur_s >= min_dur:
+                    shifted_end = min(shifted_end, limit_e)
+                    can_shift_cleanly = True
+            if can_shift_cleanly:
+                cmd = EditTimingCommand(
+                    self.document,
+                    position,
+                    new_start=TimeCode.from_milliseconds(new_cur_s),
+                    new_end=TimeCode.from_milliseconds(shifted_end),
+                )
+                return (
+                    fmt_span(position, cur_s, cur_e),
+                    fmt_span(position, new_cur_s, shifted_end),
+                    "Resolve overlap by shifting subtitle start",
+                    cmd,
+                    ("timing", "entry", new_cur_s, shifted_end),
+                )
             if target_prev_e >= prev_s + step_ms:
                 cmd = EditTimingCommand(
                     self.document,
@@ -451,21 +555,20 @@ class QualityReview:
                     fmt_span(related_pos, prev_s, target_prev_e),
                     "Resolve overlap by trimming previous subtitle",
                     cmd,
+                    ("timing", "related", prev_s, target_prev_e),
                 )
-            new_cur_s = self._ceil_step(prev_e + q_gap, step_ms)
-            dur = max(step_ms, cur_e - cur_s)
-            new_cur_e = max(cur_e, new_cur_s + dur)
             cmd = EditTimingCommand(
                 self.document,
                 position,
                 new_start=TimeCode.from_milliseconds(new_cur_s),
-                new_end=TimeCode.from_milliseconds(new_cur_e),
+                new_end=TimeCode.from_milliseconds(shifted_end),
             )
             return (
                 fmt_span(position, cur_s, cur_e),
-                fmt_span(position, new_cur_s, new_cur_e),
+                fmt_span(position, new_cur_s, shifted_end),
                 "Resolve overlap by shifting subtitle start",
                 cmd,
+                ("timing", "entry", new_cur_s, shifted_end),
             )
 
         if code == "timing.small_gap":
@@ -487,6 +590,7 @@ class QualityReview:
                     fmt_span(related_pos, prev_s, target_prev_e),
                     "Enforce minimum gap by trimming previous subtitle",
                     cmd,
+                    ("timing", "related", prev_s, target_prev_e),
                 )
             target_cur_s = self._ceil_step(prev_e + q_gap, step_ms)
             if cur_e - target_cur_s >= min_dur:
@@ -500,6 +604,7 @@ class QualityReview:
                     fmt_span(position, target_cur_s, cur_e),
                     "Enforce minimum gap by adjusting start time",
                     cmd,
+                    ("timing", "entry", target_cur_s, cur_e),
                 )
             if target_prev_e >= prev_s + step_ms:
                 cmd = EditTimingCommand(
@@ -512,6 +617,7 @@ class QualityReview:
                     fmt_span(related_pos, prev_s, target_prev_e),
                     "Enforce minimum gap by trimming previous subtitle",
                     cmd,
+                    ("timing", "related", prev_s, target_prev_e),
                 )
             new_cur_e = max(cur_e, target_cur_s + min_dur)
             cmd = EditTimingCommand(
@@ -525,6 +631,7 @@ class QualityReview:
                 fmt_span(position, target_cur_s, new_cur_e),
                 "Enforce minimum gap by shifting subtitle",
                 cmd,
+                ("timing", "entry", target_cur_s, new_cur_e),
             )
 
         raise ValueError(f"No automatic quick-fix is available for {code!r}.")
@@ -535,7 +642,7 @@ class QualityReview:
         if issue is None or issue.code not in FIXABLE_CODES:
             raise ValueError("Select a quality issue to preview a fix.")
         entry = self.document.entries[issue.position]
-        before, after, desc, _cmd = self._compute_fix(
+        before, after, desc, _cmd, action_sig = self._compute_fix(
             issue.position, issue.code, issue.related_position
         )
         related_token = None
@@ -555,6 +662,7 @@ class QualityReview:
             settings_snapshot=self._settings_snapshot(),
             related_token=related_token,
             related_fingerprint=related_fp,
+            action_signature=action_sig,
         )
 
     def command_for_fix_preview(self, preview: QualityFixPreview):
@@ -581,9 +689,12 @@ class QualityReview:
             if len(rel_matches) != 1 or _fingerprint(rel_matches[0][1]) != preview.related_fingerprint:
                 raise ValueError("The related subtitle changed. Preview the fix again.")
             related_pos = rel_matches[0][0]
-        _before, after, _desc, command = self._compute_fix(
+        _before, after, _desc, command, action_sig = self._compute_fix(
             position, preview.issue_code, related_pos
         )
-        if after != preview.after:
+        if preview.action_signature is not None:
+            if action_sig != preview.action_signature:
+                raise ValueError("The subtitle changed. Preview the fix again.")
+        elif after != preview.after:
             raise ValueError("The subtitle changed. Preview the fix again.")
         return command

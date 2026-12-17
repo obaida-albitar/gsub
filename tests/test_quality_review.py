@@ -305,3 +305,148 @@ def test_quick_fixes_cover_all_nine_quality_codes(fmt):
     while manager.undo():
         pass
     assert len(doc.entries) == 11
+
+
+def test_rebalance_respects_max_lines_one_and_three():
+    # max_lines=1 collapses two lines into a single line via both preview_rebalance and preview_fix
+    settings_one = QualitySettings(
+        max_chars_per_line=20,
+        max_lines=1,
+        max_cps=100,
+        min_duration_ms=0,
+        max_duration_ms=100_000,
+        min_gap_ms=0,
+    )
+    state = review(cue("First line here\nSecond line here"), settings=settings_one)
+    choose(state, "text.line_count")
+    rebalance_prev = state.preview_rebalance()
+    assert rebalance_prev.max_lines == 1
+    assert rebalance_prev.after == "First line here Second line here"
+    fix_prev = state.preview_fix()
+    assert fix_prev.after == "First line here Second line here"
+
+    cmd = state.command_for_preview(rebalance_prev)
+    cmd.execute()
+    assert state.document.entries[0].text == "First line here Second line here"
+    cmd.undo()
+    assert state.document.entries[0].text == "First line here\nSecond line here"
+
+    # Changing max_lines invalidates RebalancePreview
+    state.settings = QualitySettings(
+        max_chars_per_line=20,
+        max_lines=2,
+        max_cps=100,
+        min_duration_ms=0,
+        max_duration_ms=100_000,
+        min_gap_ms=0,
+    )
+    with pytest.raises(ValueError, match="quality limits changed"):
+        state.command_for_preview(rebalance_prev)
+
+    # max_lines=3 wraps a 70-char cue into 3 compliant lines (<= 25 chars each)
+    long_70 = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu"
+    settings_three = QualitySettings(
+        max_chars_per_line=25,
+        max_lines=3,
+        max_cps=100,
+        min_duration_ms=0,
+        max_duration_ms=100_000,
+        min_gap_ms=0,
+    )
+    state3 = review(cue(long_70), settings=settings_three)
+    choose(state3, "text.line_length")
+    fix3 = state3.preview_fix()
+    lines = fix3.after.split("\n")
+    assert len(lines) == 3
+    assert all(len(line) <= 25 for line in lines)
+    state3.command_for_fix_preview(fix3).execute()
+    assert state3.document.entries[0].text == fix3.after
+
+
+def test_timing_and_cps_fix_previews_survive_unrelated_earlier_insertion():
+    settings = QualitySettings(
+        max_cps=10.0,
+        max_chars_per_line=42,
+        max_lines=2,
+        min_duration_ms=1000,
+        max_duration_ms=5000,
+        min_gap_ms=100,
+        check_overlaps=True,
+    )
+    # Test timing.too_short, text.reading_speed, and timing.overlap after earlier cue insert
+    state = review(
+        cue("Short", 5000, 5400),
+        cue("Fast reading speed text!", 10000, 11000),
+        cue("Prev", 20000, 23000),
+        cue("Cur", 22000, 24000),
+        settings=settings,
+    )
+    choose(state, "timing.too_short", position=0)
+    short_prev = state.preview_fix()
+    choose(state, "text.reading_speed", position=1)
+    cps_prev = state.preview_fix()
+    choose(state, "timing.overlap", position=3)
+    ov_prev = state.preview_fix()
+
+    # Insert unrelated earlier cue, shifting all 1-based indices by +1
+    state.document.entries.insert(0, cue("Intro", 0, 1000))
+    state.document.reindex()
+    state.refresh()
+
+    state.command_for_fix_preview(short_prev).execute()
+    state.command_for_fix_preview(cps_prev).execute()
+    state.command_for_fix_preview(ov_prev).execute()
+
+    assert state.document.entries[1].duration_ms == 1000
+    assert state.document.entries[2].duration_ms >= 2400
+    assert state.document.entries[3].end_time.total_milliseconds == 21900
+
+    # A conflicting neighbor inserted right after a short cue DOES invalidate the preview
+    state2 = review(cue("Short", 5000, 5400), settings=settings)
+    choose(state2, "timing.too_short")
+    p2 = state2.preview_fix()
+    state2.document.entries.append(cue("Blocker", 5700, 7000))
+    state2.document.reindex()
+    state2.refresh()
+    with pytest.raises(ValueError, match="subtitle changed"):
+        state2.command_for_fix_preview(p2)
+
+
+def test_overlap_fix_respects_min_duration_before_step_fallback():
+    settings = QualitySettings(
+        max_cps=100.0,
+        max_chars_per_line=42,
+        max_lines=2,
+        min_duration_ms=1000,
+        max_duration_ms=7000,
+        min_gap_ms=0,
+        check_overlaps=True,
+    )
+    # Case 1: cur starts 50ms after prev, but cur ends late enough to advance cur start cleanly
+    state1 = review(cue("Prev", 1000, 3000), cue("Cur", 1050, 4500), settings=settings)
+    choose(state1, "timing.overlap")
+    state1.command_for_fix_preview(state1.preview_fix()).execute()
+    assert state1.document.entries[0].end_time.total_milliseconds == 3000
+    assert state1.document.entries[1].start_time.total_milliseconds == 3000
+    assert state1.document.entries[1].end_time.total_milliseconds == 4500
+
+    # Case 2: nearly simultaneous cues with headroom after -> shift cur instead of trimming prev to 10ms
+    state2 = review(cue("Prev", 1000, 3000), cue("Cur", 1010, 3010), settings=settings)
+    choose(state2, "timing.overlap")
+    state2.command_for_fix_preview(state2.preview_fix()).execute()
+    assert state2.document.entries[0].duration_ms == 2000
+    assert state2.document.entries[1].start_time.total_milliseconds == 3000
+    assert state2.document.entries[1].duration_ms == 2000
+
+    # Case 3: next cue blocks shifting cur -> fall back to trimming prev to >= step_ms
+    state3 = review(
+        cue("Prev", 1000, 3000),
+        cue("Cur", 1500, 2500),
+        cue("Next", 3100, 5000),
+        settings=settings,
+    )
+    choose(state3, "timing.overlap")
+    state3.command_for_fix_preview(state3.preview_fix()).execute()
+    assert state3.document.entries[0].end_time.total_milliseconds == 1500
+    assert state3.document.entries[1].start_time.total_milliseconds == 1500
+    assert state3.document.entries[1].end_time.total_milliseconds == 2500

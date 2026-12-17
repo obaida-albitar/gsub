@@ -745,9 +745,11 @@ class TestCacheLimitsAndFfmpegFallback:
         assert gwf2.exists()
 
     def test_ffmpeg_fallback_when_pyav_fails(self, fake_av, monkeypatch, tmp_path):
+        import io
+        import subprocess
         import gsub.audio_peaks as audio_peaks
 
-        media = tmp_path / "fallback.mkv"
+        media = tmp_path / "-weird:fallback.mkv"
         media.write_bytes(b"x" * 10)
 
         def boom(_path):
@@ -758,19 +760,38 @@ class TestCacheLimitsAndFfmpegFallback:
         pcm = array.array("h", [5000, -5000] * (RESAMPLE_RATE // 4)).tobytes()
         calls = []
 
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            return types.SimpleNamespace(returncode=0, stdout=pcm, stderr=b"")
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                self.stdout = io.BytesIO(pcm)
+                self.stderr = io.BytesIO(b"")
+                self.returncode = 0
+                self.terminated = False
 
-        monkeypatch.setattr(audio_peaks.subprocess, "run", fake_run)
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.terminated = True
+
+        monkeypatch.setattr(audio_peaks.subprocess, "Popen", _FakePopen)
 
         loader = WaveformLoader(cache_dir=str(tmp_path / "cache"))
-        loader.start(str(media), stream_index=2)
+        loader.start(str(media), duration_hint=0.5, stream_index=2)
         assert _wait_until(loader.is_done)
         assert not loader.has_failed()
         assert len(calls) == 1
-        cmd = calls[0]
+        cmd, kwargs = calls[0]
         assert cmd[0] == "ffmpeg"
+        assert "-nostdin" in cmd
+        assert kwargs.get("stdin") == subprocess.DEVNULL
+        assert cmd[cmd.index("-i") + 1] == f"file:{os.path.abspath(str(media))}"
         assert "-map" in cmd and cmd[cmd.index("-map") + 1] == "0:2"
         assert cmd[cmd.index("-f") + 1] == "s16le"
         peaks, pps = loader.get_result()
@@ -780,21 +801,260 @@ class TestCacheLimitsAndFfmpegFallback:
         assert pps == pytest.approx(BUCKETS_PER_SECOND, rel=0.01)
 
     def test_ffmpeg_fallback_failure_marks_failed(self, fake_av, monkeypatch, tmp_path):
+        import io
         import gsub.audio_peaks as audio_peaks
 
         media = tmp_path / "broken.mkv"
         media.write_bytes(b"x" * 10)
         fake_av(lambda _p: (_ for _ in ()).throw(RuntimeError("pyav fail")))
-        monkeypatch.setattr(
-            audio_peaks.subprocess,
-            "run",
-            lambda cmd, **kw: types.SimpleNamespace(
-                returncode=1, stdout=b"", stderr=b"invalid stream"
-            ),
-        )
+
+        class _FailPopen:
+            def __init__(self, cmd, **kwargs):
+                self.stdout = io.BytesIO(b"")
+                self.stderr = io.BytesIO(b"invalid stream")
+                self.returncode = 1
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        monkeypatch.setattr(audio_peaks.subprocess, "Popen", _FailPopen)
 
         loader = WaveformLoader(cache_dir=str(tmp_path / "cache"))
         loader.start(str(media))
         assert _wait_until(loader.is_done)
         assert loader.has_failed()
         assert loader.get_result() is None
+
+    def test_ffmpeg_fallback_streams_odd_chunks_reports_progress_and_caps_buckets(
+        self, monkeypatch, tmp_path
+    ):
+        import gsub.audio_peaks as audio_peaks
+
+        # Odd-sized chunks test carry-byte alignment across reads, plus progress updates.
+        pcm = array.array("h", [3000, -3000] * (RESAMPLE_RATE // 2)).tobytes()
+
+        class _OddChunkStream:
+            def __init__(self, data):
+                self._data = data
+                self._pos = 0
+
+            def read(self, _n):
+                if self._pos >= len(self._data):
+                    return b""
+                chunk = self._data[self._pos:self._pos + 1023]
+                self._pos += len(chunk)
+                return chunk
+
+            def close(self):
+                pass
+
+        class _StreamingPopen:
+            def __init__(self, cmd, **kwargs):
+                self.stdout = _OddChunkStream(pcm)
+                self.stderr = _OddChunkStream(b"")
+                self.returncode = 0
+                self.terminated = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.terminated = True
+
+        monkeypatch.setattr(audio_peaks.subprocess, "Popen", _StreamingPopen)
+        progress_values = []
+        media = tmp_path / "stream.mkv"
+        media.write_bytes(b"x")
+        outcome = audio_peaks._decode_audio_peaks_ffmpeg(
+            str(media),
+            duration_hint=1.0,
+            cancel_event=None,
+            progress_cb=progress_values.append,
+        )
+        assert outcome is not None
+        peaks, pps, _samples = outcome
+        assert all(p == (-3000, 3000) for p in peaks)
+        assert pps == pytest.approx(BUCKETS_PER_SECOND, rel=0.01)
+        assert any(0.0 < v < 1.0 for v in progress_values)
+        assert progress_values[-1] == 1.0
+
+        # Cap enforcement: infinite PCM stream stops at MAX_BUCKETS and terminates ffmpeg.
+        monkeypatch.setattr(audio_peaks, "MAX_BUCKETS", 10)
+        terminated_flag = {"called": False}
+
+        class _InfiniteStream:
+            def read(self, n):
+                return array.array("h", [100, -100] * (n // 4)).tobytes()
+
+            def close(self):
+                pass
+
+        class _InfinitePopen(_StreamingPopen):
+            def __init__(self, cmd, **kwargs):
+                self.stdout = _InfiniteStream()
+                self.stderr = _OddChunkStream(b"")
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                terminated_flag["called"] = True
+                self.returncode = -15
+
+        monkeypatch.setattr(audio_peaks.subprocess, "Popen", _InfinitePopen)
+        capped_outcome = audio_peaks._decode_audio_peaks_ffmpeg(
+            str(media), duration_hint=None, cancel_event=None
+        )
+        assert capped_outcome is not None
+        assert len(capped_outcome[0]) == 10
+        assert terminated_flag["called"] is True
+
+    def test_ffmpeg_fallback_cancel_terminates_live_subprocess_promptly(
+        self, fake_av, monkeypatch, tmp_path
+    ):
+        import subprocess
+        import gsub.audio_peaks as audio_peaks
+
+        media = tmp_path / "slow.mkv"
+        media.write_bytes(b"x" * 10)
+        fake_av(lambda _p: (_ for _ in ()).throw(RuntimeError("pyav fail")))
+
+        real_popen = subprocess.Popen
+        spawned = []
+
+        def slow_popen(_cmd, **kwargs):
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                **kwargs,
+            )
+            spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr(audio_peaks.subprocess, "Popen", slow_popen)
+
+        loader = WaveformLoader(cache_dir=str(tmp_path / "cache"))
+        t0 = time.monotonic()
+        loader.start(str(media))
+        assert _wait_until(lambda: len(spawned) == 1)
+        loader.cancel()
+        assert _wait_until(loader.is_done, timeout=3.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0
+        assert loader.was_cancelled()
+        assert not loader.has_failed()
+        assert loader.get_result() is None
+        assert spawned[0].poll() is not None
+
+    def test_disk_cache_lru_hit_promotion_corrupt_count_atomic_and_keep_path(
+        self, tmp_path, monkeypatch
+    ):
+        from gsub.audio_peaks import _CACHE_MAGIC, _HEADER
+
+        peaks = [(i, i + 1) for i in range(20)]  # 16 header + 80 body = 96 bytes
+        assert disk_cache_save(str(tmp_path), "old", peaks, 100.0, max_bytes=200)
+        assert disk_cache_save(str(tmp_path), "mid", peaks, 100.0, max_bytes=200)
+        os.utime(tmp_path / "old.gwf", (1000, 1000))
+        os.utime(tmp_path / "mid.gwf", (2000, 2000))
+
+        # Reading "old" promotes its mtime so "mid" is evicted next (genuine LRU).
+        assert disk_cache_load(str(tmp_path), "old") is not None
+        assert disk_cache_save(str(tmp_path), "new", peaks, 100.0, max_bytes=200)
+        assert (tmp_path / "old.gwf").exists()
+        assert not (tmp_path / "mid.gwf").exists()
+        assert (tmp_path / "new.gwf").exists()
+
+        # Corrupt huge count header (> MAX_BUCKETS) must return None without MemoryError.
+        corrupt = _HEADER.pack(_CACHE_MAGIC, 100_000, 0xFFFFFFFF)
+        (tmp_path / "corrupt.gwf").write_bytes(corrupt)
+        assert disk_cache_load(str(tmp_path), "corrupt") is None
+
+        # Never self-evict keep_path even if a single saved file exceeds max_bytes.
+        assert disk_cache_save(str(tmp_path), "solo", peaks, 100.0, max_bytes=10)
+        assert (tmp_path / "solo.gwf").exists()
+        assert not (tmp_path / "old.gwf").exists()
+        assert not (tmp_path / "new.gwf").exists()
+
+        # Atomic save cleans up temp file on os.replace failure.
+        monkeypatch.setattr(os, "replace", lambda _s, _d: (_ for _ in ()).throw(OSError("boom")))
+        assert not disk_cache_save(str(tmp_path), "fail", peaks, 100.0)
+        assert not any(p.name.endswith(".tmp") for p in tmp_path.iterdir())
+
+    def test_no_ffmpeg_fallback_on_missing_file_or_missing_stream_and_cache_isolation(
+        self, fake_av, monkeypatch, tmp_path
+    ):
+        import gsub.audio_peaks as audio_peaks
+
+        ffmpeg_called = {"n": 0}
+
+        def fail_if_called(*args, **kwargs):
+            ffmpeg_called["n"] += 1
+            raise AssertionError("ffmpeg fallback should not run")
+
+        monkeypatch.setattr(audio_peaks, "_decode_audio_peaks_ffmpeg", fail_if_called)
+
+        # Missing file -> no ffmpeg fallback
+        loader_missing = WaveformLoader(cache_dir=str(tmp_path / "cache"))
+        loader_missing.start(str(tmp_path / "nonexistent.mkv"))
+        assert _wait_until(loader_missing.is_done)
+        assert loader_missing.has_failed()
+        assert ffmpeg_called["n"] == 0
+
+        # No audio stream -> no ffmpeg fallback
+        media = tmp_path / "noaudio.mkv"
+        media.write_bytes(b"x" * 10)
+        fake_av(lambda _p: _FakeContainer([], streams=[_FakeStream(0, "video")]))
+        loader_nostream = WaveformLoader(cache_dir=str(tmp_path / "cache"))
+        loader_nostream.start(str(media))
+        assert _wait_until(loader_nostream.is_done)
+        assert loader_nostream.has_failed()
+        assert ffmpeg_called["n"] == 0
+
+        # Mutating returned peaks must not corrupt _MEMORY_CACHE on fresh or disk-hit loads.
+        media2 = tmp_path / "iso.mkv"
+        media2.write_bytes(b"y" * 10)
+        fake_av(lambda _p: _FakeContainer(
+            [_sine_frame([500, -500] * (RESAMPLE_RATE // 8))],
+            duration_us=250_000,
+        ))
+        cache_dir = str(tmp_path / "cache2")
+        loader_fresh = WaveformLoader(cache_dir=cache_dir)
+        loader_fresh.start(str(media2))
+        assert _wait_until(loader_fresh.is_done)
+        peaks_fresh, _ = loader_fresh.get_result()
+        original_first = peaks_fresh[0]
+        peaks_fresh[0] = (9999, 9999)
+
+        # Memory hit returns unmutated data
+        loader_mem = WaveformLoader(cache_dir=cache_dir)
+        loader_mem.start(str(media2))
+        assert loader_mem.is_done()
+        assert loader_mem.get_result()[0][0] == original_first
+
+        # Clear memory cache -> disk hit -> mutate returned list -> next memory hit stays intact
+        clear_memory_cache()
+        loader_disk = WaveformLoader(cache_dir=cache_dir)
+        loader_disk.start(str(media2))
+        assert loader_disk.is_done()
+        peaks_disk, _ = loader_disk.get_result()
+        peaks_disk[0] = (-9999, -9999)
+
+        loader_mem2 = WaveformLoader(cache_dir=cache_dir)
+        loader_mem2.start(str(media2))
+        assert loader_mem2.is_done()
+        assert loader_mem2.get_result()[0][0] == original_first

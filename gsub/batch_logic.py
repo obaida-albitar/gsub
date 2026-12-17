@@ -9,6 +9,7 @@ logic can be unit-tested without instantiating GTK widgets. The GUI layer
 """
 
 import dataclasses
+import math
 import os
 from typing import Iterable, Optional
 
@@ -128,18 +129,35 @@ def collect_style_font_sizes(docs: Iterable[SubtitleDocument]) -> dict[str, Opti
 def common_resolution(docs: Iterable[SubtitleDocument]) -> tuple[Optional[int], Optional[int]]:
     """Return (width, height) if every ASS/SSA doc shares the same PlayResX/PlayResY.
 
-    Returns ``(None, None)`` when there are no ASS/SSA docs, when the values
-    differ between files, or when the stored metadata is missing/non-numeric.
+    Returns ``(None, None)`` when there are no ASS/SSA docs, when any ASS/SSA
+    doc lacks PlayResX/PlayResY, when the values differ between files, or when
+    the stored metadata is non-numeric.
     """
     ass = _ass_docs(docs)
     if not ass:
         return (None, None)
 
-    try:
-        widths = {int(doc.metadata["PlayResX"]) for doc in ass if doc.metadata.get("PlayResX")}
-        heights = {int(doc.metadata["PlayResY"]) for doc in ass if doc.metadata.get("PlayResY")}
-    except (ValueError, TypeError):
-        return (None, None)
+    widths: set[int] = set()
+    heights: set[int] = set()
+    for doc in ass:
+        raw_x = doc.metadata.get("PlayResX")
+        raw_y = doc.metadata.get("PlayResY")
+        if (
+            raw_x is None
+            or raw_y is None
+            or not str(raw_x).strip()
+            or not str(raw_y).strip()
+        ):
+            return (None, None)
+        try:
+            fx = float(raw_x)
+            fy = float(raw_y)
+        except (ValueError, TypeError):
+            return (None, None)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return (None, None)
+        widths.add(int(round(fx)))
+        heights.add(int(round(fy)))
 
     if len(widths) == 1 and len(heights) == 1:
         return (next(iter(widths)), next(iter(heights)))

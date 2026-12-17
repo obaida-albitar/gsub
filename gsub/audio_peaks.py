@@ -29,11 +29,17 @@ from __future__ import annotations
 
 import array
 from collections import OrderedDict
+import errno
 import hashlib
+import io
 import os
+import select
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
+import time
 
 # Target waveform resolution: ~200 min/max buckets per second of audio (at
 # deep zoom, 0.5 s across ~600 px still gets ~1.5 buckets per pixel).
@@ -116,6 +122,7 @@ def _evict_disk_cache(
     keep_path: str | None = None,
 ) -> None:
     """Delete oldest ``.gwf`` files by mtime when total size exceeds *max_bytes*."""
+    keep_norm = os.path.abspath(keep_path) if keep_path is not None else None
     try:
         entries = []
         total = 0
@@ -133,11 +140,13 @@ def _evict_disk_cache(
                     continue
         if total <= max_bytes:
             return
-        # Sort oldest mtime first; keep *keep_path* last on timestamp ties.
-        entries.sort(key=lambda item: (item[0], item[2] == keep_path))
+        # Sort oldest mtime first; never self-evict *keep_path*.
+        entries.sort(key=lambda item: item[0])
         for _mtime, size, path in entries:
             if total <= max_bytes:
                 break
+            if keep_norm is not None and os.path.abspath(path) == keep_norm:
+                continue
             try:
                 os.unlink(path)
                 total -= size
@@ -154,7 +163,8 @@ def disk_cache_save(
     peaks_per_second: float,
     max_bytes: int = MAX_DISK_CACHE_BYTES,
 ):
-    """Write a peak set to the disk cache (best effort, never raises)."""
+    """Write a peak set to the disk cache atomically (best effort, never raises)."""
+    tmp_path: str | None = None
     try:
         os.makedirs(cache_dir, exist_ok=True)
         data = array.array("h")
@@ -163,12 +173,28 @@ def disk_cache_save(
             data.append(_clamp_i16(hi))
         pps_milli = max(1, int(round(float(peaks_per_second) * 1000)))
         out_path = _disk_cache_path(cache_dir, key)
-        with open(out_path, "wb") as fh:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=cache_dir,
+            prefix=f".{key}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
             fh.write(_HEADER.pack(_CACHE_MAGIC, pps_milli, len(peaks)))
             fh.write(data.tobytes())
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+        tmp_path = None
         _evict_disk_cache(cache_dir, max_bytes=max_bytes, keep_path=out_path)
         return True
     except (OSError, ValueError, struct.error):
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return False
 
 
@@ -181,7 +207,7 @@ def disk_cache_load(cache_dir: str, key: str):
             if len(header) != _HEADER.size:
                 return None
             magic, pps_milli, count = _HEADER.unpack(header)
-            if magic != _CACHE_MAGIC or pps_milli <= 0:
+            if magic != _CACHE_MAGIC or pps_milli <= 0 or count > MAX_BUCKETS:
                 return None
             body = fh.read(count * 4)
             if len(body) != count * 4:
@@ -191,7 +217,11 @@ def disk_cache_load(cache_dir: str, key: str):
             if len(values) != count * 2:
                 return None
             peaks = [(values[i], values[i + 1]) for i in range(0, len(values), 2)]
-            return (peaks, pps_milli / 1000.0)
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+        return (peaks, pps_milli / 1000.0)
     except (OSError, ValueError, struct.error):
         return None
 
@@ -278,6 +308,10 @@ def _container_duration_seconds(container) -> float:
         return 0.0
 
 
+class _NoAudioStreamError(ValueError):
+    """Deterministic missing audio stream error (ffmpeg fallback won't help)."""
+
+
 def _select_audio_stream(container, path: str, stream_index):
     """Pick the audio stream to decode.
 
@@ -286,13 +320,13 @@ def _select_audio_stream(container, path: str, stream_index):
     """
     audio_streams = [s for s in container.streams if s.type == "audio"]
     if not audio_streams:
-        raise ValueError(f"no audio stream in {path!r}")
+        raise _NoAudioStreamError(f"no audio stream in {path!r}")
     if stream_index is None:
         return audio_streams[0]
     for stream in audio_streams:
         if stream.index == stream_index:
             return stream
-    raise ValueError(f"no audio stream with index {stream_index} in {path!r}")
+    raise _NoAudioStreamError(f"no audio stream with index {stream_index} in {path!r}")
 
 
 def _frame_start_seconds(frame, fallback: float | None) -> float | None:
@@ -330,6 +364,9 @@ def _decode_audio_peaks(path: str, duration_hint: float | None, cancel_event,
     Raises on any decode problem; callers translate that into a silent
     "no waveform" state. The cancel event is polled between frames.
     """
+    if "://" not in path and not os.path.exists(path):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+
     import av  # imported lazily so tests can inject a fake module
 
     container = av.open(path)
@@ -401,6 +438,32 @@ def _decode_audio_peaks(path: str, duration_hint: float | None, cancel_event,
             pass
 
 
+_FFMPEG_CHUNK_BYTES = 8192
+_FFMPEG_TIMEOUT_SECONDS = 120.0
+_FFMPEG_POLL_INTERVAL = 0.05
+_FFMPEG_MAX_STDERR_BYTES = 4096
+
+
+def _terminate_process(proc) -> None:
+    """Terminate a running subprocess promptly, escalating to kill if needed."""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def _decode_audio_peaks_ffmpeg(
     path: str,
     duration_hint: float | None,
@@ -408,18 +471,34 @@ def _decode_audio_peaks_ffmpeg(
     progress_cb=None,
     stream_index=None,
 ):
-    """Fallback audio peak decoder using the ``ffmpeg`` CLI subprocess."""
+    """Fallback audio peak decoder using the ``ffmpeg`` CLI subprocess.
+
+    Streams mono ``s16le`` PCM in fixed-size chunks, polls *cancel_event*
+    while reading, enforces :data:`MAX_BUCKETS`, and reports incremental
+    progress when *duration_hint* is known.
+    """
     if cancel_event is not None and cancel_event.is_set():
         return None
 
     rate = RESAMPLE_RATE
+    duration = float(duration_hint or 0)
+    pps = BUCKETS_PER_SECOND
+    if duration > 0:
+        pps = min(pps, MAX_BUCKETS / duration)
+    bucket_size = max(1, int(round(rate / pps)))
+    actual_pps = rate / bucket_size
+    expected_samples = duration * rate if duration > 0 else 0.0
+    max_samples = MAX_BUCKETS * bucket_size
+
     stream_map = f"0:{int(stream_index)}" if stream_index is not None else "0:a:0"
+    input_arg = path if "://" in path else f"file:{os.path.abspath(path)}"
     cmd = [
         "ffmpeg",
+        "-nostdin",
         "-v",
         "error",
         "-i",
-        path,
+        input_arg,
         "-map",
         stream_map,
         "-ac",
@@ -430,46 +509,172 @@ def _decode_audio_peaks_ffmpeg(
         "s16le",
         "-",
     ]
-    result = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=120,
     )
-    if result.returncode != 0:
-        err = result.stderr.decode("utf-8", "ignore").strip()
-        raise RuntimeError(f"ffmpeg failed for {path!r}: {err}")
-
-    if cancel_event is not None and cancel_event.is_set():
-        return None
-
-    raw = result.stdout or b""
-    usable = len(raw) - (len(raw) % 2)
-    samples = array.array("h")
-    if usable > 0:
-        samples.frombytes(raw[:usable])
-
-    total_samples = len(samples)
-    duration = (
-        float(duration_hint or 0)
-        or (total_samples / rate if total_samples > 0 else 0.0)
-    )
-    pps = BUCKETS_PER_SECOND
-    if duration > 0:
-        pps = min(pps, MAX_BUCKETS / duration)
-    bucket_size = max(1, int(round(rate / pps)))
-    actual_pps = rate / bucket_size
-
     accumulator = _BucketAccumulator(bucket_size)
-    if total_samples > 0:
-        max_samples = MAX_BUCKETS * bucket_size
-        if total_samples > max_samples:
-            samples = samples[:max_samples]
-        accumulator.add(samples)
+    stderr_chunks: list[bytes] = []
+    stderr_len = 0
+    carry = b""
+    capped = False
+    deadline = time.monotonic() + _FFMPEG_TIMEOUT_SECONDS
 
-    if progress_cb:
-        progress_cb(1.0)
-    return (accumulator.finish(), actual_pps, accumulator.position())
+    def _consume_pcm(chunk: bytes) -> bool:
+        nonlocal carry
+        if carry:
+            chunk = carry + chunk
+            carry = b""
+        if len(chunk) & 1:
+            carry = chunk[-1:]
+            chunk = chunk[:-1]
+        if not chunk:
+            return False
+        remaining = max_samples - accumulator.position()
+        if remaining <= 0:
+            return True
+        samples = array.array("h")
+        samples.frombytes(chunk)
+        if sys.byteorder == "big":
+            samples.byteswap()
+        hit_cap = False
+        if len(samples) >= remaining:
+            if len(samples) > remaining:
+                samples = samples[:remaining]
+            hit_cap = True
+        accumulator.add(samples)
+        if progress_cb and expected_samples > 0:
+            progress_cb(min(0.99, accumulator.position() / expected_samples))
+        return hit_cap or len(accumulator.peaks) >= MAX_BUCKETS
+
+    try:
+        stdout = proc.stdout
+        stderr = proc.stderr
+        out_fd: int | None = None
+        err_fd: int | None = None
+        if stdout is not None:
+            try:
+                fd = stdout.fileno()
+                if isinstance(fd, int) and fd >= 0:
+                    out_fd = fd
+            except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+                out_fd = None
+        if out_fd is not None and stderr is not None:
+            try:
+                fd = stderr.fileno()
+                if isinstance(fd, int) and fd >= 0:
+                    err_fd = fd
+            except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+                err_fd = None
+
+        if out_fd is not None:
+            open_fds: list[int] = [out_fd]
+            if err_fd is not None:
+                open_fds.append(err_fd)
+            while out_fd in open_fds:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process(proc)
+                    return None
+                remaining_time = deadline - time.monotonic()
+                if remaining_time <= 0:
+                    _terminate_process(proc)
+                    raise TimeoutError(f"ffmpeg timed out for {path!r}")
+                wait = min(_FFMPEG_POLL_INTERVAL, remaining_time)
+                ready, _, _ = select.select(open_fds, [], [], wait)
+                if not ready:
+                    continue
+                if err_fd is not None and err_fd in ready:
+                    err_data = os.read(err_fd, 4096)
+                    if not err_data:
+                        open_fds.remove(err_fd)
+                        err_fd = None
+                    elif stderr_len < _FFMPEG_MAX_STDERR_BYTES:
+                        take = err_data[: _FFMPEG_MAX_STDERR_BYTES - stderr_len]
+                        stderr_chunks.append(take)
+                        stderr_len += len(take)
+                if out_fd in ready:
+                    chunk = os.read(out_fd, _FFMPEG_CHUNK_BYTES)
+                    if not chunk:
+                        open_fds.remove(out_fd)
+                        break
+                    if _consume_pcm(chunk):
+                        capped = True
+                        _terminate_process(proc)
+                        break
+            if not capped and err_fd is not None and err_fd in open_fds:
+                while True:
+                    ready, _, _ = select.select([err_fd], [], [], 0.05)
+                    if not ready:
+                        break
+                    err_data = os.read(err_fd, 4096)
+                    if not err_data:
+                        break
+                    if stderr_len < _FFMPEG_MAX_STDERR_BYTES:
+                        take = err_data[: _FFMPEG_MAX_STDERR_BYTES - stderr_len]
+                        stderr_chunks.append(take)
+                        stderr_len += len(take)
+        elif stdout is not None:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process(proc)
+                    return None
+                if time.monotonic() >= deadline:
+                    _terminate_process(proc)
+                    raise TimeoutError(f"ffmpeg timed out for {path!r}")
+                chunk = stdout.read(_FFMPEG_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process(proc)
+                    return None
+                if _consume_pcm(chunk):
+                    capped = True
+                    _terminate_process(proc)
+                    break
+            if not capped and stderr is not None:
+                try:
+                    err_data = stderr.read(_FFMPEG_MAX_STDERR_BYTES)
+                    if err_data:
+                        stderr_chunks.append(err_data)
+                except Exception:
+                    pass
+
+        if cancel_event is not None and cancel_event.is_set():
+            _terminate_process(proc)
+            return None
+
+        if not capped:
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process(proc)
+                    return None
+                remaining_wait = deadline - time.monotonic()
+                if remaining_wait <= 0:
+                    _terminate_process(proc)
+                    raise TimeoutError(f"ffmpeg timed out for {path!r}")
+                try:
+                    proc.wait(timeout=min(_FFMPEG_POLL_INTERVAL, remaining_wait))
+                except subprocess.TimeoutExpired:
+                    continue
+            if proc.returncode != 0:
+                err = b"".join(stderr_chunks).decode("utf-8", "ignore").strip()
+                raise RuntimeError(f"ffmpeg failed for {path!r}: {err}")
+
+        if progress_cb:
+            progress_cb(1.0)
+        return (accumulator.finish(), actual_pps, accumulator.position())
+    except BaseException:
+        _terminate_process(proc)
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 class WaveformLoader:
@@ -534,7 +739,7 @@ class WaveformLoader:
             cached = disk_cache_load(self._cache_dir, key)
             if cached is not None:
                 self._store_memory(key, cached)
-                self._result = cached
+                self._result = (list(cached[0]), cached[1])
                 self._progress = 1.0
                 self._done = True
                 return
@@ -570,16 +775,19 @@ class WaveformLoader:
     def get_result(self):
         """``(peaks, peaks_per_second)`` when finished successfully, else ``None``."""
         with self._lock:
-            return self._result
+            if self._result is None:
+                return None
+            return (list(self._result[0]), self._result[1])
 
     # -- internals --------------------------------------------------------------- #
 
     @staticmethod
     def _store_memory(key, result):
+        stored = (list(result[0]), result[1])
         with _MEMORY_LOCK:
             if key in _MEMORY_CACHE:
                 _MEMORY_CACHE.move_to_end(key)
-            _MEMORY_CACHE[key] = result
+            _MEMORY_CACHE[key] = stored
             while len(_MEMORY_CACHE) > MAX_MEMORY_CACHE_ENTRIES:
                 _MEMORY_CACHE.popitem(last=False)
 
@@ -594,7 +802,16 @@ class WaveformLoader:
                     path, duration_hint, self._cancel_event, self._set_progress,
                     stream_index,
                 )
-            except Exception:
+            except (
+                FileNotFoundError,
+                IsADirectoryError,
+                PermissionError,
+                _NoAudioStreamError,
+            ):
+                raise
+            except Exception as exc:
+                if getattr(exc, "errno", None) == errno.ENOENT:
+                    raise
                 if self._cancel_event.is_set():
                     outcome = None
                 else:
@@ -627,7 +844,7 @@ class WaveformLoader:
                 max_bytes=self._max_disk_cache_bytes,
             )
         with self._lock:
-            self._result = (peaks, pps)
+            self._result = (list(peaks), pps)
             self._progress = 1.0
             self._done = True
 

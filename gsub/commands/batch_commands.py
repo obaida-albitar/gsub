@@ -104,18 +104,17 @@ class BatchOperationsCommand(Command):
                 continue
             seen.add(id(doc))
 
-            clamped_count = (
-                count_clamped_entries(doc, offset_ms)
-                if offset_ms is not None and offset_ms < 0
-                else 0
-            )
-
             converting = target_format is not None and target_format != doc.format
             if converting:
                 before_file_path = getattr(item, "file_path", None) or doc.file_path
                 after_file_path = replace_extension_for_format(before_file_path, target_format)
                 before_doc_snap = _DocumentSnapshot.capture(doc)
                 work_doc = convert_document_format(doc, target_format)
+                clamped_count = (
+                    count_clamped_entries(work_doc, offset_ms)
+                    if offset_ms is not None and offset_ms < 0
+                    else 0
+                )
                 if offset_ms is not None:
                     for entry in work_doc.entries:
                         new_start = max(0, entry.start_time.total_milliseconds + offset_ms)
@@ -148,6 +147,12 @@ class BatchOperationsCommand(Command):
                     clamped_count=clamped_count,
                 ))
                 continue
+
+            clamped_count = (
+                count_clamped_entries(doc, offset_ms)
+                if offset_ms is not None and offset_ms < 0
+                else 0
+            )
 
             before_times = None
             after_times = None
@@ -321,6 +326,8 @@ class BatchOperationsCommand(Command):
 
 
 def _command_references_docs(cmd, doc_ids: set[int]) -> bool:
+    if isinstance(cmd, BatchOperationsCommand):
+        return any(id(snap.item.document) in doc_ids for snap in cmd._changes)
     doc = getattr(cmd, "document", None)
     if doc is not None and id(doc) in doc_ids:
         return True
@@ -330,11 +337,16 @@ def _command_references_docs(cmd, doc_ids: set[int]) -> bool:
     return False
 
 
-def _prune_composite(cmd: CompositeCommand, doc_ids: set[int]) -> bool:
+def _prune_composite(
+    cmd: CompositeCommand, removed_items: list, doc_ids: set[int]
+) -> bool:
     remaining = []
     for child in cmd._commands:
-        if isinstance(child, CompositeCommand):
-            if _prune_composite(child, doc_ids):
+        if isinstance(child, BatchOperationsCommand):
+            if child.remove_item_snapshots(removed_items):
+                remaining.append(child)
+        elif isinstance(child, CompositeCommand):
+            if _prune_composite(child, removed_items, doc_ids):
                 remaining.append(child)
         elif not _command_references_docs(child, doc_ids):
             remaining.append(child)
@@ -358,7 +370,7 @@ def prune_batch_history(command_manager, removed_items) -> None:
                 if cmd.remove_item_snapshots(removed_list):
                     kept.append(cmd)
             elif isinstance(cmd, CompositeCommand):
-                if _prune_composite(cmd, removed_doc_ids):
+                if _prune_composite(cmd, removed_list, removed_doc_ids):
                     kept.append(cmd)
             elif not _command_references_docs(cmd, removed_doc_ids):
                 kept.append(cmd)

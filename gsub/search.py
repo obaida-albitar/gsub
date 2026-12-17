@@ -33,9 +33,10 @@ _DRAWING_MAYBE_RE = re.compile(r"\\(?:[pP](?!os|bo)|[rR])")
 _PAREN_GROUP_RE = re.compile(r"\([^()]*\)")
 _TOP_DRAWING_TAG_RE = re.compile(r"\\(?:([pP])(?!os|bo)([^\\]*)|([rR])([a-zA-Z]?))")
 _ASS_ESCAPE_RE = re.compile(r"\\[Nnh]")
-_ASS_UNESCAPED_N_RE = re.compile(r"(?<!\\)\\N")
-_ASS_UNESCAPED_H_RE = re.compile(r"(?<!\\)\\h")
 _REGEX_EXPAND_TOKEN_RE = re.compile(r"\\(\\|[1-9][0-9]?|g<[^>]*>|g|n)")
+_ASS_VISIBLE_REGEX_EXPAND_TOKEN_RE = re.compile(r"\\(\\|[1-9][0-9]?|g<[^>]*>|g|[nNh])")
+_ASS_BLOCK_REGEX_EXPAND_TOKEN_RE = re.compile(r"\\(\\|(?![1-4][cCaA])[1-9][0-9]?|g<[^>]*>|g)")
+_ASS_RAW_REGEX_EXPAND_TOKEN_RE = re.compile(r"\\(\\|(?![1-4][cCaA])[1-9][0-9]?|g<[^>]*>|g|n)")
 
 
 @dataclass(frozen=True)
@@ -254,12 +255,13 @@ def _match_offsets_prepared(text, haystack, needle, case_sensitive, whole_words)
             if found < 0:
                 return
             stop = found + needle_len
-            offset = stop
             if whole_words and (
                 (found and _is_word(text[found - 1])) or
                 (stop < text_len and _is_word(text[stop]))
             ):
+                offset = found + 1
                 continue
+            offset = stop
             yield found, stop
         return
 
@@ -272,17 +274,19 @@ def _match_offsets_prepared(text, haystack, needle, case_sensitive, whole_words)
         if found < 0:
             return
         stop = found + needle_len
-        offset = stop
         # Do not replace only half of a casefold expansion such as ß -> ss.
         if ((found and source_indices[found - 1] == source_indices[found]) or
                 (stop < haystack_len and source_indices[stop - 1] == source_indices[stop])):
+            offset = found + 1
             continue
         start, end = source_indices[found], source_indices[stop - 1] + 1
         if whole_words and (
             (start and _is_word(text[start - 1])) or
             (end < text_len and _is_word(text[end]))
         ):
+            offset = found + 1
             continue
+        offset = stop
         yield start, end
 
 
@@ -310,15 +314,29 @@ def _compile_regex(query: str, case_sensitive: bool) -> re.Pattern:
 
 def _regex_offsets(text: str, pattern: re.Pattern, whole_words: bool):
     text_len = len(text)
-    for match in pattern.finditer(text):
+    if not whole_words:
+        for match in pattern.finditer(text):
+            start, end = match.span()
+            if start == end:
+                continue
+            yield start, end, match
+        return
+    pos = 0
+    while pos <= text_len:
+        match = pattern.search(text, pos)
+        if match is None:
+            return
         start, end = match.span()
         if start == end:
+            pos = start + 1
             continue
-        if whole_words and (
+        if (
             (start and _is_word(text[start - 1]))
             or (end < text_len and _is_word(text[end]))
         ):
+            pos = start + 1
             continue
+        pos = end
         yield start, end, match
 
 
@@ -474,31 +492,86 @@ def find_matches(document, query, options=None, positions=None):
     return result
 
 
-def _expand_match_replacement(match: SearchMatch, replacement: str, subtitle_format: SubtitleFormat, field_name: str) -> str:
+def _expand_ass_visible_token(regex_match, tok) -> str:
+    raw = tok.group(0)
+    if raw == r"\N" or raw == r"\n":
+        return "\n"
+    if raw == r"\h":
+        return "\xa0"
+    return regex_match.expand(raw)
+
+
+def _expand_match_replacement(
+    match: SearchMatch,
+    replacement: str,
+    subtitle_format: SubtitleFormat,
+    field_name: str,
+) -> str:
     if match._regex_match is None:
         return replacement
-    tpl = replacement
-    if field_name == "visible" and subtitle_format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
-        tpl = _ASS_UNESCAPED_N_RE.sub("\n", tpl)
-        tpl = _ASS_UNESCAPED_H_RE.sub("\xa0", tpl)
     regex_match = match._regex_match
+    is_ass = subtitle_format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
     try:
-        return _REGEX_EXPAND_TOKEN_RE.sub(
+        if is_ass and field_name == "visible":
+            if "{" not in replacement:
+                return _ASS_VISIBLE_REGEX_EXPAND_TOKEN_RE.sub(
+                    lambda tok: _expand_ass_visible_token(regex_match, tok),
+                    replacement,
+                )
+            parts: list[str] = []
+            offset = 0
+            for block in BLOCK_PATTERN.finditer(replacement):
+                if block.start() > offset:
+                    parts.append(
+                        _ASS_VISIBLE_REGEX_EXPAND_TOKEN_RE.sub(
+                            lambda tok: _expand_ass_visible_token(regex_match, tok),
+                            replacement[offset:block.start()],
+                        )
+                    )
+                parts.append(
+                    _ASS_BLOCK_REGEX_EXPAND_TOKEN_RE.sub(
+                        lambda tok: regex_match.expand(tok.group(0)),
+                        block.group(0),
+                    )
+                )
+                offset = block.end()
+            if offset < len(replacement):
+                parts.append(
+                    _ASS_VISIBLE_REGEX_EXPAND_TOKEN_RE.sub(
+                        lambda tok: _expand_ass_visible_token(regex_match, tok),
+                        replacement[offset:],
+                    )
+                )
+            return "".join(parts)
+        token_re = (
+            _ASS_RAW_REGEX_EXPAND_TOKEN_RE
+            if (is_ass and field_name == "raw")
+            else _REGEX_EXPAND_TOKEN_RE
+        )
+        return token_re.sub(
             lambda tok: regex_match.expand(tok.group(0)),
-            tpl,
+            replacement,
         )
     except (re.error, IndexError) as exc:
         raise ValueError(f"Invalid replacement template: {exc}") from exc
 
 
-def _encode_replacement(replacement, subtitle_format, *, field_name: str = "visible"):
+def _encode_replacement(
+    replacement,
+    subtitle_format,
+    *,
+    field_name: str = "visible",
+    expand_ass_escapes: bool = True,
+):
     if field_name in ("style", "actor", "effect"):
         return replacement.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     replacement = replacement.replace("\r\n", "\n").replace("\r", "\n")
     if subtitle_format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+        if field_name == "raw":
+            return replacement
         if ("{" in replacement or "}" in replacement) and has_unbalanced_braces(replacement):
             raise ValueError("ASS replacements cannot contain unbalanced braces.")
-        if field_name == "raw":
+        if not expand_ass_escapes:
             return replacement
         # The model uses actual newlines; the ASS serializer encodes them as
         # \N on disk. Accept the familiar ASS text escapes in the single-line
@@ -511,9 +584,15 @@ def _encode_replacement(replacement, subtitle_format, *, field_name: str = "visi
 
 def replacement_visible_text(replacement, subtitle_format, *, field_name: str = "visible", match: SearchMatch | None = None):
     """Text the replacement will display, for previews and match navigation."""
-    if match is not None and match._regex_match is not None:
+    is_regex = match is not None and match._regex_match is not None
+    if is_regex:
         replacement = _expand_match_replacement(match, replacement, subtitle_format, field_name)
-    encoded = _encode_replacement(replacement, subtitle_format, field_name=field_name)
+    encoded = _encode_replacement(
+        replacement,
+        subtitle_format,
+        field_name=field_name,
+        expand_ass_escapes=not is_regex,
+    )
     if field_name != "visible":
         return encoded
     return visible_text(encoded, subtitle_format)
@@ -551,8 +630,14 @@ def build_replace_command(document, matches, replacement):
                 if not 0 <= match.start < match.end <= len(source) or match.start < previous_end:
                     raise ValueError("Search matches must be valid and nonoverlapping.")
                 previous_end = match.end
+                is_regex = match._regex_match is not None
                 expanded = _expand_match_replacement(match, replacement, document.format, field_name)
-                encoded = _encode_replacement(expanded, document.format, field_name=field_name)
+                encoded = _encode_replacement(
+                    expanded,
+                    document.format,
+                    field_name=field_name,
+                    expand_ass_escapes=not is_regex,
+                )
                 if source[match.start:match.end] == encoded:
                     continue
                 edits.append((match.start, match.end, encoded))
@@ -580,12 +665,23 @@ def build_replace_command(document, matches, replacement):
             if not 0 <= match.start < match.end <= len(text) or match.start < previous_end:
                 raise ValueError("Search matches must be valid and nonoverlapping.")
             previous_end = match.end
+            is_regex = match._regex_match is not None
             expanded = _expand_match_replacement(match, replacement, document.format, field_name)
-            encoded = _encode_replacement(expanded, document.format, field_name=field_name)
+            encoded = _encode_replacement(
+                expanded,
+                document.format,
+                field_name=field_name,
+                expand_ass_escapes=not is_regex,
+            )
             replacement_text = visible_text(encoded, document.format)
-            if text[match.start:match.end] == replacement_text and "{" not in encoded:
-                continue
             raw_spans = list(dict.fromkeys(spans[match.start:match.end]))
+            if text[match.start:match.end] == replacement_text and "{" not in encoded:
+                if not (
+                    document.format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+                    and _ASS_ESCAPE_RE.search(encoded)
+                    and "".join(source[s:e] for s, e in raw_spans) != encoded
+                ):
+                    continue
             for i, (start, end) in enumerate(raw_spans):
                 edits.append((start, end, encoded if i == 0 else ""))
             count += 1

@@ -129,9 +129,16 @@ class MergeEntriesCommand(Command):
 class RebalanceTextCommand(Command):
     """Rebalance selected cues as one undoable action."""
 
-    def __init__(self, document: SubtitleDocument, positions, max_line_length: int = 42):
+    def __init__(
+        self,
+        document: SubtitleDocument,
+        positions,
+        max_line_length: int = 42,
+        max_lines: int = 2,
+    ):
         self.document = document
         self._max_line_length = max_line_length
+        self._max_lines = max_lines
         self.positions = sorted(set(positions))
         if not self.positions or any(not 0 <= position < len(document.entries)
                                      for position in self.positions):
@@ -139,7 +146,9 @@ class RebalanceTextCommand(Command):
         changes: dict[int, tuple[str, str]] = {}
         for position in self.positions:
             old_text = document.entries[position].text
-            new_text = rebalance_text(old_text, document.format, max_line_length)
+            new_text = rebalance_text(
+                old_text, document.format, max_line_length, max_lines
+            )
             if new_text != old_text:
                 changes[position] = (old_text, new_text)
         self._changes = changes

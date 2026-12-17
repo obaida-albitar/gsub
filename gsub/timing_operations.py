@@ -21,6 +21,24 @@ def quantize_ms(ms: float, step_ms: int = 1) -> int:
     return max(0, val)
 
 
+def _floor_ms(ms: int, step_ms: int = 1) -> int:
+    """Floor ``ms`` to a non-negative multiple of ``step_ms``."""
+    if ms <= 0:
+        return 0
+    if step_ms > 1:
+        return (int(ms) // step_ms) * step_ms
+    return int(ms)
+
+
+def _ceil_ms(ms: int, step_ms: int = 1) -> int:
+    """Ceil ``ms`` to a non-negative multiple of ``step_ms``."""
+    if ms <= 0:
+        return 0
+    if step_ms > 1:
+        return ((int(ms) + step_ms - 1) // step_ms) * step_ms
+    return int(ms)
+
+
 def fps_scale_factor(source_fps: float, target_fps: float) -> float:
     """Compute the linear time-scale factor for converting between framerates."""
     if (
@@ -89,9 +107,7 @@ def resolve_overlaps(
     """Eliminate overlaps between sequential cues while keeping positive durations."""
     if min_gap_ms < 0:
         raise ValueError("Minimum gap cannot be negative.")
-    q_gap = quantize_ms(min_gap_ms, step_ms) if min_gap_ms > 0 else 0
-    if min_gap_ms > 0 and step_ms > 1 and q_gap < min_gap_ms:
-        q_gap = ((min_gap_ms + step_ms - 1) // step_ms) * step_ms
+    q_gap = _ceil_ms(min_gap_ms, step_ms) if min_gap_ms > 0 else 0
     min_dur = max(1, step_ms)
 
     times = [
@@ -106,15 +122,16 @@ def resolve_overlaps(
             cur_s, cur_e = times[cur_i]
             if prev_e > cur_s - q_gap:
                 # Prefer trimming previous end if it still leaves at least min_dur.
-                candidate_prev_e = quantize_ms(cur_s - q_gap, step_ms)
+                candidate_prev_e = _floor_ms(cur_s - q_gap, step_ms)
                 if candidate_prev_e >= prev_s + min_dur:
                     times[prev_i][1] = candidate_prev_e
                 else:
-                    times[prev_i][1] = max(prev_e, prev_s + min_dur)
-                    new_cur_s = times[prev_i][1] + q_gap
+                    new_prev_e = max(prev_e, _ceil_ms(prev_s + min_dur, step_ms))
+                    times[prev_i][1] = new_prev_e
+                    new_cur_s = _ceil_ms(new_prev_e + q_gap, step_ms)
                     times[cur_i][0] = new_cur_s
                     if cur_e < new_cur_s + min_dur:
-                        times[cur_i][1] = new_cur_s + min_dur
+                        times[cur_i][1] = _ceil_ms(new_cur_s + min_dur, step_ms)
     return [(s, e) for s, e in times]
 
 
@@ -128,9 +145,7 @@ def enforce_min_gap(
     """Widen small non-negative gaps (< ``min_gap_ms``) between adjacent cues."""
     if min_gap_ms < 0:
         raise ValueError("Minimum gap cannot be negative.")
-    q_gap = quantize_ms(min_gap_ms, step_ms) if min_gap_ms > 0 else 0
-    if min_gap_ms > 0 and step_ms > 1 and q_gap < min_gap_ms:
-        q_gap = ((min_gap_ms + step_ms - 1) // step_ms) * step_ms
+    q_gap = _ceil_ms(min_gap_ms, step_ms) if min_gap_ms > 0 else 0
     min_dur = max(1, step_ms)
 
     times = [
@@ -140,22 +155,35 @@ def enforce_min_gap(
     if q_gap == 0:
         return [(s, e) for s, e in times]
 
+    orig_times = [(s, e) for s, e in times]
     groups = _group_indices(entries, same_style_layer_only, is_ass)
     for indices in groups.values():
         ordered = sorted(indices, key=lambda i: (times[i][0], times[i][1], i))
+        pushed: set[int] = set()
         for prev_i, cur_i in zip(ordered, ordered[1:]):
             prev_s, prev_e = times[prev_i]
             cur_s, cur_e = times[cur_i]
             gap = cur_s - prev_e
-            if 0 <= gap < q_gap:
-                candidate_prev_e = quantize_ms(cur_s - q_gap, step_ms)
+            orig_gap = orig_times[cur_i][0] - orig_times[prev_i][1]
+            cascade = (
+                prev_i in pushed
+                and gap < q_gap
+                and (
+                    orig_gap >= 0
+                    or prev_s > cur_s
+                    or prev_e > orig_times[prev_i][1]
+                )
+            )
+            if (0 <= gap < q_gap) or cascade:
+                candidate_prev_e = _floor_ms(cur_s - q_gap, step_ms)
                 if candidate_prev_e >= prev_s + min_dur:
                     times[prev_i][1] = candidate_prev_e
                 else:
-                    new_cur_s = prev_e + q_gap
+                    new_cur_s = _ceil_ms(prev_e + q_gap, step_ms)
                     times[cur_i][0] = new_cur_s
                     if cur_e < new_cur_s + min_dur:
-                        times[cur_i][1] = new_cur_s + min_dur
+                        times[cur_i][1] = _ceil_ms(new_cur_s + min_dur, step_ms)
+                    pushed.add(cur_i)
     return [(s, e) for s, e in times]
 
 
@@ -183,5 +211,7 @@ def snap_to_next(
             cur_s = times[cur_i][0]
             gap = cur_s - prev_e
             if gap > 0 and cur_s > prev_s and (max_gap_ms is None or gap <= max_gap_ms):
-                times[prev_i][1] = quantize_ms(cur_s, step_ms)
+                snapped_e = _floor_ms(cur_s, step_ms)
+                if snapped_e > prev_e and snapped_e > prev_s:
+                    times[prev_i][1] = snapped_e
     return [(s, e) for s, e in times]

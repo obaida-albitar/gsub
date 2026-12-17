@@ -246,8 +246,8 @@ class DuplicateEntryCommand(Command):
             original = self.document.entries[self.position]
             
             # Create a copy with adjusted timing
-            duration = original.duration_ms
-            new_start_ms = original.end_time.total_milliseconds + 100  # 100ms gap
+            duration = max(0, original.duration_ms)
+            new_start_ms = max(0, original.end_time.total_milliseconds + 100)  # 100ms gap
             new_end_ms = new_start_ms + duration
             
             duplicate = SubtitleEntry(

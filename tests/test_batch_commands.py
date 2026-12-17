@@ -168,3 +168,58 @@ def test_batch_format_conversion_updates_and_restores_file_paths():
     assert it_with_path.document.file_path == "/tmp/subs/ep01.srt"
     assert it_with_path.file_path == "/tmp/subs/ep01.srt"
     assert it_doc_only.document.file_path == "/tmp/subs/ep02.srt"
+
+
+def test_prune_batch_history_handles_nested_batch_operations_in_composite():
+    from gsub.commands.command import CompositeCommand
+
+    it1 = item(500, 1000, fmt=SubtitleFormat.SRT)
+    it2 = item(500, 1000, fmt=SubtitleFormat.SRT)
+    manager = CommandManager()
+
+    batch_both = BatchOperationsCommand([it1, it2], offset_ms=100)
+    comp = CompositeCommand([batch_both], "Wrapped batch")
+    manager.execute(comp)
+    assert it1.document.entries[0].start_time.total_milliseconds == 600
+    assert it2.document.entries[0].start_time.total_milliseconds == 600
+
+    # Removing it1 prunes it1 inside the nested BatchOperationsCommand while keeping it2
+    prune_batch_history(manager, [it1])
+    assert manager.can_undo() is True
+    assert not batch_both.references_item(it1)
+    assert batch_both.references_item(it2)
+
+    # Removing it2 drops the now-empty composite command completely
+    prune_batch_history(manager, [it2])
+    assert manager.can_undo() is False
+
+
+def test_batch_conversion_counts_clamps_on_converted_work_doc():
+    # ASS doc has an early Comment (dropped on ASS->SRT) and a later Dialogue (not clamped)
+    doc = SubtitleDocument(
+        format=SubtitleFormat.ASS,
+        entries=[
+            SubtitleEntry(
+                1,
+                TimeCode.from_milliseconds(100),
+                TimeCode.from_milliseconds(400),
+                "Early comment",
+                style="Default",
+                is_comment=True,
+            ),
+            SubtitleEntry(
+                2,
+                TimeCode.from_milliseconds(5000),
+                TimeCode.from_milliseconds(7000),
+                "Normal line",
+                style="Default",
+            ),
+        ],
+        styles=[ASSStyle(name="Default", fontsize=20)],
+    )
+    it = SimpleNamespace(document=doc, modified=False)
+    cmd = BatchOperationsCommand([it], offset_ms=-500, target_format=SubtitleFormat.SRT)
+    assert cmd.clamped_details() == []
+    cmd.execute()
+    assert len(it.document.entries) == 1
+    assert it.document.entries[0].start_time.total_milliseconds == 4500
