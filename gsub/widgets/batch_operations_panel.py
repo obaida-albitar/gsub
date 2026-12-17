@@ -76,13 +76,33 @@ class BatchOperationsPanel(Adw.Bin):
         self.style_props.connect('changed', lambda *a: self.emit('operations-changed'))
         self.groups_box.append(self.style_props)
 
+        self.res_enable_row.set_activatable_widget(self.res_enable_switch)
+        if int(self.res_width_row.get_value()) == 0:
+            self.res_width_row.set_value(1920)
+        if int(self.res_height_row.get_value()) == 0:
+            self.res_height_row.set_value(1080)
+
         self._build_presets()
         self._connect_signals()
 
     def set_ass_tools_visible(self, visible):
+        visible = bool(visible)
+        changed = (
+            self.resolution_group.get_visible() != visible
+            or self.assign_style_group.get_visible() != visible
+            or self.style_props.get_visible() != visible
+        )
         self.resolution_group.set_visible(visible)
         self.assign_style_group.set_visible(visible)
         self.style_props.set_visible(visible)
+        if not visible:
+            if self.res_enable_switch.get_active():
+                self.res_enable_switch.set_active(False)
+            if int(self.assign_style_row.get_selected()) != 0:
+                self.assign_style_row.set_selected(0)
+            self.style_props.reset()
+        if changed:
+            self.emit('operations-changed')
 
     def _build_presets(self):
         """Populate the quick time-shift preset buttons (built in a loop)."""
@@ -155,6 +175,8 @@ class BatchOperationsPanel(Adw.Bin):
 
     def get_assign_style(self) -> Optional[str]:
         """Return the selected style name to assign to all cues, or ``None``."""
+        if not self.assign_style_group.get_visible():
+            return None
         idx = int(self.assign_style_row.get_selected())
         if idx > 0 and idx - 1 < len(self._assign_style_options):
             return self._assign_style_options[idx - 1]
@@ -174,12 +196,16 @@ class BatchOperationsPanel(Adw.Bin):
 
     def has_resolution_change(self) -> bool:
         """Check if a resolution change is enabled and set."""
+        if not self.resolution_group.get_visible():
+            return False
         return bool(self.res_enable_switch.get_active()
                     and int(self.res_width_row.get_value()) > 0
                     and int(self.res_height_row.get_value()) > 0)
 
     def has_style_props_change(self) -> bool:
         """Check if style property editing is configured (target + properties)."""
+        if not self.style_props.get_visible():
+            return False
         return self.style_props.has_changes()
 
     def has_any_operation(self) -> bool:

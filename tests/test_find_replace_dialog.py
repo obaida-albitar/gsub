@@ -233,3 +233,61 @@ def test_regex_field_search_dynamic_selection_and_match_highlight():
         assert highlights[-1] == (-1, 0, 0)
     finally:
         parent.destroy()
+
+
+def test_refresh_without_navigate_does_not_reenter_when_selection_clears(monkeypatch):
+    from gsub.widgets import find_replace_dialog as dialog_mod
+
+    parent = Adw.Window()
+    doc = make_document("hello one", "hello two")
+    manager = CommandManager()
+    selected_state = [1]
+    navigated = []
+    scan_calls = []
+    real_find = dialog_mod.find_matches
+
+    def spy(*args, **kwargs):
+        scan_calls.append(args[1])
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(dialog_mod, "find_matches", spy)
+
+    dialog = FindReplaceDialog(
+        parent,
+        doc,
+        (),
+        manager.execute,
+        navigated.append,
+        get_selected_positions=lambda: list(selected_state),
+    )
+    try:
+        dialog.search_entry.set_text("hello")
+        dialog.selection_only.set_active(True)
+        assert len(dialog.matches) == 1
+
+        navigated.clear()
+        scan_calls.clear()
+
+        # Selection clears externally; refresh(navigate=False) must NOT re-enter
+        # via selection_only::toggled to navigate or scan twice.
+        selected_state.clear()
+        dialog.refresh(navigate=False)
+        assert dialog.selection_only.get_active() is False
+        assert dialog.selection_only.get_sensitive() is False
+        assert len(dialog.matches) == 2
+        assert navigated == []
+        assert scan_calls == ["hello"]
+
+        # update_selection([]) when selection_only was active refreshes without navigating.
+        selected_state.append(1)
+        dialog.update_selection([1])
+        dialog.selection_only.set_active(True)
+        assert len(dialog.matches) == 1
+        navigated.clear()
+        selected_state.clear()
+        dialog.update_selection([])
+        assert dialog.selection_only.get_active() is False
+        assert len(dialog.matches) == 2
+        assert navigated == []
+    finally:
+        parent.destroy()

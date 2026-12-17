@@ -405,3 +405,58 @@ def test_batch_confirm_dialog_shows_clamp_warnings():
         assert dlg.warnings_group.get_title() == "Timing Clamp Warnings"
     finally:
         win.destroy()
+
+
+def test_batch_file_row_disables_pango_markup_for_special_chars(capfd):
+    from gsub.widgets.batch_file_list import BatchFileItem, BatchFileRow
+
+    path = "/tmp/Tom & Jerry/ep01 <2> & 3.srt"
+    item = BatchFileItem(SubtitleDocument(format=SubtitleFormat.SRT), path)
+    row = BatchFileRow()
+    capfd.readouterr()
+    row.bind(item, lambda _it: None)
+    err = capfd.readouterr().err
+
+    assert row.get_use_markup() is False
+    assert row.get_title() == "ep01 <2> & 3.srt"
+    assert row.get_subtitle() == path
+    assert "Failed to set text" not in err
+    row.unbind()
+
+
+def test_hidden_ass_tools_do_not_report_active_or_appear_in_summary():
+    panel = _make_panel()
+    panel.set_style_props_styles([
+        ASSStyle(name="Default", fontsize=20),
+        ASSStyle(name="Sign", fontsize=30),
+    ])
+
+    # Default resolution spin rows initialize to 1920x1080, not 0x0.
+    assert int(panel.res_width_row.get_value()) == 1920
+    assert int(panel.res_height_row.get_value()) == 1080
+    # res_enable_row activates res_enable_switch.
+    assert panel.res_enable_row.get_activatable_widget() is panel.res_enable_switch
+
+    # Configure all three ASS-only operations.
+    panel.res_enable_switch.set_active(True)
+    panel.assign_style_row.set_selected(2)  # Sign
+    panel.style_props.fontsize_check.set_active(True)
+    panel.style_props.fontsize_row.set_value(28)
+    assert panel.has_resolution_change() is True
+    assert panel.has_assign_style_change() is True
+    assert panel.has_style_props_change() is True
+    assert panel.has_any_operation() is True
+
+    # Hiding ASS tools (e.g., after converting batch to SRT) clears/ignores them.
+    panel.set_ass_tools_visible(False)
+    assert panel.has_resolution_change() is False
+    assert panel.has_assign_style_change() is False
+    assert panel.get_assign_style() is None
+    assert panel.has_style_props_change() is False
+    assert panel.has_any_operation() is False
+    assert panel.get_summary() == []
+
+    # Non-ASS operations still report normally while ASS tools are hidden.
+    panel.offset_row.set_value(500)
+    assert panel.has_any_operation() is True
+    assert panel.get_summary() == ["Time shift: +500ms"]

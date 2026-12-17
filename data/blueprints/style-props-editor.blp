@@ -22,6 +22,7 @@ template $GsubStylePropsEditor : Adw.PreferencesGroup {
 
   Adw.ActionRow target_one_row {
     title: _("Selected style");
+    use-markup: false;
     visible: false;
     // Subtitle (the current style name) and visibility are set from code;
     // only hosts that provide a single-style source show this row.
@@ -430,6 +431,7 @@ template $GsubStylePropsEditor : Adw.PreferencesGroup {
           xalign: 0.0;
           halign: fill;
           hexpand: true;
+          vexpand: true;
           wrap: true;
           wrap-mode: word_char;
           max-width-chars: 0;

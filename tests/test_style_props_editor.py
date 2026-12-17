@@ -497,3 +497,54 @@ def test_high_fontsize_scale_limits_and_preview_alignment_scale():
     css_str = provider.to_string()
     assert "transform: scale(1.5" in css_str
     assert "0.8" in css_str
+
+
+def test_style_names_with_markup_chars_disable_pango_markup(capfd):
+    name = "Tom & Jerry <Signs>"
+    capfd.readouterr()
+    editor = _make_editor(
+        styles=[ASSStyle(name=name, fontsize=22)],
+        source=lambda: name,
+    )
+    err = capfd.readouterr().err
+
+    assert editor._style_rows[0].get_use_markup() is False
+    assert editor._style_rows[0].get_title() == name
+    assert editor.target_one_row.get_use_markup() is False
+    assert editor.target_one_row.get_subtitle() == name
+    assert "Failed to set text" not in err
+
+
+def test_preview_label_vexpand_aligns_vertically():
+    from gi.repository import GLib
+
+    ctx = GLib.MainContext.default()
+
+    def pump_ms(ms=80):
+        done = []
+        GLib.timeout_add(ms, lambda: (done.append(True), False)[1])
+        while not done:
+            ctx.iteration(True)
+
+    win = Gtk.Window()
+    win.set_default_size(600, 700)
+    editor = _make_editor(styles=[ASSStyle(name="Default", alignment=7)])
+    editor.preview_expander.set_expanded(True)
+    editor.alignment_check.set_active(True)
+    win.set_child(editor)
+    try:
+        assert editor.preview_label.get_vexpand() is True
+        win.present()
+        pump_ms(100)
+        frame = editor.preview_label.get_parent()
+        ys = {}
+        for align in (7, 5, 2):
+            editor.alignment_grid.set_value(align)
+            pump_ms(80)
+            ok, rect = editor.preview_label.compute_bounds(frame)
+            assert ok
+            ys[align] = rect.origin.y
+        assert ys[7] < ys[5] < ys[2]
+    finally:
+        win.destroy()
+        pump_ms(50)

@@ -439,6 +439,8 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
         self.target_choose_check.set_group(self.target_all_check)
         self.target_all_row.set_activatable_widget(self.target_all_check)
         self.target_one_row.set_activatable_widget(self.target_one_check)
+        self.target_one_row.set_use_markup(False)
+        self.preview_label.set_vexpand(True)
         for check in (self.target_all_check, self.target_one_check, self.target_choose_check):
             check.connect('toggled', self._on_target_changed)
         self.select_buttons_box.set_visible(False)
@@ -568,7 +570,9 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
         }
 
         for name in self._styles_by_name:
-            row = Adw.ActionRow(title=name)
+            row = Adw.ActionRow()
+            row.set_use_markup(False)
+            row.set_title(name)
             check = Gtk.CheckButton()
             check.set_valign(Gtk.Align.CENTER)
             check.set_active(name in previous_checked)

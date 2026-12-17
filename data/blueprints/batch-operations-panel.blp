@@ -90,6 +90,7 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             Adw.ActionRow res_enable_row {
               title: _("Change Resolution");
               activatable: true;
+              activatable-widget: res_enable_switch;
 
               [suffix]
               CheckButton res_enable_switch {
@@ -100,13 +101,13 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             Adw.SpinRow res_width_row {
               title: _("Width (PlayResX)");
               subtitle: _("ASS reference resolution width");
-              value: 1920.0;
               digits: 0;
               numeric: true;
               sensitive: false;
               adjustment: Adjustment {
                 lower: 0;
                 upper: 7680;
+                value: 1920;
                 step-increment: 1;
                 page-increment: 10;
               };
@@ -115,13 +116,13 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             Adw.SpinRow res_height_row {
               title: _("Height (PlayResY)");
               subtitle: _("ASS reference resolution height");
-              value: 1080.0;
               digits: 0;
               numeric: true;
               sensitive: false;
               adjustment: Adjustment {
                 lower: 0;
                 upper: 4320;
+                value: 1080;
                 step-increment: 1;
                 page-increment: 10;
               };

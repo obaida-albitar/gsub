@@ -64,6 +64,7 @@ class QualityPanel(Gtk.Box):
         self._show_more_row = None
         self._last_accent_index = None
         self._updating_settings = False
+        self._applying = False
         self.add_css_class("background")
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
@@ -252,6 +253,8 @@ class QualityPanel(Gtk.Box):
         self._render()
 
     def refresh(self):
+        if self._applying:
+            return
         self.review.refresh()
         if self.preview is not None:
             try:
@@ -450,7 +453,12 @@ class QualityPanel(Gtk.Box):
                 command = self.review.command_for_fix_preview(preview)
             else:
                 command = self.review.command_for_preview(preview)
-            if self.on_apply(command) is False:
+            self._applying = True
+            try:
+                applied = self.on_apply(command)
+            finally:
+                self._applying = False
+            if applied is False:
                 self._show_message(_("The fix was not applied. Preview it again."))
                 return
         except ValueError as error:

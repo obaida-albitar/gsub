@@ -63,6 +63,7 @@ class FindReplaceDialog(Adw.Dialog):
         self.current_match = -1
         self._refreshing = False
         self._applying = False
+        self._syncing_selection = False
         self._last_match_field = "visible"
         self._search_error = None
         self._replacement_error = None
@@ -174,9 +175,9 @@ class FindReplaceDialog(Adw.Dialog):
             self.case_sensitive,
             self.whole_words,
             self.regex_check,
-            self.selection_only,
         ):
             control.connect("toggled", lambda _button: self.refresh())
+        self.selection_only.connect("toggled", self._on_selection_only_toggled)
         self.field_dropdown.connect("notify::selected", lambda _dd, _pspec: self.refresh())
         self.previous_button.connect("clicked", lambda _button: self._move(-1))
         self.next_button.connect("clicked", lambda _button: self._move(1))
@@ -222,13 +223,22 @@ class FindReplaceDialog(Adw.Dialog):
             self.selected_positions = tuple(sorted(set(positions)))
         return self.selected_positions
 
+    def _on_selection_only_toggled(self, _button) -> None:
+        if self._syncing_selection:
+            return
+        self.refresh()
+
     def _sync_selection_sensitivity(self) -> None:
         positions = self._current_selected_positions()
         has_selection = bool(positions)
         self.selection_only.set_sensitive(has_selection)
         if not has_selection:
             if self.selection_only.get_active():
-                self.selection_only.set_active(False)
+                self._syncing_selection = True
+                try:
+                    self.selection_only.set_active(False)
+                finally:
+                    self._syncing_selection = False
             self.selection_only.set_tooltip_text(_("Select subtitles to search within selection"))
         else:
             self.selection_only.set_tooltip_text("")
@@ -237,9 +247,10 @@ class FindReplaceDialog(Adw.Dialog):
         """Update selection scope dynamically while the dialog is open."""
         if positions is not None:
             self.selected_positions = tuple(sorted(set(positions)))
+        was_active = self.selection_only.get_active()
         self._sync_selection_sensitivity()
-        if self.selection_only.get_active():
-            self.refresh()
+        if was_active:
+            self.refresh(navigate=False)
 
     def _positions(self):
         return self._current_selected_positions() if self.selection_only.get_active() else None

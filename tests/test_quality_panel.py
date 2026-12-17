@@ -310,3 +310,61 @@ def test_quick_fixes_support_timing_and_empty_issues(panel_factory):
         assert doc.entries[0].duration_ms == 200
     finally:
         window.destroy()
+
+
+def test_apply_preview_guards_reentrant_refresh_without_stale_error():
+    from gsub.widgets.quality_panel import QualityPanel
+
+    window = Gtk.Window()
+    doc = SubtitleDocument(SubtitleFormat.SRT, entries=[cue()])
+    doc.reindex()
+    manager = CommandManager()
+    messages = []
+    refresh_calls = []
+
+    panel = None
+
+    def on_apply_with_reentrant_refresh(command):
+        manager.execute(command)
+        # Mirror window._document_mutated() calling panel.refresh() synchronously.
+        panel.refresh()
+
+    panel = QualityPanel(
+        window,
+        doc,
+        lambda _pos: None,
+        settings=LIMITS,
+        on_apply=on_apply_with_reentrant_refresh,
+    )
+    window.set_child(panel)
+    try:
+        orig_show_message = panel._show_message
+        orig_review_refresh = panel.review.refresh
+
+        def spy_show_message(msg):
+            messages.append(msg)
+            return orig_show_message(msg)
+
+        def spy_review_refresh():
+            refresh_calls.append(True)
+            return orig_review_refresh()
+
+        panel._show_message = spy_show_message
+        panel.review.refresh = spy_review_refresh
+
+        panel.preview_button.emit("clicked")
+        assert panel.preview is not None
+
+        messages.clear()
+        refresh_calls.clear()
+        panel.apply_preview_button.emit("clicked")
+
+        # No spurious stale-preview error message and no double post-apply refresh:
+        # 1 refresh in _before_action + 1 refresh after apply = 2 total.
+        assert messages == []
+        assert panel.message_label.get_visible() is False
+        assert panel.preview is None
+        assert len(refresh_calls) == 2
+        assert manager.can_undo()
+    finally:
+        window.destroy()

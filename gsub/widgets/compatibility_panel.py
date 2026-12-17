@@ -73,7 +73,7 @@ class CompatibilityPanel(Gtk.Box):
         self.fix_all_button.set_sensitive(has_fixable)
 
         if not self._all_issues:
-            self.count_label.set_text("No compatibility issues found")
+            self.count_label.set_text(_("No compatibility issues found"))
             self.empty_label.set_visible(True)
             self.scrolled.set_visible(False)
             return
@@ -84,13 +84,14 @@ class CompatibilityPanel(Gtk.Box):
             counts[issue.severity] += 1
         parts = []
         if counts[CompatSeverity.ERROR]:
-            parts.append(f"{counts[CompatSeverity.ERROR]} error")
+            parts.append(_("%d error") % counts[CompatSeverity.ERROR])
         if counts[CompatSeverity.WARNING]:
-            parts.append(f"{counts[CompatSeverity.WARNING]} warning")
+            parts.append(_("%d warning") % counts[CompatSeverity.WARNING])
         if counts[CompatSeverity.INFO]:
-            parts.append(f"{counts[CompatSeverity.INFO]} info")
+            parts.append(_("%d info") % counts[CompatSeverity.INFO])
         self.count_label.set_text(
-            f"{len(self._all_issues)} issue(s): " + ", ".join(parts)
+            _("%(count)d issue(s): %(summary)s")
+            % {"count": len(self._all_issues), "summary": ", ".join(parts)}
         )
 
         self.empty_label.set_visible(False)
@@ -111,7 +112,7 @@ class CompatibilityPanel(Gtk.Box):
 
         remaining = total - self._rendered_count
         if remaining > 0:
-            button = Gtk.Button(label=f"Show more ({remaining} remaining)")
+            button = Gtk.Button(label=_("Show more (%d remaining)") % remaining)
             button.set_margin_top(8)
             button.set_margin_bottom(8)
             button.set_margin_start(8)
@@ -154,7 +155,7 @@ class CompatibilityPanel(Gtk.Box):
             GLib.markup_escape_text(issue.message)))
         row.append(label)
 
-        fix_button = Gtk.Button(label="Fix")
+        fix_button = Gtk.Button(label=_("Fix"))
         fix_button.set_valign(Gtk.Align.CENTER)
         fixable = issue.fix is not None
         fix_button.set_visible(fixable)

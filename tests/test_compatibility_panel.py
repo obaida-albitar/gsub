@@ -288,3 +288,30 @@ class TestNavigationAndFixAll:
         fix_button = _row_widgets(row)[2]
         panel._on_row_released(None, 1, 5.0, 5.0, row, fix_button, issue)
         assert selected == []
+
+
+@pytest.mark.integration
+class TestI18nStrings:
+    def test_user_facing_strings_use_translator(self, monkeypatch):
+        from gsub.widgets import compatibility_panel as compat_mod
+
+        monkeypatch.setattr(compat_mod, "_", lambda s: f"[T:{s}]")
+        panel, _ = _make_panel()
+
+        panel.set_issues([])
+        assert panel.count_label.get_text() == "[T:No compatibility issues found]"
+
+        total = panel.PAGE_SIZE + 3
+        issues = [
+            _issue(CompatSeverity.ERROR, fix={"kind": "blur"})
+            for _ in range(total)
+        ]
+        panel.set_issues(issues)
+        assert panel.count_label.get_text() == (
+            f"[T:{total} issue(s): [T:{total} error]]"
+        )
+        rows = _rows(panel)
+        fix_btn = _row_widgets(rows[0])[2]
+        assert fix_btn.get_label() == "[T:Fix]"
+        pager = rows[-1]
+        assert pager.get_label() == "[T:Show more (3 remaining)]"

@@ -367,6 +367,7 @@ class BatchFileRow(Adw.ActionRow):
 
     def __init__(self):
         super().__init__()
+        self.set_use_markup(False)
         self._item = None
         self._callback = None
         self._handlers: list[int] = []
