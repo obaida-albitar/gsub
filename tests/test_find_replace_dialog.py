@@ -127,7 +127,11 @@ def test_ass_escapes_preview_and_replace_one_navigation():
     assert doc.entries[0].text == "a\nbhello"
     assert dialog.matches[dialog.current_match].start == 3
     assert not dialog.selection_only.get_sensitive()
+    # Balanced braces are allowed in ASS replacements; unbalanced braces are rejected.
     dialog.replace_entry.set_text(r"{\b1}text")
+    assert not dialog.error_label.get_visible()
+    assert dialog.replace_button.get_sensitive()
+    dialog.replace_entry.set_text(r"{\b1text")
     assert dialog.error_label.get_visible()
     assert not dialog.replace_button.get_sensitive()
     parent.destroy()
@@ -171,3 +175,119 @@ def test_typing_replacement_rebuilds_preview_without_rescanning(editor, monkeypa
     assert calls == ["hello"]
     row = dialog.preview_list.get_row_at_index(0)
     assert "After: salutations" in row.get_subtitle()
+
+
+def test_regex_field_search_dynamic_selection_and_match_highlight():
+    parent = Adw.Window()
+    doc = make_document(r"{\i1}item 12", "item 34", fmt=SubtitleFormat.ASS)
+    doc.entries[0].actor = "Alice"
+    doc.entries[1].actor = "Bob"
+    manager = CommandManager()
+    selected_state = [0]
+    highlights = []
+    navigated = []
+    dialog = FindReplaceDialog(
+        parent,
+        doc,
+        (),
+        manager.execute,
+        navigated.append,
+        get_selected_positions=lambda: list(selected_state),
+        on_match_highlight=lambda pos, s, e: highlights.append((pos, s, e)),
+    )
+    try:
+        # Dynamic selection updates sensitivity & scope
+        assert dialog.selection_only.get_sensitive() is True
+        dialog.regex_check.set_active(True)
+        dialog.search_entry.set_text(r"item (\d+)")
+        dialog.replace_entry.set_text(r"#\1")
+        assert len(dialog.matches) == 2
+        assert highlights[-1] == (0, 0, 7)
+
+        # Invalid regex shows error without crashing
+        dialog.search_entry.set_text("[unclosed")
+        assert dialog.error_label.get_visible() is True
+        assert not dialog.replace_all_button.get_sensitive()
+        assert highlights[-1] == (-1, 0, 0)
+
+        # Valid regex + Replace All
+        dialog.search_entry.set_text(r"item (\d+)")
+        dialog.selection_only.set_active(True)
+        assert len(dialog.matches) == 1
+        dialog._replace_all()
+        assert doc.entries[0].text == r"{\i1}#12"
+        assert doc.entries[1].text == "item 34"
+
+        # Field search on Actor
+        dialog.selection_only.set_active(False)
+        dialog.regex_check.set_active(False)
+        dialog.field_dropdown.set_selected(3)  # Actor
+        assert dialog.current_search_field == "actor"
+        dialog.search_entry.set_text("Bob")
+        dialog.replace_entry.set_text("Carol")
+        dialog._replace_all()
+        assert doc.entries[1].actor == "Carol"
+
+        # Closing clears highlight
+        dialog.close()
+        assert highlights[-1] == (-1, 0, 0)
+    finally:
+        parent.destroy()
+
+
+def test_refresh_without_navigate_does_not_reenter_when_selection_clears(monkeypatch):
+    from gsub.widgets import find_replace_dialog as dialog_mod
+
+    parent = Adw.Window()
+    doc = make_document("hello one", "hello two")
+    manager = CommandManager()
+    selected_state = [1]
+    navigated = []
+    scan_calls = []
+    real_find = dialog_mod.find_matches
+
+    def spy(*args, **kwargs):
+        scan_calls.append(args[1])
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(dialog_mod, "find_matches", spy)
+
+    dialog = FindReplaceDialog(
+        parent,
+        doc,
+        (),
+        manager.execute,
+        navigated.append,
+        get_selected_positions=lambda: list(selected_state),
+    )
+    try:
+        dialog.search_entry.set_text("hello")
+        dialog.selection_only.set_active(True)
+        assert len(dialog.matches) == 1
+
+        navigated.clear()
+        scan_calls.clear()
+
+        # Selection clears externally; refresh(navigate=False) must NOT re-enter
+        # via selection_only::toggled to navigate or scan twice.
+        selected_state.clear()
+        dialog.refresh(navigate=False)
+        assert dialog.selection_only.get_active() is False
+        assert dialog.selection_only.get_sensitive() is False
+        assert len(dialog.matches) == 2
+        assert navigated == []
+        assert scan_calls == ["hello"]
+
+        # update_selection([]) when selection_only was active refreshes without navigating.
+        selected_state.append(1)
+        dialog.update_selection([1])
+        dialog.selection_only.set_active(True)
+        assert len(dialog.matches) == 1
+        navigated.clear()
+        selected_state.clear()
+        dialog.update_selection([])
+        assert dialog.selection_only.get_active() is False
+        assert len(dialog.matches) == 2
+        assert navigated == []
+    finally:
+        parent.destroy()

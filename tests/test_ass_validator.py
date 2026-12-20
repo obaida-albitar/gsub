@@ -164,6 +164,23 @@ class TestValidatorTags:
         doc = make_doc(entries_text=["{\\b1\\b0}"])
         assert any(iss.code == "tags.contradictory_bold" for iss in validate_document(doc))
 
+    def test_bold_toggle_across_blocks_is_valid(self):
+        doc = make_doc(entries_text=["{\\b1}word{\\b0}"])
+        assert not any(iss.code == "tags.contradictory_bold" for iss in validate_document(doc))
+
+    def test_uppercase_bold_toggle_across_blocks_is_valid(self):
+        doc = make_doc(entries_text=["{\\B1}word{\\B0}"])
+        assert not any(iss.code == "tags.contradictory_bold" for iss in validate_document(doc))
+
+    def test_uppercase_and_mixed_bold_in_same_block_is_flagged(self):
+        doc = make_doc(entries_text=["{\\B1\\B0}word", "{\\b1\\B0}word"])
+        flagged = [iss for iss in validate_document(doc) if iss.code == "tags.contradictory_bold"]
+        assert [iss.entry_index for iss in flagged] == [1, 2]
+
+    def test_duplicate_bold_in_same_block_is_flagged(self):
+        doc = make_doc(entries_text=["{\\b1\\b1}word"])
+        assert any(iss.code == "tags.contradictory_bold" for iss in validate_document(doc))
+
 
 @pytest.mark.unit
 @pytest.mark.parser
@@ -355,15 +372,6 @@ class TestValidationCacheAndParity:
         assert any(i.code == "position.out_of_bounds" for i in after_res)
 
     def test_single_pass_matches_legacy_checkers(self):
-        from gsub.parsers.ass_validator import (
-            _check_colors,
-            _check_scales,
-            _check_spacing_arabic,
-            _check_emoji,
-            _check_override_tags,
-            _check_position_bounds,
-        )
-
         doc = make_doc(
             entries_text=[
                 "plain ascii text",
@@ -379,13 +387,215 @@ class TestValidationCacheAndParity:
             meta={"PlayResX": "1920", "PlayResY": "1080"},
         )
 
-        expected = []
-        for s in doc.styles:
-            expected.extend(_check_colors(s))
-            expected.extend(_check_scales(s))
-        expected.extend(_check_spacing_arabic(doc))
-        expected.extend(_check_emoji(doc))
-        expected.extend(_check_override_tags(doc))
-        expected.extend(_check_position_bounds(doc))
+        issues = validate_document(doc)
+        codes = [i.code for i in issues]
+        assert "color.unknown_format" in codes
+        assert "style.small_scale" in codes
+        assert codes.count("text.arabic_spacing") == 2
+        assert "text.emoji" in codes
+        assert "tags.unbalanced_braces" in codes
+        assert "tags.pos_move_conflict" in codes
+        assert "tags.duplicate_position" in codes
+        assert "tags.contradictory_bold" in codes
+        assert codes.count("tags.excessive_blur") == 2  # entry 2 (\t blur25) + entry 4 (BLUR 15)
+        assert codes.count("position.out_of_bounds") == 2  # entry 3 (\pos) + entry 8 (\move)
+        # Recursive \t(...) inspection captures fscy inside \t.
+        entry2_renderer = next(
+            i for i in issues if i.code == "tags.renderer_dependent" and i.entry_index == 2
+        )
+        assert "fscy" in entry2_renderer.message
+        # Every entry-level issue carries 1-based entry_index.
+        for issue in issues:
+            if issue.location.startswith("Dialogue entry"):
+                assert isinstance(issue.entry_index, int) and issue.entry_index >= 1
+            else:
+                assert issue.entry_index is None
 
-        assert validate_document(doc) == expected
+
+@pytest.mark.unit
+@pytest.mark.parser
+class TestNewValidatorChecksAndSrt:
+    def test_entry_index_populated_on_all_entry_issues(self):
+        doc = make_doc(
+            entries_text=[
+                "plain",
+                "{\\blur20\\iclip(0,0,10,10)\\pos(5000,5000)\\an5\\an8\\b1\\b0}😀",
+                "مرحبا {\\fsp3}",
+                "{unbalanced",
+            ],
+            meta={"PlayResX": "1920", "PlayResY": "1080"},
+        )
+        issues = validate_document(doc)
+        entry_issues = [i for i in issues if i.entry_index is not None]
+        assert entry_issues
+        assert {i.entry_index for i in entry_issues} == {2, 3, 4}
+
+    def test_undefined_style_and_inverted_timing(self):
+        doc = make_doc(entries_text=["Hello"])
+        doc.entries[0].style = "MissingStyle"
+        doc.entries[0].start_time = TimeCode(0, 0, 5, 0)
+        doc.entries[0].end_time = TimeCode(0, 0, 2, 0)
+        codes = {i.code: i for i in validate_document(doc)}
+        assert "style.undefined" in codes
+        assert codes["style.undefined"].entry_index == 1
+        assert "timing.inverted" in codes
+        assert codes["timing.inverted"].entry_index == 1
+
+    def test_playres_missing_flagged_when_coord_tags_used(self):
+        doc = make_doc(entries_text=["{\\pos(100,100)}Hi"])
+        issues = validate_document(doc)
+        assert any(i.code == "metadata.playres_missing" and i.entry_index is None for i in issues)
+
+    def test_move_checks_start_and_end_bounds(self):
+        doc = make_doc(
+            entries_text=["{\\move(-50,100,200,200)}start oob", "{\\move(100,100,2500,200)}end oob"],
+            meta={"PlayResX": "1920", "PlayResY": "1080"},
+        )
+        oob = [i for i in validate_document(doc) if i.code == "position.out_of_bounds"]
+        assert [i.entry_index for i in oob] == [1, 2]
+
+    def test_an_before_pos_still_checks_position_bounds(self):
+        """Regression: an alignment tag (\\an5) before \\pos(5000,5000) must not suppress bounds checking."""
+        doc = make_doc(
+            entries_text=["{\\an5\\pos(5000,5000)}Out of bounds"],
+            meta={"PlayResX": "1920", "PlayResY": "1080"},
+        )
+        oob = [i for i in validate_document(doc) if i.code == "position.out_of_bounds"]
+        assert len(oob) == 1 and oob[0].entry_index == 1
+
+    def test_inline_color_validation_including_inside_t(self):
+        doc = make_doc(entries_text=[
+            "{\\c}reset ok {\\c&H00FF00&}valid",
+            "{\\c#FF0000}bad",
+            "{\\t(0,500,\\3cNOTACOLOR)}bad in t",
+        ])
+        bad_colors = [i for i in validate_document(doc) if i.code == "color.inline_invalid"]
+        assert [i.entry_index for i in bad_colors] == [2, 3]
+
+    def test_clamp_blur_and_strip_fsp_ignore_text_outside_braces(self):
+        assert clamp_blur("Literal \\blur50 {\\blur20} end") == "Literal \\blur50 {\\blur(10)} end"
+        assert strip_fsp("Literal \\fsp10 {\\fsp3\\b1} end") == "Literal \\fsp10 {\\b1} end"
+
+    def test_clamp_blur_and_strip_fsp_are_case_insensitive(self):
+        assert clamp_blur("{\\BLUR(15)}") == "{\\blur(10)}"
+        assert clamp_blur("{\\BLUR(5)}") == "{\\BLUR(5)}"
+        assert strip_fsp("{\\FSP3}") == "{}"
+        assert strip_fsp("{\\FSP(3)\\b1}") == "{\\b1}"
+
+    @pytest.mark.parametrize("fmt", [SubtitleFormat.SRT, SubtitleFormat.VTT])
+    def test_srt_and_vtt_validation(self, fmt):
+        doc = SubtitleDocument(
+            format=fmt,
+            entries=[
+                SubtitleEntry(1, TimeCode(0, 0, 5, 0), TimeCode(0, 0, 2, 0), "{\\an8}<i>broken</b>"),
+                SubtitleEntry(2, TimeCode(0, 0, 6, 0), TimeCode(0, 0, 8, 0), "<i>ok</i><br/>line2"),
+            ],
+        )
+        issues = validate_document(doc)
+        assert {i.code for i in issues} == {"timing.inverted", "srt.stray_ass_tags", "srt.unbalanced_tags"}
+        assert all(i.entry_index == 1 for i in issues)
+
+    def test_vtt_class_tags_and_optional_voice_closing_are_valid(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.VTT,
+            entries=[
+                SubtitleEntry(
+                    1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                    "<v Speaker>Hello <c.loud>world</c></v>",
+                ),
+                SubtitleEntry(
+                    2, TimeCode(0, 0, 3, 0), TimeCode(0, 0, 4, 0),
+                    "<v Alice>Unclosed voice tag is spec-valid",
+                ),
+                SubtitleEntry(
+                    3, TimeCode(0, 0, 5, 0), TimeCode(0, 0, 6, 0),
+                    "<v.loud Bob><i.whisper>Whispered</i> and <c.yellow.bg_blue>styled</c>",
+                ),
+                SubtitleEntry(
+                    4, TimeCode(0, 0, 7, 0), TimeCode(0, 0, 8, 0),
+                    "<v Alice><i>still unclosed italic",
+                ),
+                SubtitleEntry(
+                    5, TimeCode(0, 0, 9, 0), TimeCode(0, 0, 10, 0),
+                    "Stray voice close</v>",
+                ),
+            ],
+        )
+        unbalanced = [i for i in validate_document(doc) if i.code == "srt.unbalanced_tags"]
+        assert [i.entry_index for i in unbalanced] == [4, 5]
+
+    def test_nested_t_and_fallback_t_do_not_duplicate_issues_or_false_bold(self):
+        doc = make_doc(entries_text=[
+            r"{\t(0,500,\t(100,200,\blur25\c#BAD))}nested",
+            r"{\t(0,500,\t(100,400,\t(200,300,\blur25\c#BAD)))}deep",
+            r"{\t(0,500,\blur25\c#BAD)} {unbalanced",
+            r"{\t(0,500,\b1\b0)} {unbalanced",
+        ])
+        issues = validate_document(doc)
+        assert [i.entry_index for i in issues if i.code == "tags.excessive_blur"] == [1, 2, 3]
+        assert [i.entry_index for i in issues if i.code == "color.inline_invalid"] == [1, 2, 3]
+        assert not any(i.code == "tags.contradictory_bold" for i in issues)
+
+    def test_ass_comment_entries_skipped_during_validation(self):
+        doc = make_doc(entries_text=["Visible line"])
+        comment = SubtitleEntry(
+            index=2,
+            start_time=TimeCode(0, 0, 5, 0),
+            end_time=TimeCode(0, 0, 1, 0),
+            style="UndefinedTemplateStyle",
+            text=r"{lua={a=1} \blur50 \c#BAD \pos(9999,9999)} مرحبا 😀",
+            is_comment=True,
+        )
+        doc.entries.append(comment)
+        assert validate_document(doc) == []
+
+    def test_alphabetic_and_uppercase_invalid_inline_colors_detected(self):
+        doc = make_doc(entries_text=[
+            r"{\cRed}bad",
+            r"{\cNOTACOLOR}bad",
+            r"{\CRed}bad",
+            r"{\1CRed}bad",
+            r"{\c}{\C}{\1c}{\1C}{\1C&H00FF00&}valid",
+        ])
+        bad = [i for i in validate_document(doc) if i.code == "color.inline_invalid"]
+        assert [i.entry_index for i in bad] == [1, 2, 3, 4]
+
+    def test_clamp_blur_and_strip_fsp_signed_and_leading_dot_numbers(self):
+        assert clamp_blur(r"{\blur+20} hi") == r"{\blur(10)} hi"
+        assert clamp_blur(r"{\blur(+20)} hi") == r"{\blur(10)} hi"
+        assert clamp_blur(r"{\blur.5} hi") == r"{\blur.5} hi"
+        assert strip_fsp(r"{\fsp.5} hi") == r"{} hi"
+        assert strip_fsp(r"{\fsp+2.5} hi") == r"{} hi"
+        assert strip_fsp(r"{\fsp-.5} hi") == r"{} hi"
+
+    def test_uppercase_clip_triggers_playres_missing_and_fsp_zero_float_ignored(self):
+        doc_clip = make_doc(entries_text=[r"{\CLIP(0,0,100,100)}Hi"])
+        assert any(i.code == "metadata.playres_missing" for i in validate_document(doc_clip))
+
+        doc_fsp = make_doc(entries_text=[
+            r"{\fsp0.0}مرحبا",
+            r"{\fsp-0.0}مرحبا",
+            r"{\FSP0.0}مرحبا",
+            r"{\fsp.5}مرحبا",
+        ])
+        spacing_issues = [i for i in validate_document(doc_fsp) if i.code == "text.arabic_spacing"]
+        assert [i.entry_index for i in spacing_issues] == [4]
+
+    def test_ssa_v4_decimal_colors_accepted_by_validator(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.SSA,
+            styles=[
+                ASSStyle(
+                    name="Default",
+                    primary_color="16777215",
+                    secondary_color="255",
+                    outline_color="65535",
+                    back_color="0",
+                )
+            ],
+        )
+        assert validate_document(doc) == []
+
+        # Same decimal string is still invalid in ASS v4+.
+        ass_doc = make_doc(styles=[ASSStyle(name="Default", primary_color="16777215")])
+        assert any(i.code == "color.unknown_format" for i in validate_document(ass_doc))

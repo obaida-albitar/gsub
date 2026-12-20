@@ -6,6 +6,7 @@ that can be executed, undone, and redone.
 """
 
 from abc import ABC, abstractmethod
+import time
 from typing import List
 
 from gsub.logger import get_logger
@@ -34,6 +35,14 @@ class Command(ABC):
     def description(self) -> str:
         """Return a human-readable description of the command."""
         pass
+
+    def can_merge(self, other: 'Command') -> bool:
+        """Return True if ``other`` can coalesce into this command."""
+        return False
+
+    def merge(self, other: 'Command') -> None:
+        """Incorporate ``other`` into this command (and apply to live state)."""
+        raise NotImplementedError
 
 
 class CompositeCommand(Command):
@@ -102,6 +111,8 @@ class CommandManager:
         self._undo_stack: List[Command] = []
         self._redo_stack: List[Command] = []
         self._max_history = max_history
+        self._last_coalesced_cmd: Command | None = None
+        self._last_coalesced_at: float = 0.0
     
     def execute(self, command: Command):
         """
@@ -115,8 +126,39 @@ class CommandManager:
 
         # Clear redo stack when a new command is executed
         self._redo_stack.clear()
+        self._last_coalesced_cmd = None
+        self._last_coalesced_at = 0.0
 
         # Limit history size
+        if len(self._undo_stack) > self._max_history:
+            self._undo_stack.pop(0)
+
+    def reset_coalesce(self) -> None:
+        """Prevent the next coalesced edit from merging with the previous one."""
+        self._last_coalesced_cmd = None
+        self._last_coalesced_at = 0.0
+
+    def execute_coalesced(self, command: Command, merge_window_ms: int = 1500):
+        """Execute ``command``, merging consecutive compatible edits within ``merge_window_ms``."""
+        now = time.monotonic() * 1000.0
+        if (
+            merge_window_ms > 0
+            and self._undo_stack
+            and self._last_coalesced_cmd is self._undo_stack[-1]
+            and (now - self._last_coalesced_at) <= merge_window_ms
+            and self._undo_stack[-1].can_merge(command)
+        ):
+            self._undo_stack[-1].merge(command)
+            self._redo_stack.clear()
+            self._last_coalesced_at = now
+            return
+
+        command.execute()
+        self._undo_stack.append(command)
+        self._redo_stack.clear()
+        self._last_coalesced_cmd = command
+        self._last_coalesced_at = now
+
         if len(self._undo_stack) > self._max_history:
             self._undo_stack.pop(0)
     
@@ -133,6 +175,7 @@ class CommandManager:
         command = self._undo_stack.pop()
         command.undo()
         self._redo_stack.append(command)
+        self.reset_coalesce()
         return True
     
     def redo(self) -> bool:
@@ -148,6 +191,7 @@ class CommandManager:
         command = self._redo_stack.pop()
         command.redo()
         self._undo_stack.append(command)
+        self.reset_coalesce()
         return True
     
     def can_undo(self) -> bool:
@@ -162,6 +206,7 @@ class CommandManager:
         """Clear both undo and redo stacks."""
         self._undo_stack.clear()
         self._redo_stack.clear()
+        self.reset_coalesce()
     
     def get_undo_description(self) -> str:
         """Get description of the next command to undo."""

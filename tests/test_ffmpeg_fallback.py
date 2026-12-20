@@ -8,6 +8,7 @@ without needing the binaries on PATH.
 """
 
 import json
+import subprocess
 
 import pytest
 
@@ -92,12 +93,12 @@ class TestListSubtitleTracks:
         ffprobe_stub.responses = lambda cmd: _ffprobe_json([
             {"index": i, "codec_name": name, "codec_type": "subtitle"}
             for i, name in enumerate(
-                ("ass", "ssa", "subrip", "srt", "mov_text", "text"))
+                ("ass", "ssa", "subrip", "srt", "mov_text", "tx3g", "text", "webvtt"))
         ])
 
         tracks = list_subtitle_tracks("x")
         assert [t.codec_family for t in tracks] == [
-            "ass", "ssa", "srt", "srt", "srt", "srt"]
+            "ass", "ssa", "srt", "srt", "srt", "srt", "srt", "vtt"]
 
     def test_unknown_subtitle_codec_is_skipped(self, ffprobe_stub):
         # Image-based subtitle codecs cannot be copied to a text format.
@@ -164,6 +165,18 @@ class TestProbeErrors:
         with pytest.raises(ExtractionError, match="no such file"):
             _probe("x")
 
+    def test_probe_timeout_raises_extraction_error(self, monkeypatch):
+        stub = _SubprocessStub(
+            lambda cmd: subprocess.TimeoutExpired(cmd, 30))
+        monkeypatch.setattr(ffmpeg_fallback, "subprocess", stub)
+        with pytest.raises(ExtractionError, match="timed out"):
+            _probe("x")
+
+    def test_probe_guards_leading_dash_relative_path(self, ffprobe_stub):
+        _probe("-leading-dash.mkv")
+        probe_cmd, _ = ffprobe_stub.commands[0]
+        assert probe_cmd[-1] == "./-leading-dash.mkv"
+
 
 @pytest.mark.unit
 class TestExtractTrack:
@@ -212,6 +225,82 @@ class TestExtractTrack:
         self._install(monkeypatch, FileNotFoundError("ffmpeg"))
         with pytest.raises(ExtractionError, match="ffmpeg not found"):
             extract_track("x", 2, "out.ass")
+
+    def test_mov_text_transcodes_to_srt_not_copy(self, monkeypatch):
+        def _respond(cmd):
+            if cmd[0] == "ffprobe":
+                return _ffprobe_json([
+                    {"index": 1, "codec_name": "mov_text", "codec_type": "subtitle"}
+                ])
+            return _Completed(returncode=0)
+
+        stub = _SubprocessStub(_respond)
+        monkeypatch.setattr(ffmpeg_fallback, "subprocess", stub)
+
+        family = extract_track("/movie.mp4", 1, "/tmp/out.srt")
+        assert family == "srt"
+        ffmpeg_cmd, _ = stub.commands[1]
+        assert ffmpeg_cmd[ffmpeg_cmd.index("-c:s") + 1] == "srt"
+
+    def test_mov_text_transcodes_to_webvtt_for_vtt_out(self, monkeypatch):
+        def _respond(cmd):
+            if cmd[0] == "ffprobe":
+                return _ffprobe_json([
+                    {"index": 1, "codec_name": "mov_text", "codec_type": "subtitle"}
+                ])
+            return _Completed(returncode=0)
+
+        stub = _SubprocessStub(_respond)
+        monkeypatch.setattr(ffmpeg_fallback, "subprocess", stub)
+
+        family = extract_track("/movie.mp4", 1, "/tmp/out.vtt")
+        assert family == "vtt"
+        ffmpeg_cmd, _ = stub.commands[1]
+        assert ffmpeg_cmd[ffmpeg_cmd.index("-c:s") + 1] == "webvtt"
+
+    def test_webvtt_transcodes_to_srt_and_returns_srt(self, monkeypatch):
+        def _respond(cmd):
+            if cmd[0] == "ffprobe":
+                return _ffprobe_json([
+                    {"index": 1, "codec_name": "webvtt", "codec_type": "subtitle"}
+                ])
+            return _Completed(returncode=0)
+
+        stub = _SubprocessStub(_respond)
+        monkeypatch.setattr(ffmpeg_fallback, "subprocess", stub)
+
+        family = extract_track("/movie.webm", 1, "/tmp/out.srt")
+        assert family == "srt"
+        ffmpeg_cmd, _ = stub.commands[1]
+        assert ffmpeg_cmd[ffmpeg_cmd.index("-c:s") + 1] == "srt"
+
+    def test_ffmpeg_timeout_and_leading_dash_paths(self, monkeypatch):
+        stub = self._install(monkeypatch, _Completed(returncode=0))
+        family = extract_track("-in.mkv", 2, "-out.ass")
+        assert family == "ass"
+        ffmpeg_cmd, _ = stub.commands[1]
+        assert ffmpeg_cmd[ffmpeg_cmd.index("-i") + 1] == "./-in.mkv"
+        assert ffmpeg_cmd[-1] == "./-out.ass"
+
+        self._install(monkeypatch, subprocess.TimeoutExpired(["ffmpeg"], 60))
+        with pytest.raises(ExtractionError, match="timed out"):
+            extract_track("x", 2, "out.ass")
+
+    def test_webvtt_copies_when_vtt_out(self, monkeypatch):
+        def _respond(cmd):
+            if cmd[0] == "ffprobe":
+                return _ffprobe_json([
+                    {"index": 1, "codec_name": "webvtt", "codec_type": "subtitle"}
+                ])
+            return _Completed(returncode=0)
+
+        stub = _SubprocessStub(_respond)
+        monkeypatch.setattr(ffmpeg_fallback, "subprocess", stub)
+
+        family = extract_track("/movie.webm", 1, "/tmp/out.vtt")
+        assert family == "vtt"
+        ffmpeg_cmd, _ = stub.commands[1]
+        assert ffmpeg_cmd[ffmpeg_cmd.index("-c:s") + 1] == "copy"
 
 
 @pytest.mark.unit
@@ -303,12 +392,51 @@ class TestFacadeTrackMatching:
         gst = {"index": 1, "language": None, "codec": None}
         assert extractors.detect_format("x.mkv", gst) == "srt"
 
-    def test_detect_format_single_track_fallback(self, monkeypatch):
+    def test_detect_format_no_single_track_fallback(self, monkeypatch, tmp_path):
         monkeypatch.setattr(_FakeBackend, "tracks", [
             extractors.SubtitleTrack(index=3, codec="ass", codec_family="ass"),
         ])
         gst = {"index": 9, "language": "zzz", "codec": None}
-        assert extractors.detect_format("x.mkv", gst) == "ass"
+        assert extractors.detect_format("x.mkv", gst) is None
+        with pytest.raises(extractors.UnsupportedSubtitleCodec):
+            extractors.extract_track_by_gst("x.mkv", gst, str(tmp_path / "o"))
+
+    @pytest.mark.parametrize(
+        "bitmap_codec",
+        [
+            "hdmv_pgs_subtitle",
+            "dvd_subtitle",
+            "dvb_subtitle",
+            "xsub",
+            "vobsub",
+            "pgs",
+        ],
+    )
+    def test_bitmap_codecs_rejected_without_fallback(
+        self, bitmap_codec, monkeypatch, tmp_path
+    ):
+        # Even when language matches or index=0 matches an ASS/SRT track, a
+        # bitmap/unsupported codec must return None / raise UnsupportedSubtitleCodec.
+        monkeypatch.setattr(_FakeBackend, "tracks", [
+            extractors.SubtitleTrack(
+                index=1, codec="ass", codec_family="ass", language="eng"
+            ),
+        ])
+        gst = {"index": 0, "language": "eng", "codec": bitmap_codec}
+        assert extractors.detect_format("x.mkv", gst) is None
+        with pytest.raises(extractors.UnsupportedSubtitleCodec):
+            extractors.extract_track_by_gst("x.mkv", gst, str(tmp_path / "o"))
+
+    def test_webvtt_detected_before_text(self, monkeypatch):
+        monkeypatch.setattr(_FakeBackend, "tracks", [
+            extractors.SubtitleTrack(
+                index=1, codec="webvtt", codec_family="vtt", language="eng"
+            ),
+        ])
+        gst = {"index": 0, "language": "eng", "codec": "text/vtt"}
+        assert extractors.detect_format("x.webm", gst) == "vtt"
+        assert extractors._gst_family("webvtt") == "vtt"
+        assert extractors._gst_family("text/plain") == "srt"
 
     def test_detect_format_no_match_returns_none(self):
         gst = {"index": 9, "language": "zzz", "codec": None}
@@ -352,6 +480,63 @@ class TestFacadeTrackMatching:
         with pytest.raises(extractors.ExtractionError,
                            match="not found in the file"):
             extractors.extract_track_by_gst("x.mkv", gst, str(tmp_path / "o"))
+
+    def test_disambiguates_duplicate_lang_and_family_by_title_and_index(
+        self, monkeypatch, tmp_path
+    ):
+        extracted_indices = []
+
+        class _RecordingBackend(_FakeBackend):
+            @classmethod
+            def extract_track(cls, path, index, out_path):
+                extracted_indices.append(index)
+                return cls.families.get(index, "ass")
+
+        monkeypatch.setattr(
+            extractors, "_resolve_backend", lambda: (_RecordingBackend, "fake")
+        )
+        monkeypatch.setattr(_FakeBackend, "tracks", [
+            extractors.SubtitleTrack(
+                index=2, codec="ass", codec_family="ass",
+                language="eng", title="Signs & Songs",
+            ),
+            extractors.SubtitleTrack(
+                index=3, codec="ass", codec_family="ass",
+                language="eng", title="Full Dialogue",
+            ),
+        ])
+        monkeypatch.setattr(_FakeBackend, "families", {2: "ass", 3: "ass"})
+
+        # Disambiguate by title even when index is 0.
+        gst_by_title = {
+            "index": 0, "language": "eng",
+            "codec": "application/x-ass", "title": "Full Dialogue",
+        }
+        extractors.extract_track_by_gst("x.mkv", gst_by_title, str(tmp_path / "a.ass"))
+        assert extracted_indices[-1] == 3
+
+        # Disambiguate by positional index when title is absent.
+        gst_by_index = {
+            "index": 1, "language": "eng",
+            "codec": "application/x-ass", "title": None,
+        }
+        extractors.extract_track_by_gst("x.mkv", gst_by_index, str(tmp_path / "b.ass"))
+        assert extracted_indices[-1] == 3
+
+    def test_extract_track_by_gst_wraps_backend_extract_errors(
+        self, monkeypatch, tmp_path
+    ):
+        class _ExplodingBackend(_FakeBackend):
+            @classmethod
+            def extract_track(cls, path, index, out_path):
+                raise RuntimeError("disk I/O failure")
+
+        monkeypatch.setattr(
+            extractors, "_resolve_backend", lambda: (_ExplodingBackend, "fake")
+        )
+        gst = {"index": 0, "language": "eng", "codec": "application/x-ass"}
+        with pytest.raises(extractors.ExtractionError, match="disk I/O failure"):
+            extractors.extract_track_by_gst("x.mkv", gst, str(tmp_path / "out.ass"))
 
 
 @pytest.mark.unit

@@ -3,10 +3,11 @@
 import pytest
 from gsub.commands import (
     CommandManager, AddEntryCommand, RemoveEntryCommand, EditTextCommand,
-    EditTimingCommand, DuplicateEntryCommand, MoveEntryCommand,
-    TimeShiftCommand
+    EditTimingCommand, DuplicateEntryCommand, MoveEntryCommand, MoveEntriesCommand,
+    TimeShiftCommand, EditEntryMetadataCommand, ScaleTimingCommand,
+    BatchTimingFixCommand, TransformTextCommand,
 )
-from gsub.models import TimeCode, SubtitleEntry
+from gsub.models import TimeCode, SubtitleDocument, SubtitleEntry, SubtitleFormat
 
 
 class TestCommandManager:
@@ -390,6 +391,29 @@ class TestDuplicateEntryCommand:
         
         assert len(sample_srt_document.entries) == initial_count
 
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_duplicate_inverted_cue_clamps_duration_without_negative_timecode(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.SRT,
+            entries=[
+                SubtitleEntry(
+                    1,
+                    TimeCode(0, 0, 5, 0),
+                    TimeCode(0, 0, 1, 0),
+                    "Inverted",
+                ),
+            ],
+        )
+        cmd = DuplicateEntryCommand(doc, 0)
+        cmd.execute()
+        dup = doc.entries[1]
+        assert dup.start_time.hours >= 0
+        assert dup.end_time.hours >= 0
+        assert dup.start_time.total_milliseconds == 1100
+        assert dup.end_time.total_milliseconds == 1100
+        assert not str(dup.end_time).startswith("-")
+
 
 class TestMoveEntryCommand:
     """Tests for MoveEntryCommand."""
@@ -472,3 +496,120 @@ class TestTimeShiftCommand:
         for i, entry in enumerate(sample_srt_document.entries):
             assert entry.start_time.total_milliseconds == original_times[i][0]
             assert entry.end_time.total_milliseconds == original_times[i][1]
+
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_time_shift_empty_positions_shifts_zero_entries(self, sample_srt_document):
+        original_times = [
+            (e.start_time.total_milliseconds, e.end_time.total_milliseconds)
+            for e in sample_srt_document.entries
+        ]
+        sample_srt_document.modified = False
+        cmd = TimeShiftCommand(sample_srt_document, 1000, positions=[])
+        cmd.execute()
+        assert not sample_srt_document.modified
+        assert [
+            (e.start_time.total_milliseconds, e.end_time.total_milliseconds)
+            for e in sample_srt_document.entries
+        ] == original_times
+
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_time_shift_start_only_and_end_only(self, sample_srt_document):
+        start0 = sample_srt_document.entries[0].start_time.total_milliseconds
+        end0 = sample_srt_document.entries[0].end_time.total_milliseconds
+        cmd_s = TimeShiftCommand(sample_srt_document, 200, positions=[0], target="start")
+        cmd_s.execute()
+        assert sample_srt_document.entries[0].start_time.total_milliseconds == start0 + 200
+        assert sample_srt_document.entries[0].end_time.total_milliseconds == end0
+        cmd_s.undo()
+
+        cmd_e = TimeShiftCommand(sample_srt_document, 300, positions=[0], target="end")
+        cmd_e.execute()
+        assert sample_srt_document.entries[0].start_time.total_milliseconds == start0
+        assert sample_srt_document.entries[0].end_time.total_milliseconds == end0 + 300
+
+
+class TestNewV09Commands:
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_duplicate_copies_all_ass_fields(self):
+        doc = SubtitleDocument(format=SubtitleFormat.ASS, entries=[
+            SubtitleEntry(
+                1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "Text",
+                style="Sign", margin_l=10, margin_r=20, margin_v=30,
+                layer=5, actor="Alice", effect="Banner", is_comment=True,
+            ),
+        ])
+        DuplicateEntryCommand(doc, 0).execute()
+        dup = doc.entries[1]
+        assert (dup.style, dup.margin_l, dup.margin_r, dup.margin_v) == ("Sign", 10, 20, 30)
+        assert (dup.layer, dup.actor, dup.effect, dup.is_comment) == (5, "Alice", "Banner", True)
+
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_edit_entry_metadata_command_undo_redo(self):
+        doc = SubtitleDocument(format=SubtitleFormat.ASS, entries=[
+            SubtitleEntry(1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "Text", layer=1, actor="A", effect="E"),
+        ])
+        cm = CommandManager()
+        cm.execute(EditEntryMetadataCommand(doc, 0, layer=3, actor="B", effect="F"))
+        assert (doc.entries[0].layer, doc.entries[0].actor, doc.entries[0].effect) == (3, "B", "F")
+        cm.undo()
+        assert (doc.entries[0].layer, doc.entries[0].actor, doc.entries[0].effect) == (1, "A", "E")
+        cm.redo()
+        assert (doc.entries[0].layer, doc.entries[0].actor, doc.entries[0].effect) == (3, "B", "F")
+
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_coalesced_edit_text_merges_and_resets(self, sample_srt_document):
+        cm = CommandManager()
+        orig = sample_srt_document.entries[0].text
+        cm.execute_coalesced(EditTextCommand(sample_srt_document, 0, "A"), merge_window_ms=5000)
+        cm.execute_coalesced(EditTextCommand(sample_srt_document, 0, "AB"), merge_window_ms=5000)
+        cm.execute_coalesced(EditTextCommand(sample_srt_document, 0, "ABC"), merge_window_ms=5000)
+        assert sample_srt_document.entries[0].text == "ABC"
+        cm.undo()
+        assert sample_srt_document.entries[0].text == orig
+        assert not cm.can_undo()
+        cm.redo()
+        assert sample_srt_document.entries[0].text == "ABC"
+
+        # Different position or reset_coalesce creates a new undo step
+        cm.reset_coalesce()
+        cm.execute_coalesced(EditTextCommand(sample_srt_document, 0, "ABCD"), merge_window_ms=5000)
+        cm.undo()
+        assert sample_srt_document.entries[0].text == "ABC"
+
+    @pytest.mark.unit
+    @pytest.mark.command
+    def test_scale_timing_transform_text_and_move_entries(self):
+        doc = SubtitleDocument(format=SubtitleFormat.ASS, entries=[
+            SubtitleEntry(1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "{\\i1}hello"),
+            SubtitleEntry(2, TimeCode(0, 0, 3, 0), TimeCode(0, 0, 4, 0), "[SFX] BOB: world"),
+            SubtitleEntry(3, TimeCode(0, 0, 5, 0), TimeCode(0, 0, 6, 0), "third"),
+        ])
+        cm = CommandManager()
+        cm.execute(ScaleTimingCommand(doc, 2.0, pivot_ms=0))
+        assert doc.entries[0].start_time.total_milliseconds == 2000
+        assert doc.entries[0].end_time.total_milliseconds == 4000
+        cm.undo()
+        assert doc.entries[0].start_time.total_milliseconds == 1000
+
+        cm.execute(TransformTextCommand(doc, [0], "upper"))
+        assert doc.entries[0].text == "{\\i1}HELLO"
+        cm.execute(TransformTextCommand(doc, [1], "strip_sdh"))
+        assert doc.entries[1].text == "world"
+
+        move_cmd = MoveEntriesCommand(doc, [1, 2], -1)
+        assert move_cmd.changed and move_cmd.new_positions == [0, 1]
+        cm.execute(move_cmd)
+        assert [e.text for e in doc.entries] == ["world", "third", "{\\i1}HELLO"]
+        cm.undo()
+        assert [e.text for e in doc.entries] == ["{\\i1}HELLO", "world", "third"]
+
+        fix_cmd = BatchTimingFixCommand(doc, [(0, 500), (3000, 4000), (5000, 6000)], "Fix")
+        cm.execute(fix_cmd)
+        assert doc.entries[0].end_time.total_milliseconds == 500
+        cm.undo()
+        assert doc.entries[0].end_time.total_milliseconds == 2000

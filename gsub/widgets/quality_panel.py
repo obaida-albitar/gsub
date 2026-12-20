@@ -1,7 +1,5 @@
 """Persistent proofreading alongside the subtitle editor."""
 
-import gettext
-
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -10,10 +8,15 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GObject, Gtk
 
 from gsub.quality import QualitySettings, visible_text
-from gsub.quality_review import QualityReview, REBALANCE_CODES
+from gsub.quality_review import (
+    FIXABLE_CODES,
+    QualityFixPreview,
+    QualityReview,
+    REBALANCE_CODES,
+)
+from gsub.resources import get_translator
 
-
-_ = gettext.translation("gsub", fallback=True).gettext
+_ = get_translator()
 
 _FILTERS = (
     (None, _("All issue types")),
@@ -60,6 +63,8 @@ class QualityPanel(Gtk.Box):
         self._rendered_limit = self.RENDER_LIMIT
         self._show_more_row = None
         self._last_accent_index = None
+        self._updating_settings = False
+        self._applying = False
         self.add_css_class("background")
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
@@ -115,9 +120,9 @@ class QualityPanel(Gtk.Box):
         self.issues_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.issues_box.add_css_class("boxed-list")
 
-        self.preview_button = Gtk.Button(label=_("Preview Rebalance Fix"),
-            tooltip_text=_("Preview the existing text rebalance operation for this issue"))
-        self.preview_button.connect("clicked", self._preview_rebalance)
+        self.preview_button = Gtk.Button(label=_("Preview Fix"),
+            tooltip_text=_("Preview an automatic fix for this issue"))
+        self.preview_button.connect("clicked", self._preview_fix)
         content.append(self.preview_button)
 
         self.message_label = Gtk.Label(xalign=0, wrap=True, visible=False)
@@ -125,23 +130,25 @@ class QualityPanel(Gtk.Box):
         content.append(self.message_label)
         self.preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
                                    spacing=6, visible=False)
-        preview_title = Gtk.Label(label=_("Rebalance Preview"), xalign=0)
-        preview_title.add_css_class("heading")
-        self.preview_box.append(preview_title)
+        self.preview_title = Gtk.Label(label=_("Fix Preview"), xalign=0)
+        self.preview_title.add_css_class("heading")
+        self.preview_box.append(self.preview_title)
         self.preview_box.append(Gtk.Label(label=_("Before"), xalign=0))
         self.before_label = Gtk.Label(xalign=0, wrap=True, selectable=True)
         self.preview_box.append(self.before_label)
         self.preview_box.append(Gtk.Label(label=_("After"), xalign=0))
         self.after_label = Gtk.Label(xalign=0, wrap=True, selectable=True)
         self.preview_box.append(self.after_label)
-        self.preview_box.append(Gtk.Label(
-            label=_("Only line breaks and spacing change. Formatting is preserved; the fix can be undone."),
-            xalign=0, wrap=True))
+        self.preview_note_label = Gtk.Label(
+            label=_("The fix can be undone."),
+            xalign=0, wrap=True)
+        self.preview_note_label.add_css_class("dim-label")
+        self.preview_box.append(self.preview_note_label)
         preview_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                                   spacing=6, halign=Gtk.Align.END)
         cancel = Gtk.Button(label=_("Cancel"))
         cancel.connect("clicked", lambda _b: self._clear_preview())
-        self.apply_preview_button = Gtk.Button(label=_("Apply Rebalance"))
+        self.apply_preview_button = Gtk.Button(label=_("Apply Fix"))
         self.apply_preview_button.add_css_class("suggested-action")
         self.apply_preview_button.connect("clicked", self._apply_preview)
         preview_actions.append(cancel)
@@ -189,7 +196,35 @@ class QualityPanel(Gtk.Box):
             self.on_before_action()
         self.review.refresh()
 
+    def set_settings(self, settings: QualitySettings):
+        """Sync updated QualitySettings from Preferences without firing callbacks."""
+        new_settings = (
+            settings if isinstance(settings, QualitySettings)
+            else QualitySettings.from_dict(settings)
+        )
+        self.settings = new_settings
+        if hasattr(self.review, "set_settings"):
+            self.review.set_settings(new_settings)
+        else:
+            self.review.settings = new_settings
+        self._updating_settings = True
+        try:
+            self.max_cps_row.set_value(new_settings.max_cps)
+            self.max_chars_row.set_value(new_settings.max_chars_per_line)
+            self.max_lines_row.set_value(new_settings.max_lines)
+            self.min_duration_row.set_value(new_settings.min_duration_ms)
+            self.max_duration_row.set_value(new_settings.max_duration_ms)
+            self.min_gap_row.set_value(new_settings.min_gap_ms)
+            self.overlap_row.set_active(new_settings.check_overlaps)
+        finally:
+            self._updating_settings = False
+        self._rendered_limit = self.RENDER_LIMIT
+        self._clear_preview()
+        self.refresh()
+
     def _on_settings_changed(self, *_args):
+        if getattr(self, "_updating_settings", False):
+            return
         try:
             settings = QualitySettings(
                 max_cps=self.max_cps_row.get_value(),
@@ -218,10 +253,15 @@ class QualityPanel(Gtk.Box):
         self._render()
 
     def refresh(self):
+        if self._applying:
+            return
         self.review.refresh()
         if self.preview is not None:
             try:
-                self.review.command_for_preview(self.preview)
+                if isinstance(self.preview, QualityFixPreview):
+                    self.review.command_for_fix_preview(self.preview)
+                else:
+                    self.review.command_for_preview(self.preview)
             except ValueError:
                 self._clear_preview()
                 self._show_message(_("The subtitle or quality limits changed. Preview the fix again."))
@@ -325,7 +365,7 @@ class QualityPanel(Gtk.Box):
         self.reset_ignored_button.set_sensitive(bool(self.review._dismissed))
         issue = self.review.current_issue
         self.preview_button.set_sensitive(bool(callable(self.on_apply) and issue is not None
-                                               and issue.code in REBALANCE_CODES))
+                                               and issue.code in FIXABLE_CODES))
         self.apply_preview_button.set_sensitive(callable(self.on_apply))
         current_index = self.review.current_index
         if self._last_accent_index != current_index:
@@ -370,7 +410,7 @@ class QualityPanel(Gtk.Box):
         self._clear_preview()
         self._render()
 
-    def _preview_rebalance(self, _button=None):
+    def _preview_fix(self, _button=None):
         issue = self.review.current_issue
         key = self.review.issue_key(issue) if issue is not None else None
         self._before_action()
@@ -380,15 +420,28 @@ class QualityPanel(Gtk.Box):
             self._render()
             return
         try:
-            self.preview = self.review.preview_rebalance()
+            self.preview = self.review.preview_fix()
         except ValueError as error:
             self._show_message(str(error))
             self._render()
             return
-        self.before_label.set_text(visible_text(self.preview.before, self.document.format))
-        self.after_label.set_text(visible_text(self.preview.after, self.document.format))
+        self.preview_title.set_text(self.preview.description or _("Fix Preview"))
+        if self.preview.issue_code in REBALANCE_CODES:
+            self.before_label.set_text(visible_text(self.preview.before, self.document.format))
+            self.after_label.set_text(visible_text(self.preview.after, self.document.format))
+            self.preview_note_label.set_text(
+                _("Only line breaks and spacing change. Formatting is preserved; the fix can be undone.")
+            )
+        else:
+            self.before_label.set_text(self.preview.before)
+            self.after_label.set_text(self.preview.after)
+            self.preview_note_label.set_text(_("This automatic fix can be undone."))
         self.preview_box.set_visible(True)
         self.on_select(self.review.current_issue.position)
+
+    def _preview_rebalance(self, _button=None):
+        """Backward-compatible alias for :meth:`_preview_fix`."""
+        self._preview_fix(_button)
 
     def _apply_preview(self, _button=None):
         preview = self.preview
@@ -396,8 +449,16 @@ class QualityPanel(Gtk.Box):
             return
         self._before_action()
         try:
-            command = self.review.command_for_preview(preview)
-            if self.on_apply(command) is False:
+            if isinstance(preview, QualityFixPreview):
+                command = self.review.command_for_fix_preview(preview)
+            else:
+                command = self.review.command_for_preview(preview)
+            self._applying = True
+            try:
+                applied = self.on_apply(command)
+            finally:
+                self._applying = False
+            if applied is False:
                 self._show_message(_("The fix was not applied. Preview it again."))
                 return
         except ValueError as error:

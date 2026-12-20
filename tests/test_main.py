@@ -28,15 +28,22 @@ class _FakeWindow:
         self.presented = 0
         self.opened_files = []
         self.opened_videos = []
+        self.opened_batches = []
+        self.allow_open = True
 
     def present(self):
         self.presented += 1
 
-    def open_file(self, gfile):
+    def open_file(self, gfile, on_opened=None):
         self.opened_files.append(gfile)
+        if self.allow_open and callable(on_opened):
+            on_opened()
 
     def open_video(self, gfile):
         self.opened_videos.append(gfile)
+
+    def open_batch_files(self, gfiles):
+        self.opened_batches.append(list(gfiles))
 
 
 class _FakeFileInfo:
@@ -55,9 +62,11 @@ class _FakeFile:
         self.content_type = content_type
         self.fail_query = fail_query
         self.name = name
+        self.query_count = 0
 
     def query_info(self, attributes, flags, cancellable):
         assert attributes == "standard::content-type"
+        self.query_count += 1
         if self.fail_query:
             raise RuntimeError("query failed")
         return _FakeFileInfo(self.content_type)
@@ -151,7 +160,7 @@ class TestOpenDispatch:
         assert len(app._created_windows) == 1
         assert app.window.opened_files == [subtitle]
 
-    def test_only_first_file_is_opened(self, app):
+    def test_video_and_subtitle_opened_together(self, app):
         app.do_activate()
         first = _FakeFile("text/plain", name="a.srt")
         second = _FakeFile("video/mp4", name="b.mkv")
@@ -159,10 +168,41 @@ class TestOpenDispatch:
         app.do_open([first, second], 2, "")
 
         assert app.window.opened_files == [first]
+        assert app.window.opened_videos == [second]
+        assert app.window.opened_batches == []
+
+    def test_multiple_subtitles_route_to_batch(self, app):
+        app.do_activate()
+        s1 = _FakeFile("application/x-subrip", name="a.srt")
+        s2 = _FakeFile("application/x-subrip", name="b.srt")
+
+        app.do_open([s1, s2], 2, "")
+
+        assert app.window.opened_batches == [[s1, s2]]
+        assert app.window.opened_files == []
         assert app.window.opened_videos == []
 
     def test_empty_file_list_just_activates(self, app):
         app.do_open([], 0, "")
         assert app.window is not None
         assert app.window.opened_files == []
+        assert app.window.opened_videos == []
+
+    def test_files_are_partitioned_in_single_pass(self, app):
+        app.do_activate()
+        f1 = _FakeFile("text/plain", name="a.srt")
+        f2 = _FakeFile("video/mp4", name="b.mkv")
+        app.do_open([f1, f2], 2, "")
+        assert f1.query_count == 1
+        assert f2.query_count == 1
+
+    def test_paired_video_not_opened_when_subtitle_open_cancelled(self, app):
+        app.do_activate()
+        app.window.allow_open = False
+        sub = _FakeFile("text/plain", name="a.srt")
+        vid = _FakeFile("video/mp4", name="b.mkv")
+
+        app.do_open([sub, vid], 2, "")
+
+        assert app.window.opened_files == [sub]
         assert app.window.opened_videos == []

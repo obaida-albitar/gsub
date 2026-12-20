@@ -24,7 +24,7 @@ template $GsubBatchFileList : Adw.Bin {
           hexpand: true;
 
           Label header_label {
-            label: "Files";
+            label: _("Files");
             styles ["heading"]
           }
 
@@ -34,6 +34,27 @@ template $GsubBatchFileList : Adw.Bin {
 
           Label spacer {
             hexpand: true;
+          }
+
+          Button select_all_button {
+            label: _("All");
+            tooltip-text: _("Select all files");
+            styles ["flat"]
+            clicked => $on_select_all_clicked();
+          }
+
+          Button deselect_all_button {
+            label: _("None");
+            tooltip-text: _("Deselect all files");
+            styles ["flat"]
+            clicked => $on_deselect_all_clicked();
+          }
+
+          Button remove_button {
+            icon-name: "list-remove-symbolic";
+            tooltip-text: _("Remove selected file from batch");
+            styles ["flat"]
+            clicked => $on_remove_clicked();
           }
 
           Label format_badge {
@@ -57,9 +78,16 @@ template $GsubBatchFileList : Adw.Bin {
       name: "empty";
 
       child: Adw.StatusPage empty_page {
-        title: "No Files Loaded";
-        description: _("Add subtitle files of the same format (SRT, ASS, or SSA).");
+        title: _("No Files Loaded");
+        description: _("Add subtitle files of the same format (SRT, ASS/SSA, or WebVTT).");
         icon-name: "gsub-documents-symbolic";
+
+        child: Button add_files_button {
+          label: _("Add Files…");
+          halign: center;
+          styles ["pill", "suggested-action"]
+          clicked => $on_add_files_clicked();
+        };
       };
     }
   }

@@ -14,7 +14,15 @@ from gsub.commands.text_commands import (
 from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
 from gsub.parsers.ass_parser import ASSParser
 from gsub.parsers.ass_tags import BLOCK_PATTERN, strip_override_blocks
-from gsub.text_operations import merge_texts, rebalance_text, split_text, visible_text
+from gsub.text_operations import (
+    merge_texts,
+    rebalance_text,
+    split_text,
+    strip_formatting_tags,
+    strip_sdh_annotations,
+    transform_case,
+    visible_text,
+)
 
 
 def entry(text, start=1000, end=5000, **metadata):
@@ -372,3 +380,115 @@ def test_localized_commands_preserve_untouched_entries_identity():
     assert doc.entries[3].text == "Fourth cue"
     manager.undo()
     assert doc.entries[3].text == "Fourth\ncue"
+
+
+def test_srt_br_maps_to_newline_in_visible_text():
+    assert visible_text("<i>Hello</i><br/>world<c.red>!</c>", SubtitleFormat.SRT) == "Hello\nworld!"
+
+
+def test_rebalance_max_lines_wraps_up_to_requested_lines():
+    text = "One two three four five six seven eight nine ten eleven twelve"
+    result = rebalance_text(text, SubtitleFormat.SRT, max_line_length=20, max_lines=4)
+    lines = result.splitlines()
+    assert 2 <= len(lines) <= 4
+    assert all(len(line) <= 20 for line in lines)
+    assert result.replace("\n", " ") == text
+
+
+@pytest.mark.parametrize("mode,src,fmt,expected", [
+    ("upper", "{\\i1}Hello\\Nworld", SubtitleFormat.ASS, "{\\i1}HELLO\\NWORLD"),
+    ("lower", "<i>HELLO</i> &amp; WORLD", SubtitleFormat.SRT, "<i>hello</i> &amp; world"),
+    ("title", "{\\b1}don't stop\\Nbelieving", SubtitleFormat.ASS, "{\\b1}Don't Stop\\NBelieving"),
+    ("sentence", "HELLO. how ARE you? fine!", SubtitleFormat.SRT, "Hello. How are you? Fine!"),
+])
+def test_transform_case_preserves_markup_and_escapes(mode, src, fmt, expected):
+    assert transform_case(src, fmt, mode) == expected
+
+
+def test_strip_formatting_tags_and_sdh_annotations():
+    assert strip_formatting_tags(r"{\i1}Hello\N{\b1}world{\b0}", SubtitleFormat.ASS) == r"Hello\Nworld"
+    assert strip_formatting_tags("<i>Hello</i><br/><b>world</b>", SubtitleFormat.SRT) == "Hello\nworld"
+    assert strip_sdh_annotations("[MUSIC PLAYING]\nJOHN: (sighs) Hello  there!", SubtitleFormat.SRT) == "Hello there!"
+    assert strip_sdh_annotations("{\\i1}MAN 1: [coughs] Run!{\\i0}", SubtitleFormat.ASS) == "{\\i1}Run!{\\i0}"
+
+
+def test_rebalance_max_lines_3_picks_optimal_balance():
+    """Regression: 3-line DP must not break early on the first zero-overflow split when a more balanced split exists."""
+    text = "xx x xxxxx xxxx xxxx xxx xx xxxxxxxxx xx xxxxxxx"
+    result = rebalance_text(text, SubtitleFormat.SRT, max_line_length=23, max_lines=3)
+    lengths = [len(line) for line in result.splitlines()]
+    assert len(lengths) == 3
+    assert max(lengths) <= 23
+    assert max(lengths) - min(lengths) <= 9
+
+
+def test_ass_vector_drawings_preserved_in_transform_case_and_removed_when_stripping_tags():
+    src = r"{\p1}m 0 0 l 50 10{\p0}hello world"
+    assert transform_case(src, SubtitleFormat.ASS, "upper") == r"{\p1}m 0 0 l 50 10{\p0}HELLO WORLD"
+    assert transform_case(src, SubtitleFormat.ASS, "title") == r"{\p1}m 0 0 l 50 10{\p0}Hello World"
+    assert strip_formatting_tags(src, SubtitleFormat.ASS) == "hello world"
+
+    # Bare \p and \r both terminate drawing mode; \t(...,\p1) does not enter it
+    assert transform_case(r"{\p1}m 0 0{\p}hello", SubtitleFormat.ASS, "upper") == r"{\p1}m 0 0{\p}HELLO"
+    assert transform_case(r"{\p1}m 0 0{\r}hello", SubtitleFormat.ASS, "upper") == r"{\p1}m 0 0{\r}HELLO"
+    assert strip_formatting_tags(r"hi {\p1}m 0 0 l 10 10{\p}there", SubtitleFormat.ASS) == "hi there"
+    assert strip_formatting_tags(r"hi {\p1}m 0 0 l 10 10{\r}there", SubtitleFormat.ASS) == "hi there"
+    assert strip_formatting_tags(r"{\t(0,500,\p1)}hello", SubtitleFormat.ASS) == "hello"
+
+
+def test_strip_sdh_preserves_multiline_tags_and_cleans_breaks():
+    # ASS override blocks carried forward/backward when lines drop
+    assert strip_sdh_annotations("{\\an8}[MUSIC]\nHello", SubtitleFormat.ASS) == "{\\an8}Hello"
+    assert strip_sdh_annotations(r"{\an8}[MUSIC]\NHello", SubtitleFormat.ASS) == r"{\an8}Hello"
+    assert strip_sdh_annotations("{\\i1}Hello\n[MUSIC]{\\i0}", SubtitleFormat.ASS) == "{\\i1}Hello{\\i0}"
+    assert strip_sdh_annotations("{\\an8}[MUSIC]", SubtitleFormat.ASS) == ""
+
+    # SRT/VTT unclosed tags carried forward & unmatched closing tags carried backward
+    assert strip_sdh_annotations("<i>[MUSIC]\nHello</i>", SubtitleFormat.SRT) == "<i>Hello</i>"
+    assert strip_sdh_annotations("<i>Hello\n[MUSIC]</i>", SubtitleFormat.SRT) == "<i>Hello</i>"
+    assert strip_sdh_annotations("<i>[MUSIC]</i>\nHello", SubtitleFormat.SRT) == "Hello"
+    assert strip_sdh_annotations("<i>[MUSIC]<br/>Hello</i>", SubtitleFormat.SRT) == "<i>Hello</i>"
+    assert strip_sdh_annotations("<i>Hello<br/>[MUSIC]</i>", SubtitleFormat.SRT) == "<i>Hello</i>"
+    assert strip_sdh_annotations("<c.red>[MUSIC]\nHello</c>", SubtitleFormat.VTT) == "<c.red>Hello</c>"
+
+    # Speaker after <br> and orphaned \N / <br> at boundaries and middle
+    assert strip_sdh_annotations("Hello<br>JOHN: Hi", SubtitleFormat.SRT) == "Hello<br>Hi"
+    assert strip_sdh_annotations(r"[MUSIC]\NHello", SubtitleFormat.ASS) == "Hello"
+    assert strip_sdh_annotations(r"Hello\N[MUSIC]", SubtitleFormat.ASS) == "Hello"
+    assert strip_sdh_annotations(r"Hello\N[MUSIC]\NWorld", SubtitleFormat.ASS) == r"Hello\NWorld"
+    assert strip_sdh_annotations("[MUSIC]<br>Hello", SubtitleFormat.SRT) == "Hello"
+    assert strip_sdh_annotations("Hello<br>[MUSIC]<br>World", SubtitleFormat.SRT) == "Hello<br>World"
+
+
+def test_rebalance_large_cue_fallback_handles_overlong_first_word():
+    # >64 gaps with an overlong first word and max_lines=3 must still break
+    overlong = "a" * 30
+    words = [overlong] + ["word"] * 70
+    text = " ".join(words)
+    result = rebalance_text(text, SubtitleFormat.SRT, max_line_length=20, max_lines=3)
+    lines = result.splitlines()
+    assert len(lines) == 3
+    assert lines[0] == overlong
+    assert len(lines[1]) <= 20
+    assert result.replace("\n", " ") == text
+
+
+def test_webvtt_class_tags_work_in_split_and_merge():
+    left, right = split_text("<c.red>Hello world</c>", SubtitleFormat.VTT, 13)
+    assert (left, right) == ("<c.red>Hello</c>", "<c.red>world</c>")
+
+    left_v, right_v = split_text("<v.loud Bob>Hello world</v>", SubtitleFormat.VTT, 18)
+    assert (left_v, right_v) == ("<v.loud Bob>Hello</v>", "<v.loud Bob>world</v>")
+
+    merged = merge_texts(
+        ["<c.red>First</c>", "<v.loud Bob>Second</v>"],
+        SubtitleFormat.VTT,
+    )
+    assert merged == "<c.red>First</c>\n<v.loud Bob>Second</v>"
+
+
+def test_transform_case_title_preserves_word_continuity_across_combining_marks():
+    assert transform_case("cafe\u0301s", SubtitleFormat.SRT, "title") == "Cafe\u0301s"
+    assert transform_case("na\u0308ive re\u0301sume\u0301", SubtitleFormat.ASS, "title") == (
+        "Na\u0308ive Re\u0301sume\u0301"
+    )

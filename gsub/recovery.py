@@ -4,6 +4,7 @@ Recovery uses the model rather than subtitle serialization: serialization can
 round ASS timings and omit editor metadata, which must survive a crash.
 """
 
+import codecs
 from dataclasses import dataclass, fields
 import gc
 import hashlib
@@ -30,13 +31,50 @@ def _content_digest(content: str) -> bytes:
     return hasher.digest()
 
 
-def atomic_write_text(path, content: str) -> None:
-    """Replace a local file only after a complete UTF-8 write has succeeded.
+_BOM_BY_ENCODING = {
+    "utf-8-sig": codecs.BOM_UTF8,
+    "utf8-sig": codecs.BOM_UTF8,
+    "utf-16-le": codecs.BOM_UTF16_LE,
+    "utf16-le": codecs.BOM_UTF16_LE,
+    "utf16le": codecs.BOM_UTF16_LE,
+    "utf-16-be": codecs.BOM_UTF16_BE,
+    "utf16-be": codecs.BOM_UTF16_BE,
+    "utf16be": codecs.BOM_UTF16_BE,
+    "utf-32-le": codecs.BOM_UTF32_LE,
+    "utf32-le": codecs.BOM_UTF32_LE,
+    "utf32le": codecs.BOM_UTF32_LE,
+    "utf-32-be": codecs.BOM_UTF32_BE,
+    "utf32-be": codecs.BOM_UTF32_BE,
+    "utf32be": codecs.BOM_UTF32_BE,
+}
+
+
+def encode_subtitle_bytes(content: str, encoding: str = "utf-8") -> bytes:
+    """Encode ``content`` with ``encoding``, ensuring BOMs for UTF-8-SIG/UTF-16/UTF-32."""
+    raw_encoding = (encoding or "utf-8").strip()
+    norm = raw_encoding.lower().replace("_", "-")
+    if norm in ("", "auto", "utf-8", "utf8"):
+        return content.encode("utf-8")
+    if norm in ("utf-8-sig", "utf8-sig"):
+        data = content.encode("utf-8")
+        if not data.startswith(codecs.BOM_UTF8):
+            data = codecs.BOM_UTF8 + data
+        return data
+    data = content.encode(raw_encoding)
+    bom = _BOM_BY_ENCODING.get(norm)
+    if bom is not None and not data.startswith(bom):
+        data = bom + data
+    return data
+
+
+def atomic_write_text(path, content: str, encoding: str = "utf-8") -> None:
+    """Replace a local file only after a complete encoded write has succeeded.
 
     Follow symlinks as ordinary ``open(path, 'w')`` does, preserving the link
     itself. Existing permissions are kept; new files are private by default.
     A failed write/replace leaves the original file and no temporary file.
     """
+    data = encode_subtitle_bytes(content, encoding)
     target = Path(os.path.realpath(os.fspath(path)))
     try:
         mode = stat.S_IMODE(target.stat().st_mode)
@@ -45,10 +83,10 @@ def atomic_write_text(path, content: str) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp",
                                               dir=target.parent)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+        with os.fdopen(descriptor, "wb") as stream:
             if mode is not None:
                 os.fchmod(stream.fileno(), mode)
-            stream.write(content)
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, target)
@@ -92,6 +130,9 @@ def document_to_dict(document: SubtitleDocument) -> dict:
                 "layer": entry.layer,
                 "actor": entry.actor,
                 "effect": entry.effect,
+                "is_comment": entry.is_comment,
+                "cue_settings": entry.cue_settings,
+                "identifier": entry.identifier,
             }
             for entry in document.entries
         ]
@@ -133,6 +174,10 @@ def document_to_dict(document: SubtitleDocument) -> dict:
             "aegisub_project_garbage": dict(document.aegisub_project_garbage),
             "modified": document.modified,
             "file_path": document.file_path,
+            "extra_sections": {
+                k: list(v) for k, v in document.extra_sections.items()
+            },
+            "encoding": document.encoding,
         }
     finally:
         if pause_gc:
@@ -159,9 +204,11 @@ def document_from_dict(value: dict) -> SubtitleDocument:
             for key in ("margin_l", "margin_r", "margin_v", "layer"):
                 if key in raw and type(raw[key]) is not int:
                     raise ValueError("Invalid recovered subtitle metadata")
-            for key in ("actor", "effect"):
+            for key in ("actor", "effect", "cue_settings", "identifier"):
                 if key in raw and not isinstance(raw[key], str):
                     raise ValueError("Invalid recovered subtitle metadata")
+            if "is_comment" in raw and type(raw["is_comment"]) is not bool:
+                raise ValueError("Invalid recovered subtitle metadata")
             if raw.get("style") is not None and not isinstance(raw["style"], str):
                 raise ValueError("Invalid recovered subtitle style")
             # SubtitleEntry strips text in __post_init__; restore it exactly.
@@ -197,6 +244,19 @@ def document_from_dict(value: dict) -> SubtitleDocument:
             if not isinstance(value.get(name, []), list) or any(
                     not isinstance(item, str) for item in value.get(name, [])):
                 raise ValueError("Invalid recovered section layout")
+        if "extra_sections" in value:
+            extra = value["extra_sections"]
+            if not isinstance(extra, dict) or any(
+                not isinstance(k, str) or not isinstance(v, list)
+                or any(not isinstance(line, str) for line in v)
+                for k, v in extra.items()
+            ):
+                raise ValueError("Invalid recovered extra sections")
+            value["extra_sections"] = {k: list(v) for k, v in extra.items()}
+        if "encoding" in value:
+            enc = value["encoding"]
+            if not isinstance(enc, str) or not enc.strip():
+                raise ValueError("Invalid recovered encoding")
         if value.get("file_path") is not None and not isinstance(value["file_path"], str):
             raise ValueError("Invalid recovered file path")
         document = SubtitleDocument(**value)

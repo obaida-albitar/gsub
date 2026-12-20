@@ -7,16 +7,18 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('PangoCairo', '1.0')
 
-from gi.repository import Gtk, Adw, PangoCairo, Gdk, GObject
+from gi.repository import Gtk, Adw, PangoCairo, Gdk, GLib, GObject
 from gsub.commands import (
     TimeShiftCommand,
+    ScaleTimingCommand,
     ReplaceASSHeaderCommand,
     BulkEditStyleCommand,
     BulkUpdateStylePropsCommand,
 )
 from gsub.models import ASSStyle
-from gsub.resources import template_resource_path
+from gsub.resources import N_, get_ngettext, get_translator, template_resource_path
 from gsub.shortcuts import SECTION_ORDER, entries_for_section
+from gsub.timing_operations import fps_scale_factor
 from gsub.utils import merge_font_families, is_font_installed
 from gsub.widgets.style_props_editor import (
     GsubStylePropsEditor,
@@ -33,11 +35,29 @@ from gsub.widgets.style_widgets import (  # noqa: E402
     ChoiceRow,
 )
 import copy
-import gettext
+from typing import Optional
 
-# Same translation domain as the package-level gettext.install(); bound
-# explicitly so this module does not depend on the builtin injection.
-_ = gettext.translation("gsub", fallback=True).gettext
+_ = get_translator()
+ngettext = get_ngettext()
+
+
+_SHIFT_TARGETS: tuple[tuple[str, str], ...] = (
+    ("both", N_("Both (Start & End)")),
+    ("start", N_("Start Only")),
+    ("end", N_("End Only")),
+)
+
+_FPS_PRESETS: tuple[tuple[str, Optional[float]], ...] = (
+    (N_("23.976 fps (NTSC Film)"), 24000.0 / 1001.0),
+    (N_("24.000 fps (Film)"), 24.0),
+    (N_("25.000 fps (PAL)"), 25.0),
+    (N_("29.970 fps (NTSC)"), 30000.0 / 1001.0),
+    (N_("30.000 fps"), 30.0),
+    (N_("50.000 fps"), 50.0),
+    (N_("59.940 fps"), 60000.0 / 1001.0),
+    (N_("60.000 fps"), 60.0),
+    (N_("Custom"), None),
+)
 
 
 @Gtk.Template(resource_path=template_resource_path('time-shift'))
@@ -47,6 +67,7 @@ class TimeShiftDialog(Adw.Dialog):
     __gtype_name__ = 'GsubTimeShiftDialog'
 
     offset_row = Gtk.Template.Child()
+    target_row = Gtk.Template.Child()
     back_box = Gtk.Template.Child()
     forward_box = Gtk.Template.Child()
     scope_all = Gtk.Template.Child()
@@ -61,6 +82,11 @@ class TimeShiftDialog(Adw.Dialog):
 
         self.parent_window = parent_window
         self.document = parent_window.document
+
+        self.target_row.set_model(
+            Gtk.StringList.new([_(label) for _code, label in _SHIFT_TARGETS])
+        )
+        self.target_row.set_selected(0)
 
         # Build the preset buttons (loop-generated with closures).
         for label, value in [("-5s", -5000), ("-1s", -1000), ("-100ms", -100)]:
@@ -80,6 +106,14 @@ class TimeShiftDialog(Adw.Dialog):
         self.scope_all_row.set_activatable_widget(self.scope_all)
         self.scope_selected_row.set_activatable_widget(self.scope_selected)
         self.scope_from_row.set_activatable_widget(self.scope_from)
+
+    @property
+    def target(self) -> str:
+        """Selected timing target: ``'both'``, ``'start'``, or ``'end'``."""
+        idx = int(self.target_row.get_selected())
+        if 0 <= idx < len(_SHIFT_TARGETS):
+            return _SHIFT_TARGETS[idx][0]
+        return "both"
 
     @Gtk.Template.Callback()
     def on_cancel_clicked(self, _button):
@@ -115,7 +149,7 @@ class TimeShiftDialog(Adw.Dialog):
                 return
 
         # Create and execute command
-        cmd = TimeShiftCommand(self.document, offset_ms, positions)
+        cmd = TimeShiftCommand(self.document, offset_ms, positions, target=self.target)
         self.parent_window.command_manager.execute(cmd)
 
         # Update UI - preserve selection
@@ -123,8 +157,272 @@ class TimeShiftDialog(Adw.Dialog):
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
-        self.parent_window._show_toast(f"Time shifted by {offset_ms}ms")
+        self.parent_window._show_toast(_("Time shifted by %dms") % offset_ms)
 
+        self.close()
+
+
+class ScaleTimingDialog(Adw.Dialog):
+    """Dialog for framerate (FPS) conversion and linear timing stretch."""
+
+    __gtype_name__ = "GsubScaleTimingDialog"
+
+    def __init__(self, parent_window):
+        super().__init__()
+        self.parent_window = parent_window
+        self.document = parent_window.document
+        self._syncing_fps = False
+
+        self.set_title(_("Change Framerate / Stretch Time"))
+        self.set_content_width(520)
+        self.set_content_height(600)
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar(show_title=True)
+        cancel_btn = Gtk.Button(label=_("Cancel"))
+        cancel_btn.connect("clicked", lambda _b: self.close())
+        self.apply_button = Gtk.Button(label=_("Apply"))
+        self.apply_button.add_css_class("suggested-action")
+        self.apply_button.connect("clicked", self.on_apply)
+        header.pack_start(cancel_btn)
+        header.pack_end(self.apply_button)
+        toolbar.add_top_bar(header)
+
+        page = Adw.PreferencesPage()
+        toolbar.set_content(page)
+        self.set_child(toolbar)
+
+        mode_group = Adw.PreferencesGroup(
+            title=_("Scaling Method"),
+            description=_("Convert between video framerates or stretch timings by a multiplier"),
+        )
+        self.mode_row = Adw.ComboRow(
+            title=_("Mode"),
+            model=Gtk.StringList.new([_("FPS Conversion"), _("Direct Multiplier")]),
+        )
+        mode_group.add(self.mode_row)
+        page.add(mode_group)
+
+        self.fps_group = Adw.PreferencesGroup(title=_("Framerate Conversion"))
+        preset_labels = [_(label) for label, _val in _FPS_PRESETS]
+        self.source_fps_combo = Adw.ComboRow(
+            title=_("Source FPS Preset"),
+            model=Gtk.StringList.new(preset_labels),
+        )
+        self.source_fps_spin = Adw.SpinRow(
+            title=_("Source FPS"),
+            digits=3,
+            numeric=True,
+            adjustment=Gtk.Adjustment(
+                value=24000.0 / 1001.0,
+                lower=0.001,
+                upper=1000.0,
+                step_increment=0.1,
+                page_increment=1.0,
+            ),
+        )
+        self.target_fps_combo = Adw.ComboRow(
+            title=_("Target FPS Preset"),
+            model=Gtk.StringList.new(preset_labels),
+        )
+        self.target_fps_combo.set_selected(2)  # 25.000 fps default target
+        self.target_fps_spin = Adw.SpinRow(
+            title=_("Target FPS"),
+            digits=3,
+            numeric=True,
+            adjustment=Gtk.Adjustment(
+                value=25.0,
+                lower=0.001,
+                upper=1000.0,
+                step_increment=0.1,
+                page_increment=1.0,
+            ),
+        )
+        for row in (
+            self.source_fps_combo,
+            self.source_fps_spin,
+            self.target_fps_combo,
+            self.target_fps_spin,
+        ):
+            self.fps_group.add(row)
+        page.add(self.fps_group)
+
+        self.multiplier_group = Adw.PreferencesGroup(
+            title=_("Direct Multiplier"),
+            visible=False,
+        )
+        self.multiplier_spin = Adw.SpinRow(
+            title=_("Scale Factor"),
+            digits=6,
+            numeric=True,
+            adjustment=Gtk.Adjustment(
+                value=1.0,
+                lower=0.01,
+                upper=100.0,
+                step_increment=0.001,
+                page_increment=0.05,
+            ),
+        )
+        self.multiplier_spin.set_use_markup(False)
+        self.multiplier_spin.set_subtitle(
+            _("1.0 keeps original speed; >1.0 stretches, <1.0 compresses")
+        )
+        self.multiplier_group.add(self.multiplier_spin)
+        page.add(self.multiplier_group)
+
+        options_group = Adw.PreferencesGroup(
+            title=GLib.markup_escape_text(_("Pivot & Preview"))
+        )
+        self.pivot_spin = Adw.SpinRow(
+            title=_("Pivot Time (ms)"),
+            subtitle=_("Anchor timestamp kept fixed during scaling (usually 0)"),
+            digits=0,
+            numeric=True,
+            adjustment=Gtk.Adjustment(
+                value=0,
+                lower=0,
+                upper=86_400_000,
+                step_increment=100,
+                page_increment=1000,
+            ),
+        )
+        self.factor_preview_row = Adw.ActionRow(
+            title=_("Effective Scale Factor"),
+            subtitle="1.000000×",
+            activatable=False,
+        )
+        self.factor_preview_row.set_use_markup(False)
+        options_group.add(self.pivot_spin)
+        options_group.add(self.factor_preview_row)
+        page.add(options_group)
+
+        scope_group = Adw.PreferencesGroup(title=_("Apply To"))
+        self.scope_all = Gtk.CheckButton(valign=Gtk.Align.CENTER, active=True)
+        self.scope_selected = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+        self.scope_from = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+        self.scope_selected.set_group(self.scope_all)
+        self.scope_from.set_group(self.scope_all)
+
+        for title, check in (
+            (_("All Subtitles"), self.scope_all),
+            (_("Selected Only"), self.scope_selected),
+            (_("From Selected to End"), self.scope_from),
+        ):
+            row = Adw.ActionRow(title=title)
+            row.add_prefix(check)
+            row.set_activatable_widget(check)
+            scope_group.add(row)
+        page.add(scope_group)
+
+        self.mode_row.connect("notify::selected", self._on_mode_changed)
+        self.source_fps_combo.connect(
+            "notify::selected",
+            lambda *_a: self._on_preset_selected(self.source_fps_combo, self.source_fps_spin),
+        )
+        self.target_fps_combo.connect(
+            "notify::selected",
+            lambda *_a: self._on_preset_selected(self.target_fps_combo, self.target_fps_spin),
+        )
+        self.source_fps_spin.connect(
+            "notify::value",
+            lambda *_a: self._on_fps_spin_changed(self.source_fps_combo, self.source_fps_spin),
+        )
+        self.target_fps_spin.connect(
+            "notify::value",
+            lambda *_a: self._on_fps_spin_changed(self.target_fps_combo, self.target_fps_spin),
+        )
+        self.multiplier_spin.connect("notify::value", lambda *_a: self._update_preview())
+        self._update_preview()
+
+    def _on_mode_changed(self, *_args) -> None:
+        is_fps = int(self.mode_row.get_selected()) == 0
+        self.fps_group.set_visible(is_fps)
+        self.multiplier_group.set_visible(not is_fps)
+        self._update_preview()
+
+    def _on_preset_selected(self, combo: Adw.ComboRow, spin: Adw.SpinRow) -> None:
+        if self._syncing_fps:
+            return
+        idx = int(combo.get_selected())
+        if 0 <= idx < len(_FPS_PRESETS):
+            val = _FPS_PRESETS[idx][1]
+            if val is not None:
+                self._syncing_fps = True
+                try:
+                    spin.set_value(val)
+                finally:
+                    self._syncing_fps = False
+        self._update_preview()
+
+    def _on_fps_spin_changed(self, combo: Adw.ComboRow, spin: Adw.SpinRow) -> None:
+        if not self._syncing_fps:
+            val = float(spin.get_value())
+            matched = len(_FPS_PRESETS) - 1
+            for idx, (_label, preset) in enumerate(_FPS_PRESETS):
+                if preset is not None and abs(val - preset) < 0.002:
+                    matched = idx
+                    break
+            self._syncing_fps = True
+            try:
+                combo.set_selected(matched)
+            finally:
+                self._syncing_fps = False
+        self._update_preview()
+
+    def get_factor(self) -> float:
+        """Compute the active time-scale factor."""
+        if int(self.mode_row.get_selected()) == 0:
+            return fps_scale_factor(
+                float(self.source_fps_spin.get_value()),
+                float(self.target_fps_spin.get_value()),
+            )
+        return float(self.multiplier_spin.get_value())
+
+    def _update_preview(self) -> None:
+        try:
+            factor = self.get_factor()
+            self.factor_preview_row.set_subtitle(f"{factor:.6f}×")
+            self.apply_button.set_sensitive(True)
+        except ValueError as exc:
+            self.factor_preview_row.set_subtitle(str(exc))
+            self.apply_button.set_sensitive(False)
+
+    def _resolve_positions(self):
+        if self.scope_selected.get_active():
+            return self.parent_window.subtitle_list.get_selected_positions()
+        if self.scope_from.get_active():
+            selected = self.parent_window.subtitle_list.get_selected_positions()
+            if not selected:
+                return []
+            first_pos = min(selected)
+            return list(range(first_pos, len(self.document.entries)))
+        return None
+
+    def on_apply(self, _button=None) -> None:
+        try:
+            factor = self.get_factor()
+        except ValueError:
+            return
+        positions = self._resolve_positions()
+        if positions is not None and not positions:
+            self.close()
+            return
+        pivot_ms = int(self.pivot_spin.get_value())
+        cmd = ScaleTimingCommand(
+            self.document,
+            factor,
+            pivot_ms=pivot_ms,
+            positions=positions,
+        )
+        if cmd.changed:
+            self.parent_window.command_manager.execute(cmd)
+            self.parent_window.subtitle_list.refresh(preserve_selection=True)
+            self.parent_window._update_title()
+            self.parent_window._document_mutated()
+            self.parent_window._refresh_video_preview()
+            self.parent_window._show_toast(
+                _("Scaled subtitle timings by %.4fx") % factor
+            )
         self.close()
 
 
@@ -184,7 +482,7 @@ class BulkApplyStyleDialog(Adw.Dialog):
 
         positions = self._resolve_positions()
         if not positions:
-            self.parent_window._show_toast("No subtitles selected")
+            self.parent_window._show_toast(_("No subtitles selected"))
             self.close()
             return
 
@@ -198,7 +496,7 @@ class BulkApplyStyleDialog(Adw.Dialog):
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
-        self.parent_window._show_toast(f"Applied style '{style_name}'")
+        self.parent_window._show_toast(_("Applied style '%s'") % style_name)
 
         self.close()
 
@@ -254,7 +552,7 @@ class BatchStylePropsDialog(Adw.Dialog):
         target_styles = self.style_props.get_target_styles()
         props = self.style_props.get_checked_props()
         if not target_styles or not props:
-            self.parent_window._show_toast("Nothing to apply")
+            self.parent_window._show_toast(_("Nothing to apply"))
             return
 
         cmd = BulkUpdateStylePropsCommand(self.document, target_styles, props)
@@ -264,8 +562,9 @@ class BatchStylePropsDialog(Adw.Dialog):
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
+        count = len(target_styles)
         self.parent_window._show_toast(
-            f"Updated {len(target_styles)} style{'s' if len(target_styles) != 1 else ''}"
+            ngettext("Updated %d style", "Updated %d styles", count) % count
         )
 
         self.close()
@@ -278,11 +577,13 @@ class ASSInfoDialog(Adw.Dialog):
     __gtype_name__ = 'GsubASSInfoDialog'
 
     COMMON_KEYS = [
-        ('Title', 'Title'),
-        ('ScriptType', 'Script Type'),
-        ('WrapStyle', 'Wrap Style'),
-        ('ScaledBorderAndShadow', 'Scaled Border And Shadow'),
-        ('YCbCr Matrix', 'YCbCr Matrix'),
+        ('Title', N_('Title')),
+        ('ScriptType', N_('Script Type')),
+        ('PlayResX', N_('PlayResX (Width)')),
+        ('PlayResY', N_('PlayResY (Height)')),
+        ('WrapStyle', N_('Wrap Style')),
+        ('ScaledBorderAndShadow', N_('Scaled Border And Shadow')),
+        ('YCbCr Matrix', N_('YCbCr Matrix')),
     ]
 
     # Template children (static editor rows).
@@ -302,7 +603,7 @@ class ASSInfoDialog(Adw.Dialog):
         self._info_rows = {}
         for key, label in self.COMMON_KEYS:
             row = Adw.EntryRow()
-            row.set_title(label)
+            row.set_title(_(label))
             row.set_text(str(self._metadata.get(key, "")))
             self.info_group.add(row)
             self._info_rows[key] = row
@@ -456,7 +757,7 @@ class ASSInfoDialog(Adw.Dialog):
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
-        self.parent_window._show_toast("Updated ASS metadata")
+        self.parent_window._show_toast(_("Updated ASS metadata"))
 
         self.close()
 
@@ -468,6 +769,7 @@ class ASSStylesDialog(Adw.Dialog):
     __gtype_name__ = 'GsubASSStylesDialog'
 
     # Template children (static editor rows).
+    error_banner = Gtk.Template.Child()
     style_editor_group = Gtk.Template.Child()
     style_combo = Gtk.Template.Child()
     style_name = Gtk.Template.Child()
@@ -509,14 +811,20 @@ class ASSStylesDialog(Adw.Dialog):
 
         # Local editable copies of the styles.
         self._styles = [copy.deepcopy(s) for s in (self.document.styles or [])]
+        had_styles = bool(self._styles)
         if not self._styles:
             self._styles = [ASSStyle()]
 
         self._selected_style_index = 0
         self._updating_style_ui = False
-        # old name -> new name for styles renamed during this edit; applied
-        # on Apply so dialogue entries keep referencing the renamed style.
-        self._renames: dict = {}
+        self._preview_css_provider = None
+        # Track each original style copy's name at dialog open so style_renames
+        # is computed once on Apply without recording keystroke prefixes.
+        self._original_names: dict[int, str] = (
+            {id(s): s.name for s in self._styles} if had_styles else {}
+        )
+        self.connect("closed", self._cleanup_preview_css)
+        self.connect("destroy", self._cleanup_preview_css)
 
         # --- Style selector (dropdown) ---
         self._style_model = Gtk.StringList.new([s.name for s in self._styles])
@@ -601,12 +909,20 @@ class ASSStylesDialog(Adw.Dialog):
         finally:
             self._updating_style_ui = False
 
+    def _show_error(self, message: str) -> None:
+        self.error_banner.set_title(message)
+        self.error_banner.set_revealed(True)
+
+    def _clear_error(self) -> None:
+        self.error_banner.set_revealed(False)
+
     def _on_style_selected(self, _row, _pspec) -> None:
         if self._updating_style_ui:
             return
         idx = int(self.style_combo.get_selected())
         if 0 <= idx < len(self._styles):
             self._selected_style_index = idx
+            self._clear_error()
             self._load_style_into_editor()
 
     # --- Editor loading / field changes -----------------------------------
@@ -659,8 +975,8 @@ class ASSStylesDialog(Adw.Dialog):
         else:
             self.font_warning.set_visible(True)
             self.font_warning.set_text(
-                f"Font “{fontname}” is not installed on this system — the "
-                f"preview may differ and it will be kept as-is in the file."
+                _("Font “%s” is not installed on this system — the "
+                  "preview may differ and it will be kept as-is in the file.") % fontname
             )
 
     def _on_style_field_changed(self, *args):
@@ -700,23 +1016,31 @@ class ASSStylesDialog(Adw.Dialog):
 
         # Keep the dropdown label in sync when the name changes.
         if new_name != prev_name:
-            self._style_model.splice(self._selected_style_index, 1, [new_name])
-            self._record_rename(prev_name, new_name)
+            self._updating_style_ui = True
+            try:
+                self._style_model.splice(self._selected_style_index, 1, [new_name])
+            finally:
+                self._updating_style_ui = False
 
+        self._clear_error()
         self._update_font_warning(style.fontname)
         self._update_preview()
 
-    def _record_rename(self, old_name: str, new_name: str) -> None:
-        """Track a style rename, resolving chains (a→b then b→c to a→c)."""
-        for prev_old, prev_new in list(self._renames.items()):
-            if prev_new == old_name:
-                self._renames[prev_old] = new_name
-        self._renames[old_name] = new_name
+    def _compute_style_renames(self) -> dict[str, str]:
+        """Compute original-to-final style renames once on Apply."""
+        renames: dict[str, str] = {}
+        for style in self._styles:
+            orig_name = self._original_names.get(id(style))
+            final_name = (style.name or "").strip()
+            if orig_name is not None and final_name and final_name != orig_name:
+                renames[orig_name] = final_name
+        return renames
 
     # --- Add / remove ------------------------------------------------------
 
     @Gtk.Template.Callback()
     def on_add_style(self, _button):
+        self._clear_error()
         existing = {s.name for s in self._styles}
         n = len(self._styles) + 1
         name = f"Style{n}"
@@ -730,10 +1054,29 @@ class ASSStylesDialog(Adw.Dialog):
         self._load_style_into_editor()
 
     @Gtk.Template.Callback()
+    def on_duplicate_style(self, _button):
+        self._clear_error()
+        orig = self._styles[self._selected_style_index]
+        existing = {s.name for s in self._styles}
+        base = f"{orig.name} Copy"
+        name = base
+        suffix = 2
+        while name in existing:
+            name = f"{base} {suffix}"
+            suffix += 1
+        dup = copy.deepcopy(orig)
+        dup.name = name
+        self._styles.append(dup)
+        self._style_model.splice(self._style_model.get_n_items(), 0, [dup.name])
+        self._set_selected_style_index(len(self._styles) - 1)
+        self._load_style_into_editor()
+
+    @Gtk.Template.Callback()
     def on_remove_style(self, _button):
         if len(self._styles) <= 1:
-            self.parent_window._show_toast("At least one style is required")
+            self._show_error(_("At least one style is required"))
             return
+        self._clear_error()
         self._confirm_remove_style()
 
     def _fallback_style_name(self) -> str:
@@ -766,7 +1109,8 @@ class ASSStylesDialog(Adw.Dialog):
         if len(self._styles) <= 1:
             return
         idx = self._selected_style_index
-        self._styles.pop(idx)
+        removed = self._styles.pop(idx)
+        self._original_names.pop(id(removed), None)
         self._style_model.splice(idx, 1, [])
         self._set_selected_style_index(max(0, idx - 1))
         self._load_style_into_editor()
@@ -800,16 +1144,27 @@ class ASSStylesDialog(Adw.Dialog):
 
     # --- Preview -----------------------------------------------------------
 
+    def _cleanup_preview_css(self, *_args) -> None:
+        """Remove the display-level preview CSS provider when the dialog closes."""
+        provider = getattr(self, "_preview_css_provider", None)
+        if provider is not None:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                Gtk.StyleContext.remove_provider_for_display(display, provider)
+            self._preview_css_provider = None
+
     def _update_preview(self) -> None:
         if not hasattr(self, 'preview_label'):
             return
-        if not hasattr(self, '_preview_css_provider'):
+        if getattr(self, '_preview_css_provider', None) is None:
             self._preview_css_provider = Gtk.CssProvider()
-            Gtk.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(),
-                self._preview_css_provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-            )
+            display = Gdk.Display.get_default()
+            if display is not None:
+                Gtk.StyleContext.add_provider_for_display(
+                    display,
+                    self._preview_css_provider,
+                    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+                )
         try:
             style = self._styles[self._selected_style_index]
         except IndexError:
@@ -826,19 +1181,21 @@ class ASSStylesDialog(Adw.Dialog):
         for s in self._styles:
             name = (s.name or "").strip()
             if not name:
-                self.parent_window._show_toast("Style names must not be empty")
+                self._show_error(_("Style names must not be empty"))
                 return
             if "," in name:
-                self.parent_window._show_toast(
-                    f"Style name “{name}” must not contain commas")
+                self._show_error(
+                    _("Style name “%s” must not contain commas") % name)
                 return
             names.append(name)
         if len(set(names)) != len(names):
-            self.parent_window._show_toast("Style names must be unique")
+            self._show_error(_("Style names must be unique"))
             return
+        self._clear_error()
 
         # Sanitize every edited style defensively before applying.
         sanitized = [ASSStyle.from_fields(s.to_fields()) for s in self._styles]
+        style_renames = self._compute_style_renames()
 
         cmd = ReplaceASSHeaderCommand(
             self.document,
@@ -846,7 +1203,7 @@ class ASSStylesDialog(Adw.Dialog):
             aegisub_project_garbage=getattr(self.document, 'aegisub_project_garbage', {}),
             styles=sanitized,
             fallback_style='Default',
-            style_renames=self._renames,
+            style_renames=style_renames,
         )
         self.parent_window.command_manager.execute(cmd)
 
@@ -855,10 +1212,12 @@ class ASSStylesDialog(Adw.Dialog):
         self.parent_window.editor_panel.set_document_context(self.document.format, style_names)
 
         self.parent_window.subtitle_list.refresh(preserve_selection=True)
+        if hasattr(self.parent_window, "_update_editor_after_change"):
+            self.parent_window._update_editor_after_change()
         self.parent_window._update_title()
         self.parent_window._document_mutated()
         self.parent_window._refresh_video_preview()
-        self.parent_window._show_toast("Updated ASS styles")
+        self.parent_window._show_toast(_("Updated ASS styles"))
 
         self.close()
 
@@ -900,27 +1259,37 @@ class TrackSelectionDialog(Adw.Dialog):
         self.selected_subtitle = current_subtitle
 
         self.audio_group.set_description(
-            f"Select an audio track ({len(audio_tracks)} available)"
+            _("Select an audio track (%d available)") % len(audio_tracks)
         )
         self.subtitle_group.set_description(
-            f"Select a subtitle track ({len(subtitle_tracks)} available)"
+            _("Select a subtitle track (%d available)") % len(subtitle_tracks)
         )
 
+        # "None / Mute" option for audio
+        none_audio_row = Adw.ActionRow()
+        none_audio_row.set_title(_("None / Mute"))
+        none_audio_row.set_subtitle(_("Disable audio playback"))
+        none_audio_check = Gtk.CheckButton()
+        none_audio_check.set_active(current_audio == -1)
+        none_audio_check.connect("toggled", self._on_audio_track_selected, -1)
+        none_audio_row.add_prefix(none_audio_check)
+        none_audio_row.set_activatable_widget(none_audio_check)
+        self.audio_group.add(none_audio_row)
+
         # Create radio buttons for audio tracks
-        self.audio_check_group = []
+        self.audio_check_group = [none_audio_check]
         for i, track in enumerate(audio_tracks):
             row = Adw.ActionRow()
+            row.set_use_markup(False)
 
             # Track dictionaries are produced by libmpv track discovery
             # (see VideoPlayerWidget.get_available_tracks).
             track_index = track.get('index', 0)
-            track_title = track.get('title') or f"Track {track_index + 1}"
+            track_title = track.get('title') or (_("Track %d") % track_index)
             track_language = track.get('language')
             track_codec = track.get('codec')
 
-            # Escape ampersands in title to prevent markup parsing errors
-            title = track_title.replace('&', '&amp;')
-            row.set_title(title)
+            row.set_title(track_title)
 
             # Build subtitle with language and codec info
             subtitle_parts = []
@@ -935,10 +1304,7 @@ class TrackSelectionDialog(Adw.Dialog):
             check = Gtk.CheckButton()
             check.set_active(track_index == current_audio)
             check.connect("toggled", self._on_audio_track_selected, track_index)
-
-            # Group radio buttons
-            if self.audio_check_group:
-                check.set_group(self.audio_check_group[0])
+            check.set_group(none_audio_check)
             self.audio_check_group.append(check)
 
             row.add_prefix(check)
@@ -947,8 +1313,8 @@ class TrackSelectionDialog(Adw.Dialog):
 
         # "None" option for subtitles
         none_row = Adw.ActionRow()
-        none_row.set_title("None")
-        none_row.set_subtitle("No embedded subtitles")
+        none_row.set_title(_("None"))
+        none_row.set_subtitle(_("No embedded subtitles"))
         none_check = Gtk.CheckButton()
         none_check.set_active(current_subtitle == -1)
         none_check.connect("toggled", self._on_subtitle_track_selected, -1)
@@ -961,17 +1327,16 @@ class TrackSelectionDialog(Adw.Dialog):
         # Create radio buttons for subtitle tracks
         for i, track in enumerate(subtitle_tracks):
             row = Adw.ActionRow()
+            row.set_use_markup(False)
 
             # Track dictionaries are produced by libmpv track discovery
             # (see VideoPlayerWidget.get_available_tracks).
             track_index = track.get('index', 0)
-            track_title = track.get('title') or f"Track {track_index + 1}"
+            track_title = track.get('title') or (_("Track %d") % track_index)
             track_language = track.get('language')
             track_codec = track.get('codec')
 
-            # Escape ampersands in title to prevent markup parsing errors
-            title = track_title.replace('&', '&amp;')
-            row.set_title(title)
+            row.set_title(track_title)
 
             # Build subtitle with language and codec info
             subtitle_parts = []
@@ -999,15 +1364,29 @@ class TrackSelectionDialog(Adw.Dialog):
 
     def _update_extract_row(self):
         """Show the extract switch only when embedded subtitle tracks exist,
-        and enable it only while a concrete track (not "None") is selected."""
+        and enable it only while a concrete extractable track is selected."""
         has_subs = bool(self.subtitle_tracks)
         self.extract_group.set_visible(has_subs)
         self.extract_row.set_visible(has_subs)
-        self.extract_row.set_sensitive(self.selected_subtitle >= 0)
-        if self.selected_subtitle < 0:
-            # Extraction is meaningless without a concrete track; keep the
+        selected_track = next(
+            (t for t in self.subtitle_tracks if t.get("index", 0) == self.selected_subtitle),
+            None,
+        )
+        extractable = bool(selected_track.get("extractable", True)) if selected_track is not None else False
+        can_extract = self.selected_subtitle >= 0 and extractable
+        self.extract_row.set_sensitive(can_extract)
+        if not can_extract:
+            # Extraction is meaningless without an extractable track; keep the
             # switch OFF so the reported state stays consistent.
             self.extract_row.set_active(False)
+        if self.selected_subtitle >= 0 and not extractable:
+            self.extract_row.set_subtitle(
+                _("Bitmap or unsupported subtitle tracks cannot be extracted as text")
+            )
+        else:
+            self.extract_row.set_subtitle(
+                _("Extracts the chosen subtitle track into the editor")
+            )
 
     def get_extract_selected(self) -> bool:
         """Whether the user asked to load the selected subtitle track for

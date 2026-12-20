@@ -13,16 +13,17 @@ from dataclasses import dataclass
 from typing import Optional, List, Iterable, Dict, Tuple
 
 from gsub.parsers.ass_tags import (
+    BLOCK_PATTERN,
     extract_override_tags,
     parse_override_block,
+    parse_tag_segment,
     has_unbalanced_braces,
-    get_positioning,
     RENDERER_DEPENDENT_TAGS,
-    _TAG_PATTERN,
     _advance_paren_depth,
 )
+from gsub.text_operations import SRT_BREAK_RE, SRT_CONTAINER_TAGS
 from gsub.utils import parse_ass_color, is_valid_ass_color, format_ass_color
-from gsub.models import SubtitleDocument, ASSStyle
+from gsub.models import SubtitleDocument, SubtitleFormat, ASSStyle
 
 
 SCALE_MIN_WARN = 10.0
@@ -72,9 +73,45 @@ EMOJI_RE = re.compile(
 
 # Both tag spellings are legal ASS: parenthesized ``\blur(20)`` and bare
 # ``\blur20``. The validator flags both, so the fix helpers must handle both.
-_NUM = r"-?[0-9]+(?:\.[0-9]+)?"
-_BLUR_RE = re.compile(rf"\\blur(?:\(\s*({_NUM})\s*\)|({_NUM}))")
-_FSP_RE = re.compile(rf"\\fsp(?:\([^)]*\)|{_NUM})")
+_NUM = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+_BLUR_RE = re.compile(rf"\\blur(?:\(\s*({_NUM})\s*\)|({_NUM}))", re.IGNORECASE)
+_FSP_RE = re.compile(rf"\\fsp(?:\([^)]*\)|{_NUM})", re.IGNORECASE)
+
+
+def _is_nonzero_fsp(arg: Optional[str]) -> bool:
+    """Return True if an ``\\fsp`` argument represents a non-zero spacing value."""
+    if arg is None:
+        return False
+    s = arg.strip()
+    if not s or s == "0":
+        return False
+    try:
+        return float(s) != 0.0
+    except ValueError:
+        return True
+
+
+def _parse_ssa_decimal_color(value: str) -> Optional[Tuple[int, int, int, int]]:
+    """Parse an SSA v4 decimal integer color (e.g. '16777215') as (r, g, b, a)."""
+    if not value:
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    if s[0] in ("+", "-"):
+        if len(s) == 1 or not s[1:].isdigit():
+            return None
+    elif not s.isdigit():
+        return None
+    num = int(s)
+    if num < -2147483648 or num > 0xFFFFFFFF:
+        return None
+    u = num & 0xFFFFFFFF
+    aa = (u >> 24) & 0xFF
+    bb = (u >> 16) & 0xFF
+    gg = (u >> 8) & 0xFF
+    rr = u & 0xFF
+    return (rr, gg, bb, aa)
 
 
 def fix_color(fix: dict, style: ASSStyle) -> str:
@@ -86,7 +123,8 @@ def fix_color(fix: dict, style: ASSStyle) -> str:
     """
     field = fix["field"]
     if fix.get("alpha") is not None:
-        parsed = parse_ass_color(getattr(style, field))
+        raw_val = getattr(style, field)
+        parsed = parse_ass_color(raw_val) or _parse_ssa_decimal_color(raw_val)
         if parsed is None:
             return DEFAULT_COLORS.get(field, "&H00FFFFFF")
         r, g, b, _ = parsed
@@ -95,10 +133,11 @@ def fix_color(fix: dict, style: ASSStyle) -> str:
 
 
 def clamp_blur(text: str, max_blur: float = BLUR_MAX_WARN) -> str:
-    """Clamp every ``\\blur`` value in ``text`` down to ``max_blur``.
+    """Clamp every ``\\blur`` value inside ``{...}`` override blocks to ``max_blur``.
 
     Handles both the ``\\blur(N)`` and bare ``\\blurN`` spellings; clamped
-    values are always rewritten in the canonical ``\\blur(N)`` form.
+    values are always rewritten in the canonical ``\\blur(N)`` form. Text
+    outside ``{...}`` blocks is never modified.
     """
     def _repl(m: "re.Match") -> str:
         val = float(m.group(1) if m.group(1) is not None else m.group(2))
@@ -106,12 +145,16 @@ def clamp_blur(text: str, max_blur: float = BLUR_MAX_WARN) -> str:
             return f"\\blur({max_blur:g})"
         return m.group(0)
 
-    return _BLUR_RE.sub(_repl, text)
+    if "{" not in text:
+        return text
+    return BLOCK_PATTERN.sub(lambda bm: "{" + _BLUR_RE.sub(_repl, bm.group(1)) + "}", text)
 
 
 def strip_fsp(text: str) -> str:
-    """Remove ``\\fsp`` overrides (both ``\\fsp(N)`` and ``\\fspN``) from ``text``."""
-    return _FSP_RE.sub("", text)
+    """Remove ``\\fsp`` overrides inside ``{...}`` override blocks."""
+    if "{" not in text:
+        return text
+    return BLOCK_PATTERN.sub(lambda bm: "{" + _FSP_RE.sub("", bm.group(1)) + "}", text)
 
 
 class CompatSeverity(str, Enum):
@@ -130,12 +173,18 @@ class CompatIssue:
     # When set, the issue has a deterministic automatic fix; `fix` is a small
     # dict describing it (see the helpers below) and the UI shows a Fix button.
     fix: Optional[dict] = None
+    # 1-based entry index when the issue belongs to a dialogue/subtitle entry.
+    entry_index: Optional[int] = None
 
 
 _VALIDATOR_TAG_NAMES = RENDERER_DEPENDENT_TAGS | frozenset({
-    "fsp", "pos", "move", "an", "a", "b", "blur",
+    "fsp", "pos", "move", "an", "a", "b", "blur", "clip", "c", "1c", "2c", "3c", "4c",
 })
 _VALIDATOR_FIRST_UPPER = frozenset(n[0].upper() for n in _VALIDATOR_TAG_NAMES)
+_COORD_TAG_NAMES = frozenset({"pos", "move", "clip", "iclip", "org"})
+_INLINE_COLOR_TAG_NAMES = frozenset({"c", "1c", "2c", "3c", "4c"})
+_STRAY_ASS_BLOCK_RE = re.compile(r"\{[^{}]*\\[^{}]*\}")
+_SRT_TAG_TOKEN_RE = re.compile(r"</?([A-Za-z][\w.:-]*)(?:\s[^<>]*)?/?>")
 
 # Per-document entry validation cache keyed by id(doc) -> (weakref, entry_cache).
 # SubtitleDocument is an unhashable dataclass, so weakref + finalize is used
@@ -207,46 +256,80 @@ def _apply_fallback_tags(
     state: list,
     res_w: Optional[int],
     res_h: Optional[int],
+    *,
+    inside_t: bool = False,
+    block_index: Optional[int] = None,
 ) -> None:
     """Fold parsed OverrideTag items into mutable validator accumulator ``state``.
 
-    Used only on rare fallback paths (unbalanced/nested braces, newlines in
-    blocks, uppercase/mixed-case tag spellings, unclosed parentheses) so the
-    common hot path avoids allocating OverrideTag objects.
-
     ``state`` layout:
     [first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-     b_has_1, b_has_0, excessive_blurs, renderer_set, pos_resolved, pos_oob_xy]
+     contradictory_bold, excessive_blurs, renderer_set, pos_resolved, pos_oob_xy,
+     uses_coords, invalid_inline_colors, bold_by_block]
     """
     renderer_tags = RENDERER_DEPENDENT_TAGS
     validator_names = _VALIDATOR_TAG_NAMES
+    coord_tags = _COORD_TAG_NAMES
+    color_tags = _INLINE_COLOR_TAG_NAMES
     for tag in tags:
         name = tag.name
+        if name in coord_tags:
+            state[10] = True
         if name not in validator_names:
             continue
-        if name in renderer_tags:
-            rset = state[8]
+        if name == "t":
+            rset = state[7]
             if rset is None:
-                state[8] = {name}
+                state[7] = {"t"}
+            else:
+                rset.add("t")
+            children = tag.children
+            if children is None and tag.args:
+                raw_seg = tag.raw[1:] if tag.raw.startswith("\\") else tag.raw
+                parsed_t = parse_tag_segment(raw_seg, tag.block_index, recursive=True)
+                children = parsed_t.children if parsed_t is not None else None
+            if children:
+                _apply_fallback_tags(
+                    children, state, res_w, res_h,
+                    inside_t=True, block_index=block_index,
+                )
+            continue
+        if name in renderer_tags:
+            rset = state[7]
+            if rset is None:
+                state[7] = {name}
             else:
                 rset.add(name)
-        elif name == "pos":
-            state[1] = True
-            if not state[9] and len(tag.args) >= 2:
+            continue
+        if name in color_tags:
+            if tag.args:
+                arg0 = tag.args[0].strip()
+                if arg0 and not is_valid_ass_color(arg0):
+                    colors = state[11]
+                    if colors is None:
+                        state[11] = [(name, arg0)]
+                    else:
+                        colors.append((name, arg0))
+            continue
+        if name == "pos":
+            if not inside_t:
+                state[1] = True
+            if not state[8] and len(tag.args) >= 2:
                 try:
                     x = float(tag.args[0])
                     y = float(tag.args[1])
                 except ValueError:
                     continue
-                state[9] = True
+                state[8] = True
                 if x < 0 or y < 0 or x > res_w or y > res_h:
-                    state[10] = (x, y)
+                    state[9] = (x, y)
         elif name == "move":
-            state[2] = True
-            if not state[9] and len(tag.args) >= 4:
+            if not inside_t:
+                state[2] = True
+            if not state[8] and len(tag.args) >= 4:
                 try:
-                    float(tag.args[0])
-                    float(tag.args[1])
+                    x1 = float(tag.args[0])
+                    y1 = float(tag.args[1])
                     x2 = float(tag.args[2])
                     y2 = float(tag.args[3])
                     if len(tag.args) >= 5:
@@ -255,32 +338,25 @@ def _apply_fallback_tags(
                         float(tag.args[5])
                 except ValueError:
                     continue
-                state[9] = True
-                if x2 < 0 or y2 < 0 or x2 > res_w or y2 > res_h:
-                    state[10] = (x2, y2)
+                state[8] = True
+                if x1 < 0 or y1 < 0 or x1 > res_w or y1 > res_h:
+                    state[9] = (x1, y1)
+                elif x2 < 0 or y2 < 0 or x2 > res_w or y2 > res_h:
+                    state[9] = (x2, y2)
         elif name == "an":
-            state[3] += 1
-            if not state[9] and tag.args:
-                try:
-                    int(tag.args[0])
-                except ValueError:
-                    continue
-                state[9] = True
+            if not inside_t:
+                state[3] += 1
         elif name == "a":
-            state[4] += 1
-            if not state[9] and tag.args:
-                try:
-                    int(tag.args[0])
-                except ValueError:
-                    continue
-                state[9] = True
+            if not inside_t:
+                state[4] += 1
         elif name == "b":
-            if tag.args:
-                arg0 = tag.args[0]
-                if arg0 == "1":
+            if not inside_t and tag.args and tag.args[0].strip():
+                b_idx = tag.block_index if block_index is None else block_index
+                b_counts = state[12]
+                cnt = b_counts.get(b_idx, 0) + 1
+                b_counts[b_idx] = cnt
+                if cnt > 1:
                     state[5] = True
-                elif arg0 == "0":
-                    state[6] = True
         elif name == "blur":
             if tag.args:
                 try:
@@ -288,13 +364,13 @@ def _apply_fallback_tags(
                 except ValueError:
                     continue
                 if arg > BLUR_MAX_WARN:
-                    blurs = state[7]
+                    blurs = state[6]
                     if blurs is None:
-                        state[7] = [arg]
+                        state[6] = [arg]
                     else:
                         blurs.append(arg)
         elif name == "fsp":
-            if state[0] is None and tag.args and tag.args[0] != "0":
+            if state[0] is None and tag.args and _is_nonzero_fsp(tag.args[0]):
                 state[0] = tag.args[0]
 
 
@@ -305,21 +381,31 @@ def _validate_entry(
     spacing_str: str,
     res_w: Optional[int],
     res_h: Optional[int],
-) -> Tuple[Tuple[CompatIssue, ...], Optional[CompatIssue], Tuple[CompatIssue, ...], Optional[CompatIssue]]:
-    """Run all 4 per-entry compatibility checks in a single pass."""
+    style_defined: bool = True,
+    inverted_timing: bool = False,
+) -> Tuple[
+    Tuple[CompatIssue, ...],
+    Optional[CompatIssue],
+    Tuple[CompatIssue, ...],
+    Optional[CompatIssue],
+    bool,
+]:
+    """Run all per-entry ASS compatibility checks in a single pass."""
 
     first_nonzero_fsp: Optional[str] = None
     has_pos = False
     has_move = False
     an_count = 0
     a_count = 0
-    b_has_1 = False
-    b_has_0 = False
+    contradictory_bold = False
     has_t = False
     excessive_blurs: Optional[List[float]] = None
     renderer_set: Optional[set] = None
-    pos_resolved = res_w is None
+    valid_res = res_w is not None and res_h is not None and res_w > 0 and res_h > 0
+    pos_resolved = not valid_res
     pos_oob_xy: Optional[Tuple[float, float]] = None
+    uses_coords = False
+    invalid_inline_colors: Optional[List[Tuple[str, str]]] = None
 
     # 1. Single-pass brace-balance check + block extraction.
     find = text.find
@@ -369,41 +455,52 @@ def _validate_entry(
                 unbalanced = False
                 blocks = block_list
 
-    # 2. Extract only validator-relevant tag facts in a single pass.
+    # 2. Extract validator-relevant tag facts in a single pass.
     if use_fallback_extract:
+        bold_by_block: Dict[int, int] = {}
         state = [
             first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-            b_has_1, b_has_0, excessive_blurs, renderer_set,
-            pos_resolved, pos_oob_xy,
+            contradictory_bold, excessive_blurs, renderer_set,
+            pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+            bold_by_block,
         ]
-        _apply_fallback_tags(extract_override_tags(text), state, res_w, res_h)
+        _apply_fallback_tags(
+            extract_override_tags(text, recursive=False), state, res_w, res_h
+        )
         (
             first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-            b_has_1, b_has_0, excessive_blurs, renderer_set,
-            pos_resolved, pos_oob_xy,
+            contradictory_bold, excessive_blurs, renderer_set,
+            pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+            _bold_by_block,
         ) = state
     elif blocks is not None:
         first_upper = _VALIDATOR_FIRST_UPPER
         validator_names = _VALIDATOR_TAG_NAMES
-        tag_pattern_match = _TAG_PATTERN.match
         advance_depth = _advance_paren_depth
         first_arg_fn = _first_arg
         all_args_fn = _all_args
+        bold_by_block = {}
 
-        for body in blocks:
+        for block_idx, body in enumerate(blocks):
             if "\\" not in body:
                 continue
             if "\n" in body:
                 state = [
                     first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-                    b_has_1, b_has_0, excessive_blurs, renderer_set,
-                    pos_resolved, pos_oob_xy,
+                    contradictory_bold, excessive_blurs, renderer_set,
+                    pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+                    bold_by_block,
                 ]
-                _apply_fallback_tags(parse_override_block(body), state, res_w, res_h)
+                _apply_fallback_tags(
+                    parse_override_block(body, recursive=True),
+                    state, res_w, res_h,
+                    block_index=block_idx,
+                )
                 (
                     first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-                    b_has_1, b_has_0, excessive_blurs, renderer_set,
-                    pos_resolved, pos_oob_xy,
+                    contradictory_bold, excessive_blurs, renderer_set,
+                    pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+                    bold_by_block,
                 ) = state
                 continue
 
@@ -444,18 +541,18 @@ def _validate_entry(
                                 continue
                         else:
                             # Multi-part paren segment (almost always \t(...)).
-                            # For tags whose args are never inspected, record
-                            # them immediately and skip re-joining the parts.
                             p0 = part[0]
                             if p0 == "t":
                                 has_t = True
+                                merge_start = i
                             elif p0 == "i" and part.startswith("iclip"):
+                                uses_coords = True
                                 if renderer_set is None:
                                     renderer_set = {"iclip"}
                                 else:
                                     renderer_set.add("iclip")
                             elif p0 == "c" and part.startswith("clip"):
-                                pass
+                                uses_coords = True
                             else:
                                 merge_start = i
                             i += 1
@@ -482,12 +579,31 @@ def _validate_entry(
 
                 # Inline classification of a single top-level tag segment `seg`.
                 c0 = seg[0]
-                if c0 == "t":
+                if c0 == "t" and (len(seg) == 1 or seg[1] == "("):
                     has_t = True
+                    t_tag = parse_tag_segment(seg, block_idx, recursive=True)
+                    if t_tag is not None and t_tag.children:
+                        state = [
+                            first_nonzero_fsp, has_pos, has_move, an_count, a_count,
+                            contradictory_bold, excessive_blurs, renderer_set,
+                            pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+                            bold_by_block,
+                        ]
+                        _apply_fallback_tags(
+                            t_tag.children, state, res_w, res_h,
+                            inside_t=True, block_index=block_idx,
+                        )
+                        (
+                            first_nonzero_fsp, has_pos, has_move, an_count, a_count,
+                            contradictory_bold, excessive_blurs, renderer_set,
+                            pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+                            bold_by_block,
+                        ) = state
                     continue
                 if c0 == "p":
                     if seg.startswith("pos"):
                         has_pos = True
+                        uses_coords = True
                         if not pos_resolved:
                             args = all_args_fn(seg[3:])
                             if len(args) >= 2:
@@ -510,6 +626,25 @@ def _validate_entry(
                         else:
                             renderer_set.add("p")
                     continue
+                if c0 == "c":
+                    if seg.startswith("clip") or seg[:4].lower() == "clip":
+                        uses_coords = True
+                    else:
+                        arg0 = first_arg_fn(seg[1:])
+                        if arg0 is not None and arg0.strip() and not is_valid_ass_color(arg0):
+                            if invalid_inline_colors is None:
+                                invalid_inline_colors = [("c", arg0.strip())]
+                            else:
+                                invalid_inline_colors.append(("c", arg0.strip()))
+                    continue
+                if c0 in ("1", "2", "3", "4") and len(seg) >= 2 and seg[1] in ("c", "C"):
+                    arg0 = first_arg_fn(seg[2:])
+                    if arg0 is not None and arg0.strip() and not is_valid_ass_color(arg0):
+                        if invalid_inline_colors is None:
+                            invalid_inline_colors = [(seg[:2].lower(), arg0.strip())]
+                        else:
+                            invalid_inline_colors.append((seg[:2].lower(), arg0.strip()))
+                    continue
                 if c0 == "f":
                     c1 = seg[1:2]
                     if c1 == "n" or c1 == "e":
@@ -528,7 +663,7 @@ def _validate_entry(
                         elif seg.startswith("fsp"):
                             if first_nonzero_fsp is None:
                                 arg0 = first_arg_fn(seg[3:])
-                                if arg0 is not None and arg0 != "0":
+                                if _is_nonzero_fsp(arg0):
                                     first_nonzero_fsp = arg0
                         continue
                     if c1 == "r":
@@ -552,26 +687,10 @@ def _validate_entry(
                 elif c0 == "a":
                     if seg.startswith("an"):
                         an_count += 1
-                        if not pos_resolved:
-                            arg0 = first_arg_fn(seg[2:])
-                            if arg0 is not None:
-                                try:
-                                    int(arg0)
-                                except ValueError:
-                                    continue
-                                pos_resolved = True
                     elif seg.startswith("alpha"):
                         pass
                     else:
                         a_count += 1
-                        if not pos_resolved:
-                            arg0 = first_arg_fn(seg[1:])
-                            if arg0 is not None:
-                                try:
-                                    int(arg0)
-                                except ValueError:
-                                    continue
-                                pos_resolved = True
                     continue
                 elif c0 == "b":
                     if seg.startswith("blur"):
@@ -589,15 +708,16 @@ def _validate_entry(
                     elif seg.startswith("bord") or seg.startswith("be"):
                         pass
                     else:
-                        if not (b_has_1 and b_has_0):
-                            arg0 = first_arg_fn(seg[1:])
-                            if arg0 == "1":
-                                b_has_1 = True
-                            elif arg0 == "0":
-                                b_has_0 = True
+                        arg0 = first_arg_fn(seg[1:])
+                        if arg0 is not None and arg0.strip():
+                            cnt = bold_by_block.get(block_idx, 0) + 1
+                            bold_by_block[block_idx] = cnt
+                            if cnt > 1:
+                                contradictory_bold = True
                     continue
                 elif c0 == "i":
                     if seg.startswith("iclip"):
+                        uses_coords = True
                         if renderer_set is None:
                             renderer_set = {"iclip"}
                         else:
@@ -606,12 +726,13 @@ def _validate_entry(
                 elif c0 == "m":
                     if seg.startswith("move"):
                         has_move = True
+                        uses_coords = True
                         if not pos_resolved:
                             args = all_args_fn(seg[4:])
                             if len(args) >= 4:
                                 try:
-                                    float(args[0])
-                                    float(args[1])
+                                    x1 = float(args[0])
+                                    y1 = float(args[1])
                                     x2 = float(args[2])
                                     y2 = float(args[3])
                                     if len(args) >= 5:
@@ -621,13 +742,16 @@ def _validate_entry(
                                 except ValueError:
                                     continue
                                 pos_resolved = True
-                                if x2 < 0 or y2 < 0 or x2 > res_w or y2 > res_h:
+                                if x1 < 0 or y1 < 0 or x1 > res_w or y1 > res_h:
+                                    pos_oob_xy = (x1, y1)
+                                elif x2 < 0 or y2 < 0 or x2 > res_w or y2 > res_h:
                                     pos_oob_xy = (x2, y2)
                         continue
                     if seg[:5].islower():
                         continue
                 elif c0 == "o":
                     if seg.startswith("org"):
+                        uses_coords = True
                         if renderer_set is None:
                             renderer_set = {"org"}
                         else:
@@ -639,18 +763,24 @@ def _validate_entry(
                     continue
 
                 # Rare mixed-case / uppercase validator tag fallback.
-                m = tag_pattern_match(seg)
-                if m and m.group(1).lower() in validator_names:
+                tag = parse_tag_segment(seg, block_idx, recursive=True)
+                if tag is not None and tag.name in validator_names:
                     state = [
                         first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-                        b_has_1, b_has_0, excessive_blurs, renderer_set,
-                        pos_resolved, pos_oob_xy,
+                        contradictory_bold, excessive_blurs, renderer_set,
+                        pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+                        bold_by_block,
                     ]
-                    _apply_fallback_tags(parse_override_block("\\" + seg), state, res_w, res_h)
+                    _apply_fallback_tags(
+                        (tag,),
+                        state, res_w, res_h,
+                        block_index=block_idx,
+                    )
                     (
                         first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-                        b_has_1, b_has_0, excessive_blurs, renderer_set,
-                        pos_resolved, pos_oob_xy,
+                        contradictory_bold, excessive_blurs, renderer_set,
+                        pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+                        bold_by_block,
                     ) = state
 
             if merge_start != -1:
@@ -658,14 +788,20 @@ def _validate_entry(
                 seg_tail = "\\".join(parts[merge_start:])
                 state = [
                     first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-                    b_has_1, b_has_0, excessive_blurs, renderer_set,
-                    pos_resolved, pos_oob_xy,
+                    contradictory_bold, excessive_blurs, renderer_set,
+                    pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+                    bold_by_block,
                 ]
-                _apply_fallback_tags(parse_override_block("\\" + seg_tail), state, res_w, res_h)
+                _apply_fallback_tags(
+                    parse_override_block("\\" + seg_tail, recursive=True),
+                    state, res_w, res_h,
+                    block_index=block_idx,
+                )
                 (
                     first_nonzero_fsp, has_pos, has_move, an_count, a_count,
-                    b_has_1, b_has_0, excessive_blurs, renderer_set,
-                    pos_resolved, pos_oob_xy,
+                    contradictory_bold, excessive_blurs, renderer_set,
+                    pos_resolved, pos_oob_xy, uses_coords, invalid_inline_colors,
+                    bold_by_block,
                 ) = state
 
     if has_t:
@@ -674,8 +810,9 @@ def _validate_entry(
         else:
             renderer_set.add("t")
 
-    # 3. Materialize the 4 per-entry issue buckets.
+    # 3. Materialize the per-entry issue buckets.
     is_ascii = text.isascii()
+    location = f"Dialogue entry {idx}"
 
     # Bucket 1: Arabic spacing
     arabic_tuple: Tuple[CompatIssue, ...] = ()
@@ -697,23 +834,41 @@ def _validate_entry(
                 f"Dialogue entry {idx}: contains emoji, which may "
                 f"render inconsistently without an emoji-capable font"
             ),
-            location=f"Dialogue entry {idx}",
+            location=location,
+            entry_index=idx,
         )
 
-    # Bucket 3: Override tags (exact order matching _check_override_tags)
+    # Bucket 3: Override tags + entry-level metadata/timing/color issues
     tag_issues_list: Optional[List[CompatIssue]] = None
-    location: Optional[str] = None
     if (
         unbalanced
         or (has_pos and has_move)
         or an_count > 1
         or a_count > 1
-        or (b_has_1 and b_has_0)
+        or contradictory_bold
         or excessive_blurs is not None
         or renderer_set is not None
+        or invalid_inline_colors is not None
+        or not style_defined
+        or inverted_timing
     ):
-        location = f"Dialogue entry {idx}"
         tag_issues_list = []
+        if inverted_timing:
+            tag_issues_list.append(CompatIssue(
+                severity=CompatSeverity.ERROR,
+                code="timing.inverted",
+                message=f"Dialogue entry {idx}: end time precedes start time",
+                location=location,
+                entry_index=idx,
+            ))
+        if not style_defined:
+            tag_issues_list.append(CompatIssue(
+                severity=CompatSeverity.WARNING,
+                code="style.undefined",
+                message=f"Dialogue entry {idx}: references undefined style '{style_name}'",
+                location=location,
+                entry_index=idx,
+            ))
         if unbalanced:
             tag_issues_list.append(CompatIssue(
                 severity=CompatSeverity.ERROR,
@@ -723,6 +878,7 @@ def _validate_entry(
                     f"override tags"
                 ),
                 location=location,
+                entry_index=idx,
             ))
         if has_pos and has_move:
             tag_issues_list.append(CompatIssue(
@@ -733,6 +889,7 @@ def _validate_entry(
                     f"(use one)"
                 ),
                 location=location,
+                entry_index=idx,
             ))
         if an_count > 1 or a_count > 1:
             tag_issues_list.append(CompatIssue(
@@ -742,8 +899,9 @@ def _validate_entry(
                     f"Dialogue entry {idx}: duplicate alignment tag"
                 ),
                 location=location,
+                entry_index=idx,
             ))
-        if b_has_1 and b_has_0:
+        if contradictory_bold:
             tag_issues_list.append(CompatIssue(
                 severity=CompatSeverity.WARNING,
                 code="tags.contradictory_bold",
@@ -751,6 +909,7 @@ def _validate_entry(
                     f"Dialogue entry {idx}: contradictory \\b1 and \\b0"
                 ),
                 location=location,
+                entry_index=idx,
             ))
         if excessive_blurs is not None:
             for arg in excessive_blurs:
@@ -763,6 +922,19 @@ def _validate_entry(
                     ),
                     location=location,
                     fix={"kind": "blur", "entry_index": idx},
+                    entry_index=idx,
+                ))
+        if invalid_inline_colors is not None:
+            for tag_name, color_val in invalid_inline_colors:
+                tag_issues_list.append(CompatIssue(
+                    severity=CompatSeverity.WARNING,
+                    code="color.inline_invalid",
+                    message=(
+                        f"Dialogue entry {idx}: inline \\{tag_name} color "
+                        f"'{color_val}' is not a valid ASS color (&H[A]BBGGRR)"
+                    ),
+                    location=location,
+                    entry_index=idx,
                 ))
         if renderer_set is not None:
             renderer_names = sorted(renderer_set)
@@ -775,6 +947,7 @@ def _validate_entry(
                     f"players)"
                 ),
                 location=location,
+                entry_index=idx,
             ))
     tag_tuple: Tuple[CompatIssue, ...] = tuple(tag_issues_list) if tag_issues_list else ()
 
@@ -789,10 +962,67 @@ def _validate_entry(
                 f"Dialogue entry {idx}: \\pos ({x},{y}) is outside "
                 f"the script resolution ({res_w}x{res_h})"
             ),
-            location=location or f"Dialogue entry {idx}",
+            location=location,
+            entry_index=idx,
         )
 
-    return arabic_tuple, emoji_issue, tag_tuple, pos_issue
+    return arabic_tuple, emoji_issue, tag_tuple, pos_issue, uses_coords
+
+
+def validate_srt_document(doc: SubtitleDocument) -> List[CompatIssue]:
+    """Validate an SRT or WebVTT document for stray ASS tags, inverted timings, and broken HTML."""
+    issues: List[CompatIssue] = []
+    is_vtt = doc.format == SubtitleFormat.VTT
+    for entry in doc.entries:
+        idx = entry.index
+        location = f"Subtitle {idx}"
+        if entry.end_time.total_milliseconds < entry.start_time.total_milliseconds:
+            issues.append(CompatIssue(
+                severity=CompatSeverity.ERROR,
+                code="timing.inverted",
+                message=f"Subtitle {idx}: end time precedes start time",
+                location=location,
+                entry_index=idx,
+            ))
+        text = entry.text or ""
+        if "{" in text and _STRAY_ASS_BLOCK_RE.search(text):
+            issues.append(CompatIssue(
+                severity=CompatSeverity.WARNING,
+                code="srt.stray_ass_tags",
+                message=f"Subtitle {idx}: contains stray ASS override tags",
+                location=location,
+                entry_index=idx,
+            ))
+        if "<" in text:
+            stack: List[str] = []
+            unbalanced = False
+            for m in _SRT_TAG_TOKEN_RE.finditer(text):
+                raw = m.group(0)
+                tag_name = m.group(1).split(".", 1)[0].lower()
+                if SRT_BREAK_RE.fullmatch(raw) or raw.endswith("/>"):
+                    continue
+                if tag_name not in SRT_CONTAINER_TAGS:
+                    continue
+                if raw.startswith("</"):
+                    if is_vtt and tag_name != "v":
+                        while stack and stack[-1] == "v":
+                            stack.pop()
+                    if not stack or stack[-1] != tag_name:
+                        unbalanced = True
+                        break
+                    stack.pop()
+                else:
+                    stack.append(tag_name)
+            remaining = [t for t in stack if t != "v"] if is_vtt else stack
+            if unbalanced or remaining:
+                issues.append(CompatIssue(
+                    severity=CompatSeverity.WARNING,
+                    code="srt.unbalanced_tags",
+                    message=f"Subtitle {idx}: unbalanced HTML formatting tags",
+                    location=location,
+                    entry_index=idx,
+                ))
+    return issues
 
 
 def validate_document(
@@ -801,18 +1031,27 @@ def validate_document(
     *,
     cache_key: Optional[SubtitleDocument] = None,
 ) -> List[CompatIssue]:
-    """Run all compatibility checks on an ASS/SSA document and return issues.
+    """Run all compatibility checks on a subtitle document and return issues.
+
+    Dispatches SRT/VTT documents to :func:`validate_srt_document` and ASS/SSA
+    documents to the full ASS single-pass validator.
 
     ``cache_key`` may be passed when validating a shallow snapshot of a live
     document (e.g. from a background thread) so the live document's per-entry
     cache is reused and warmed safely.
     """
+    if doc.format in (SubtitleFormat.SRT, SubtitleFormat.VTT):
+        return validate_srt_document(doc)
+
     issues: List[CompatIssue] = []
+    is_ssa = doc.format == SubtitleFormat.SSA
     # Build O(1) style spacing lookup (first-wins, matching get_style_by_name).
     style_spacing: Dict[str, str] = {}
+    style_names: set[str] = set()
     for style in doc.styles:
-        issues.extend(_check_colors(style))
+        issues.extend(_check_colors(style, is_ssa=is_ssa))
         issues.extend(_check_scales(style))
+        style_names.add(style.name)
         if style.name not in style_spacing:
             style_spacing[style.name] = str(style.spacing) if style.spacing != 0 else ""
 
@@ -836,6 +1075,7 @@ def validate_document(
     emoji_issues: List[CompatIssue] = []
     tag_issues: List[CompatIssue] = []
     pos_issues: List[CompatIssue] = []
+    any_uses_coords = False
 
     spacing_get = style_spacing.get
     arabic_extend = arabic_issues.extend
@@ -846,20 +1086,30 @@ def validate_document(
     if old_cache is not None and new_cache is not None:
         old_get = old_cache.get
         for entry in doc.entries:
+            if entry.is_comment:
+                continue
             eid = id(entry)
             idx = entry.index
             text = entry.text
             style_name = entry.style
             spacing_str = spacing_get(style_name, "")
-            key = (idx, text, style_name, spacing_str, res_w, res_h)
+            style_defined = (not style_name) or (style_name in style_names)
+            inverted_timing = (
+                entry.end_time.total_milliseconds < entry.start_time.total_milliseconds
+            )
+            key = (idx, text, style_name, spacing_str, res_w, res_h, style_defined, inverted_timing)
             hit = old_get(eid)
             if hit is not None and hit[0] == key:
-                arabic_t, emoji_iss, tag_t, pos_iss = hit[1]
+                arabic_t, emoji_iss, tag_t, pos_iss, entry_coords = hit[1]
                 new_cache[eid] = hit
             else:
-                res = _validate_entry(idx, text, style_name, spacing_str, res_w, res_h)
-                arabic_t, emoji_iss, tag_t, pos_iss = res
+                res = _validate_entry(
+                    idx, text, style_name, spacing_str, res_w, res_h,
+                    style_defined=style_defined, inverted_timing=inverted_timing,
+                )
+                arabic_t, emoji_iss, tag_t, pos_iss, entry_coords = res
                 new_cache[eid] = (key, res)
+            any_uses_coords |= entry_coords
             if arabic_t:
                 arabic_extend(arabic_t)
             if emoji_iss is not None:
@@ -876,13 +1126,21 @@ def validate_document(
                 _DOC_VALIDATION_CACHE[doc_id] = (doc_ref, new_cache)
     else:
         for entry in doc.entries:
+            if entry.is_comment:
+                continue
             idx = entry.index
             text = entry.text
             style_name = entry.style
             spacing_str = spacing_get(style_name, "")
-            arabic_t, emoji_iss, tag_t, pos_iss = _validate_entry(
-                idx, text, style_name, spacing_str, res_w, res_h
+            style_defined = (not style_name) or (style_name in style_names)
+            inverted_timing = (
+                entry.end_time.total_milliseconds < entry.start_time.total_milliseconds
             )
+            arabic_t, emoji_iss, tag_t, pos_iss, entry_coords = _validate_entry(
+                idx, text, style_name, spacing_str, res_w, res_h,
+                style_defined=style_defined, inverted_timing=inverted_timing,
+            )
+            any_uses_coords |= entry_coords
             if arabic_t:
                 arabic_extend(arabic_t)
             if emoji_iss is not None:
@@ -892,7 +1150,19 @@ def validate_document(
             if pos_iss is not None:
                 pos_append(pos_iss)
 
-    # Preserve exact category ordering: styles -> fonts -> arabic -> emoji -> tags -> position.
+    if any_uses_coords and (res_w is None or res_h is None or res_w <= 0 or res_h <= 0):
+        issues.append(CompatIssue(
+            severity=CompatSeverity.WARNING,
+            code="metadata.playres_missing",
+            message=(
+                "Script Info is missing valid PlayResX/PlayResY while entries "
+                "use positioning or coordinate tags"
+            ),
+            location="Script Info",
+            suggestion="Set PlayResX and PlayResY in Script Info",
+        ))
+
+    # Preserve exact category ordering: styles -> fonts -> metadata -> arabic -> emoji -> tags -> position.
     issues.extend(arabic_issues)
     issues.extend(emoji_issues)
     issues.extend(tag_issues)
@@ -900,7 +1170,7 @@ def validate_document(
     return issues
 
 
-def _check_colors(style: ASSStyle) -> List[CompatIssue]:
+def _check_colors(style: ASSStyle, *, is_ssa: bool = False) -> List[CompatIssue]:
     issues: List[CompatIssue] = []
     fields = (
         (style.primary_color, "PrimaryColour"),
@@ -909,7 +1179,10 @@ def _check_colors(style: ASSStyle) -> List[CompatIssue]:
         (style.back_color, "BackColour"),
     )
     for value, field_name in fields:
-        if not is_valid_ass_color(value):
+        parsed = parse_ass_color(value)
+        if parsed is None and is_ssa:
+            parsed = _parse_ssa_decimal_color(value)
+        if parsed is None:
             issues.append(CompatIssue(
                 severity=CompatSeverity.WARNING,
                 code="color.unknown_format",
@@ -922,10 +1195,7 @@ def _check_colors(style: ASSStyle) -> List[CompatIssue]:
                 fix={"kind": "color", "field": COLOR_FIELD_ATTR[field_name],
                      "style": style.name},
             ))
-        elif (
-            field_name == "PrimaryColour"
-            and parse_ass_color(value)[3] == 255
-        ):
+        elif field_name == "PrimaryColour" and parsed[3] == 255:
             issues.append(CompatIssue(
                 severity=CompatSeverity.WARNING,
                 code="color.invisible_text",
@@ -991,164 +1261,5 @@ def _spacing_issue_fields(idx: int, style: Optional[str], detail: str) -> Compat
         location=f"Dialogue entry {idx}",
         suggestion="Set Spacing to 0 for this style",
         fix={"kind": "spacing", "style": style},
+        entry_index=idx,
     )
-
-
-def _spacing_issue(entry, detail: str) -> CompatIssue:
-    """Build a text.arabic_spacing issue (``detail`` describes the spacing)."""
-    return _spacing_issue_fields(entry.index, entry.style, detail)
-
-
-def _check_spacing_arabic(doc: SubtitleDocument) -> List[CompatIssue]:
-    issues: List[CompatIssue] = []
-    style_map: Dict[str, ASSStyle] = {}
-    for s in doc.styles:
-        if s.name not in style_map:
-            style_map[s.name] = s
-    for entry in doc.entries:
-        if entry.text.isascii() or not ARABIC_RE.search(entry.text):
-            continue
-        style = style_map.get(entry.style)
-        if style is not None and style.spacing != 0:
-            issues.append(_spacing_issue(entry, str(style.spacing)))
-        for tag in extract_override_tags(entry.text):
-            if tag.name == "fsp" and tag.args and tag.args[0] != "0":
-                issues.append(_spacing_issue(entry, f"\\fsp {tag.args[0]}"))
-                break
-    return issues
-
-
-def _check_emoji(doc: SubtitleDocument) -> List[CompatIssue]:
-    issues: List[CompatIssue] = []
-    for entry in doc.entries:
-        if not entry.text.isascii() and EMOJI_RE.search(entry.text):
-            issues.append(CompatIssue(
-                severity=CompatSeverity.INFO,
-                code="text.emoji",
-                message=(
-                    f"Dialogue entry {entry.index}: contains emoji, which may "
-                    f"render inconsistently without an emoji-capable font"
-                ),
-                location=f"Dialogue entry {entry.index}",
-            ))
-    return issues
-
-
-def _check_override_tags(doc: SubtitleDocument) -> List[CompatIssue]:
-    issues: List[CompatIssue] = []
-    for entry in doc.entries:
-        text = entry.text
-        tags = extract_override_tags(text)
-
-        if has_unbalanced_braces(text):
-            issues.append(CompatIssue(
-                severity=CompatSeverity.ERROR,
-                code="tags.unbalanced_braces",
-                message=(
-                    f"Dialogue entry {entry.index}: unbalanced {{ }} in "
-                    f"override tags"
-                ),
-                location=f"Dialogue entry {entry.index}",
-            ))
-
-        names = [t.name for t in tags]
-        has_pos = "pos" in names
-        has_move = "move" in names
-        if has_pos and has_move:
-            issues.append(CompatIssue(
-                severity=CompatSeverity.WARNING,
-                code="tags.pos_move_conflict",
-                message=(
-                    f"Dialogue entry {entry.index}: mixes \\pos and \\move "
-                    f"(use one)"
-                ),
-                location=f"Dialogue entry {entry.index}",
-            ))
-
-        if names.count("an") > 1 or names.count("a") > 1:
-            issues.append(CompatIssue(
-                severity=CompatSeverity.WARNING,
-                code="tags.duplicate_position",
-                message=(
-                    f"Dialogue entry {entry.index}: duplicate alignment tag"
-                ),
-                location=f"Dialogue entry {entry.index}",
-            ))
-
-        b_args = [t.args[0] for t in tags if t.name == "b" and t.args]
-        if "1" in b_args and "0" in b_args:
-            issues.append(CompatIssue(
-                severity=CompatSeverity.WARNING,
-                code="tags.contradictory_bold",
-                message=(
-                    f"Dialogue entry {entry.index}: contradictory \\b1 and \\b0"
-                ),
-                location=f"Dialogue entry {entry.index}",
-            ))
-
-        for tag in tags:
-            if tag.name == "blur" and tag.args:
-                try:
-                    arg = float(tag.args[0])
-                except ValueError:
-                    continue
-                if arg > BLUR_MAX_WARN:
-                    issues.append(CompatIssue(
-                        severity=CompatSeverity.WARNING,
-                        code="tags.excessive_blur",
-                        message=(
-                            f"Dialogue entry {entry.index}: \\blur value {arg} "
-                            f"is extremely large"
-                        ),
-                        location=f"Dialogue entry {entry.index}",
-                        fix={"kind": "blur", "entry_index": entry.index},
-                    ))
-
-        renderer_names = sorted(
-            {t.name for t in tags if t.name in RENDERER_DEPENDENT_TAGS}
-        )
-        if renderer_names:
-            issues.append(CompatIssue(
-                severity=CompatSeverity.INFO,
-                code="tags.renderer_dependent",
-                message=(
-                    f"Dialogue entry {entry.index}: uses renderer-dependent "
-                    f"tag(s): {renderer_names} (may render differently across "
-                    f"players)"
-                ),
-                location=f"Dialogue entry {entry.index}",
-            ))
-    return issues
-
-
-def _check_position_bounds(doc: SubtitleDocument) -> List[CompatIssue]:
-    issues: List[CompatIssue] = []
-    try:
-        # Some writers emit "640.0"; int() alone would silently disable the
-        # check for those, so parse as float first.
-        w = int(float(doc.metadata.get("PlayResX", "")))
-        h = int(float(doc.metadata.get("PlayResY", "")))
-    except (ValueError, TypeError):
-        return issues
-
-    for entry in doc.entries:
-        pos = get_positioning(entry.text)
-        if pos is None:
-            continue
-        if pos["kind"] == "pos":
-            x, y = pos["x"], pos["y"]
-        elif pos["kind"] == "move":
-            x, y = pos["x2"], pos["y2"]
-        else:
-            continue
-        if x < 0 or y < 0 or x > w or y > h:
-            issues.append(CompatIssue(
-                severity=CompatSeverity.WARNING,
-                code="position.out_of_bounds",
-                message=(
-                    f"Dialogue entry {entry.index}: \\pos ({x},{y}) is outside "
-                    f"the script resolution ({w}x{h})"
-                ),
-                location=f"Dialogue entry {entry.index}",
-            ))
-    return issues

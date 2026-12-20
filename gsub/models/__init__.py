@@ -5,7 +5,8 @@ from .subtitle import (
     TimeCode,
     ASSStyle,
     SubtitleEntry,
-    SubtitleDocument
+    SubtitleDocument,
+    sanitize_ass_field,
 )
 
 __all__ = [
@@ -13,5 +14,6 @@ __all__ = [
     'TimeCode',
     'ASSStyle',
     'SubtitleEntry',
-    'SubtitleDocument'
+    'SubtitleDocument',
+    'sanitize_ass_field',
 ]

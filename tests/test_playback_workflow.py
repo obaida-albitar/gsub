@@ -49,7 +49,9 @@ class PlayerHarness:
     for name in ("play_selected_cue", "clear_cue_playback", "_cue_bounds",
                  "_poll_cue_playback", "_check_cue_position", "_refresh_cue_bounds",
                  "_update_cue_loop_ui", "get_position", "set_selected_position",
-                 "set_playback_settings", "seek", "_on_eof_ui", "play", "toggle_play_pause"):
+                 "set_selected_positions", "set_playback_settings",
+                 "_update_speed_indicator", "seek", "_on_eof_ui", "play",
+                 "toggle_play_pause"):
         locals()[name] = getattr(VideoPlayerWidget, name)
     cue_looping = VideoPlayerWidget.cue_looping
 

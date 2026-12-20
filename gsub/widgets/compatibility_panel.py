@@ -2,8 +2,11 @@
 Compatibility panel widget.
 
 Displays a list of :class:`CompatIssue` entries produced by the headless
-ASS/SSA compatibility validator, with an optional per-issue "Fix" action.
+ASS/SSA compatibility validator, with optional per-issue "Fix", "Fix All",
+and click-to-jump navigation actions.
 """
+
+from typing import Callable, Optional
 
 import gi
 
@@ -12,9 +15,10 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Gtk, GLib  # noqa: E402
 
-from gsub.resources import template_resource_path  # noqa: E402
+from gsub.resources import get_translator, template_resource_path  # noqa: E402
 from gsub.parsers.ass_validator import CompatIssue, CompatSeverity  # noqa: E402
 
+_ = get_translator()
 
 PAGE_SIZE = 200
 
@@ -37,14 +41,19 @@ class CompatibilityPanel(Gtk.Box):
     empty_label = Gtk.Template.Child()
     scrolled = Gtk.Template.Child()
     count_label = Gtk.Template.Child()
+    fix_all_button = Gtk.Template.Child()
 
     def __init__(self):
         super().__init__()
 
-        self.on_fix = None
+        self.on_fix: Optional[Callable[[CompatIssue], None]] = None
+        self.on_select: Optional[Callable[[int], None]] = None
+        self.on_fix_all: Optional[Callable[[], None]] = None
         self._all_issues: list = []
         self._rendered_count: int = 0
         self._show_more_button = None
+
+        self.fix_all_button.connect("clicked", self._on_fix_all_clicked)
 
     def set_issues(self, issues: list):
         """Replace the displayed issues.
@@ -59,8 +68,12 @@ class CompatibilityPanel(Gtk.Box):
         self._all_issues = list(issues) if issues else []
         self._rendered_count = 0
 
+        has_fixable = any(issue.fix is not None for issue in self._all_issues)
+        self.fix_all_button.set_visible(has_fixable)
+        self.fix_all_button.set_sensitive(has_fixable)
+
         if not self._all_issues:
-            self.count_label.set_text("No compatibility issues found")
+            self.count_label.set_text(_("No compatibility issues found"))
             self.empty_label.set_visible(True)
             self.scrolled.set_visible(False)
             return
@@ -71,13 +84,14 @@ class CompatibilityPanel(Gtk.Box):
             counts[issue.severity] += 1
         parts = []
         if counts[CompatSeverity.ERROR]:
-            parts.append(f"{counts[CompatSeverity.ERROR]} error")
+            parts.append(_("%d error") % counts[CompatSeverity.ERROR])
         if counts[CompatSeverity.WARNING]:
-            parts.append(f"{counts[CompatSeverity.WARNING]} warning")
+            parts.append(_("%d warning") % counts[CompatSeverity.WARNING])
         if counts[CompatSeverity.INFO]:
-            parts.append(f"{counts[CompatSeverity.INFO]} info")
+            parts.append(_("%d info") % counts[CompatSeverity.INFO])
         self.count_label.set_text(
-            f"{len(self._all_issues)} issue(s): " + ", ".join(parts)
+            _("%(count)d issue(s): %(summary)s")
+            % {"count": len(self._all_issues), "summary": ", ".join(parts)}
         )
 
         self.empty_label.set_visible(False)
@@ -98,7 +112,7 @@ class CompatibilityPanel(Gtk.Box):
 
         remaining = total - self._rendered_count
         if remaining > 0:
-            button = Gtk.Button(label=f"Show more ({remaining} remaining)")
+            button = Gtk.Button(label=_("Show more (%d remaining)") % remaining)
             button.set_margin_top(8)
             button.set_margin_bottom(8)
             button.set_margin_start(8)
@@ -141,7 +155,7 @@ class CompatibilityPanel(Gtk.Box):
             GLib.markup_escape_text(issue.message)))
         row.append(label)
 
-        fix_button = Gtk.Button(label="Fix")
+        fix_button = Gtk.Button(label=_("Fix"))
         fix_button.set_valign(Gtk.Align.CENTER)
         fixable = issue.fix is not None
         fix_button.set_visible(fixable)
@@ -152,8 +166,28 @@ class CompatibilityPanel(Gtk.Box):
             fix_button.connect("clicked", self._on_fix_clicked, issue)
         row.append(fix_button)
 
+        if issue.entry_index is not None and issue.entry_index >= 1:
+            row.set_cursor_from_name("pointer")
+            click = Gtk.GestureClick.new()
+            click.set_button(1)
+            click.connect("released", self._on_row_released, row, fix_button, issue)
+            row.add_controller(click)
+
         return row
+
+    def _on_row_released(self, _gesture, _n_press, x, y, row: Gtk.Box,
+                         fix_button: Gtk.Button, issue: CompatIssue):
+        if fix_button.get_visible():
+            picked = row.pick(x, y, Gtk.PickFlags.DEFAULT)
+            if picked is not None and (picked is fix_button or picked.is_ancestor(fix_button)):
+                return
+        if callable(self.on_select) and issue.entry_index is not None and issue.entry_index >= 1:
+            self.on_select(issue.entry_index - 1)
 
     def _on_fix_clicked(self, button, issue: CompatIssue):
         if callable(self.on_fix):
             self.on_fix(issue)
+
+    def _on_fix_all_clicked(self, _button):
+        if callable(self.on_fix_all):
+            self.on_fix_all()

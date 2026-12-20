@@ -1,0 +1,313 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $GsubPreferencesDialog : Adw.PreferencesDialog {
+  title: _("Preferences");
+  content-width: 640;
+  content-height: 600;
+  search-enabled: true;
+
+  Adw.PreferencesPage general_page {
+    title: _("General");
+    icon-name: "preferences-system-symbolic";
+
+    Adw.PreferencesGroup defaults_group {
+      title: _("Files &amp; Defaults");
+
+      Adw.ComboRow default_new_format_row {
+        title: _("Default New Subtitle Format");
+        subtitle: _("Format used when creating a new subtitle file");
+      }
+
+      Adw.ComboRow default_encoding_row {
+        title: _("Default Text Encoding");
+        subtitle: _("Encoding used when opening subtitle files");
+      }
+
+      Adw.SpinRow recent_files_limit_row {
+        title: _("Recent Files Limit");
+        subtitle: _("Maximum number of recent files remembered (0 to disable)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0;
+          upper: 50;
+          step-increment: 1;
+          page-increment: 5;
+        };
+      }
+    }
+
+    Adw.PreferencesGroup recovery_group {
+      title: _("Autosave &amp; Recovery");
+
+      Adw.SwitchRow autosave_enabled_row {
+        title: _("Enable Crash Recovery Autosave");
+        subtitle: _("Periodically save recovery snapshots for unsaved work");
+      }
+
+      Adw.SpinRow autosave_interval_row {
+        title: _("Autosave Interval (seconds)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 2;
+          upper: 3600;
+          step-increment: 1;
+          page-increment: 10;
+        };
+      }
+    }
+  }
+
+  Adw.PreferencesPage editor_page {
+    title: _("Editor & ASS");
+    icon-name: "document-edit-symbolic";
+
+    Adw.PreferencesGroup editor_group {
+      title: _("Subtitle Editor");
+
+      Adw.SpinRow undo_coalesce_row {
+        title: _("Text Undo Merge Window (ms)");
+        subtitle: _("Group consecutive typing edits within this interval into one undo step");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0;
+          upper: 10000;
+          step-increment: 100;
+          page-increment: 500;
+        };
+      }
+
+      Adw.SwitchRow live_quality_row {
+        title: _("Highlight Quality Issues Live");
+        subtitle: _("Highlight readability warnings directly in the editor");
+      }
+    }
+
+    Adw.PreferencesGroup ass_defaults_group {
+      title: _("New ASS / SSA Defaults");
+
+      Adw.SpinRow play_res_x_row {
+        title: _("Default PlayResX");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 16;
+          upper: 16384;
+          step-increment: 1;
+          page-increment: 100;
+        };
+      }
+
+      Adw.SpinRow play_res_y_row {
+        title: _("Default PlayResY");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 16;
+          upper: 16384;
+          step-increment: 1;
+          page-increment: 100;
+        };
+      }
+
+      Adw.EntryRow default_font_row {
+        title: _("Default Font Family");
+      }
+
+      Adw.SpinRow default_fontsize_row {
+        title: _("Default Font Size");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 1;
+          upper: 10000;
+          step-increment: 1;
+          page-increment: 10;
+        };
+      }
+    }
+  }
+
+  Adw.PreferencesPage video_page {
+    title: _("Video & Timeline");
+    icon-name: "video-x-generic-symbolic";
+
+    Adw.PreferencesGroup timeline_group {
+      title: _("Timeline &amp; Waveform");
+
+      Adw.SwitchRow default_waveform_row {
+        title: _("Show Waveform by Default");
+        subtitle: _("Automatically load audio waveform when opening a video");
+      }
+
+      Adw.SwitchRow timeline_snap_row {
+        title: _("Snap Cues on Timeline");
+        subtitle: _("Snap dragged subtitle edges to playhead and adjacent cues");
+      }
+
+      Adw.SwitchRow timeline_auto_follow_row {
+        title: _("Auto-Follow Playhead");
+        subtitle: _("Scroll the timeline automatically to keep the playhead visible");
+      }
+
+      Adw.SpinRow waveform_cache_mb_row {
+        title: _("Waveform Disk Cache Limit (MB)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 10;
+          upper: 5000;
+          step-increment: 10;
+          page-increment: 50;
+        };
+      }
+    }
+
+    Adw.PreferencesGroup playback_group {
+      title: _("Playback");
+
+      Adw.SpinRow default_volume_row {
+        title: _("Default Volume (%)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0;
+          upper: 100;
+          step-increment: 5;
+          page-increment: 10;
+        };
+      }
+
+      Adw.SpinRow playback_speed_row {
+        title: _("Default Playback Speed");
+        digits: 2;
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0.25;
+          upper: 2.00;
+          step-increment: 0.05;
+          page-increment: 0.25;
+        };
+      }
+
+      Adw.SpinRow subtitle_scale_row {
+        title: _("Subtitle Overlay Scale");
+        digits: 2;
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0.50;
+          upper: 1.50;
+          step-increment: 0.05;
+          page-increment: 0.25;
+        };
+      }
+
+      Adw.SpinRow cue_pre_roll_row {
+        title: _("Cue Loop Pre-roll (ms)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0;
+          upper: 10000;
+          step-increment: 50;
+          page-increment: 250;
+        };
+      }
+
+      Adw.SpinRow cue_post_roll_row {
+        title: _("Cue Loop Post-roll (ms)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0;
+          upper: 10000;
+          step-increment: 50;
+          page-increment: 250;
+        };
+      }
+    }
+  }
+
+  Adw.PreferencesPage quality_page {
+    title: _("Quality");
+    icon-name: "document-properties-symbolic";
+
+    Adw.PreferencesGroup quality_group {
+      title: _("Quality Thresholds");
+      description: _("Editorial thresholds used by the Quality panel and live warnings");
+
+      Adw.SpinRow max_cps_row {
+        title: _("Maximum Characters per Second");
+        digits: 1;
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 1;
+          upper: 100;
+          step-increment: 0.5;
+          page-increment: 5;
+        };
+      }
+
+      Adw.SpinRow max_chars_row {
+        title: _("Maximum Characters per Line");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 1;
+          upper: 500;
+          step-increment: 1;
+          page-increment: 10;
+        };
+      }
+
+      Adw.SpinRow max_lines_row {
+        title: _("Maximum Lines per Subtitle");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 1;
+          upper: 20;
+          step-increment: 1;
+          page-increment: 1;
+        };
+      }
+
+      Adw.SpinRow min_duration_row {
+        title: _("Minimum Duration (ms)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0;
+          upper: 86400000;
+          step-increment: 100;
+          page-increment: 500;
+        };
+      }
+
+      Adw.SpinRow max_duration_row {
+        title: _("Maximum Duration (ms)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0;
+          upper: 86400000;
+          step-increment: 100;
+          page-increment: 500;
+        };
+      }
+
+      Adw.SpinRow min_gap_row {
+        title: _("Minimum Gap (ms)");
+        numeric: true;
+        adjustment: Adjustment {
+          lower: 0;
+          upper: 10000;
+          step-increment: 10;
+          page-increment: 50;
+        };
+      }
+
+      Adw.SwitchRow check_overlaps_row {
+        title: _("Check Overlapping Subtitles");
+        subtitle: _("Separate ASS styles and layers are checked independently");
+      }
+
+      Label quality_error_label {
+        visible: false;
+        xalign: 0;
+        wrap: true;
+        margin-top: 6;
+        styles ["error"]
+      }
+    }
+  }
+}

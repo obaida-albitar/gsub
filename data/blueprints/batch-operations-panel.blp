@@ -54,6 +54,34 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             }
           }
 
+          // --- Format conversion ---
+          Adw.PreferencesGroup convert_group {
+            title: _("Format Conversion");
+            description: _("Convert selected files to another subtitle format");
+
+            Adw.ComboRow target_format_row {
+              title: _("Target Format");
+              // Model populated from code.
+            }
+          }
+
+          // --- Find & Replace ---
+          Adw.PreferencesGroup find_replace_group {
+            title: _("Text Search &amp; Replace");
+
+            Adw.ActionRow find_replace_row {
+              title: _("Find &amp; Replace…");
+              subtitle: _("Search and replace across all checked files");
+              activatable: true;
+              activated => $on_find_replace_activated();
+
+              [suffix]
+              Image {
+                icon-name: "go-next-symbolic";
+              }
+            }
+          }
+
           // --- Resolution ---
           Adw.PreferencesGroup resolution_group {
             title: _("Resolution");
@@ -62,6 +90,7 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             Adw.ActionRow res_enable_row {
               title: _("Change Resolution");
               activatable: true;
+              activatable-widget: res_enable_switch;
 
               [suffix]
               CheckButton res_enable_switch {
@@ -72,13 +101,13 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             Adw.SpinRow res_width_row {
               title: _("Width (PlayResX)");
               subtitle: _("ASS reference resolution width");
-              value: 0.0;
               digits: 0;
               numeric: true;
               sensitive: false;
               adjustment: Adjustment {
-                lower: 1;
+                lower: 0;
                 upper: 7680;
+                value: 1920;
                 step-increment: 1;
                 page-increment: 10;
               };
@@ -87,16 +116,27 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             Adw.SpinRow res_height_row {
               title: _("Height (PlayResY)");
               subtitle: _("ASS reference resolution height");
-              value: 0.0;
               digits: 0;
               numeric: true;
               sensitive: false;
               adjustment: Adjustment {
-                lower: 1;
+                lower: 0;
                 upper: 4320;
+                value: 1080;
                 step-increment: 1;
                 page-increment: 10;
               };
+            }
+          }
+
+          // --- Assign Style ---
+          Adw.PreferencesGroup assign_style_group {
+            title: _("Assign Style");
+            description: _("Assign an ASS style to all dialogue lines in checked files");
+
+            Adw.ComboRow assign_style_row {
+              title: _("Style to Assign");
+              // Model populated from code.
             }
           }
 

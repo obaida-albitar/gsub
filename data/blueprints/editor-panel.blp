@@ -49,6 +49,44 @@ template $GsubEditorPanel : Gtk.Box {
               icon-name: "text-editor-symbolic";
             }
 
+            // Compact SRT/VTT formatting toolbar (hidden for ASS/SSA).
+            Box srt_format_bar {
+              orientation: horizontal;
+              spacing: 4;
+              margin-start: 12;
+              margin-end: 12;
+              margin-top: 6;
+              visible: false;
+
+              Button srt_bold_btn {
+                icon-name: "format-text-bold-symbolic";
+                tooltip-text: _("Bold (<b>)");
+                styles ["flat"]
+                clicked => $on_srt_bold();
+              }
+
+              Button srt_italic_btn {
+                icon-name: "format-text-italic-symbolic";
+                tooltip-text: _("Italic (<i>)");
+                styles ["flat"]
+                clicked => $on_srt_italic();
+              }
+
+              Button srt_underline_btn {
+                icon-name: "format-text-underline-symbolic";
+                tooltip-text: _("Underline (<u>)");
+                styles ["flat"]
+                clicked => $on_srt_underline();
+              }
+
+              Button srt_color_btn {
+                label: _("Color");
+                tooltip-text: _("Font Color (<font>)");
+                styles ["flat"]
+                clicked => $on_srt_color();
+              }
+            }
+
             // Text editor — a full-width row of the expander (matches the
             // original add_row(text_scroll)). It must NOT be a [suffix] of an
             // ActionRow, which constrains it to a narrow right-aligned slot.
@@ -249,7 +287,7 @@ template $GsubEditorPanel : Gtk.Box {
 
           Adw.ActionRow duration_row {
             title: _("Duration");
-            subtitle: "0.000 seconds";
+            subtitle: _("0.000 seconds");
 
             [prefix]
             Image {
@@ -295,6 +333,34 @@ template $GsubEditorPanel : Gtk.Box {
 
             [suffix]
             SpinButton margin_v_spin { valign: center; }
+          }
+        }
+
+        // --- Metadata (ASS) ---
+        Adw.PreferencesGroup metadata_group {
+          title: _("Metadata (ASS)");
+          description: _("Layer, actor/speaker, and effect properties");
+          visible: false;
+
+          Adw.SpinRow layer_spin {
+            title: _("Layer");
+            subtitle: _("Render z-order (higher draws on top)");
+            numeric: true;
+            adjustment: Adjustment {
+              lower: 0;
+              upper: 9999;
+              value: 0;
+              step-increment: 1;
+              page-increment: 10;
+            };
+          }
+
+          Adw.EntryRow actor_row {
+            title: _("Actor / Speaker");
+          }
+
+          Adw.EntryRow effect_row {
+            title: _("Effect");
           }
         }
       }

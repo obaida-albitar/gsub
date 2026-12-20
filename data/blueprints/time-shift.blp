@@ -46,6 +46,11 @@ template $GsubTimeShiftDialog : Adw.Dialog {
             page-increment: 1000;
           };
         }
+
+        Adw.ComboRow target_row {
+          title: _("Shift Target");
+          subtitle: _("Choose which timing endpoint to shift");
+        }
       }
 
       // --- Quick adjustments ---

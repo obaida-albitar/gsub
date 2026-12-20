@@ -297,3 +297,166 @@ def test_mapped_batch_row_focuses_checkbox_and_keeps_it_interactive(capfd):
         window.destroy()
         pump()
     assert "gtk_list_box_row_grab_focus" not in capfd.readouterr().err
+
+
+def test_batch_file_list_select_all_deselect_all_duplicate_and_signals():
+    from gsub.widgets.batch_file_list import BatchFileRow
+
+    file_list = _make_file_list(2)
+    selection_events = []
+    add_requests = []
+    open_requests = []
+    file_list.connect("selection-changed", lambda *a: selection_events.append(True))
+    file_list.connect("add-files-requested", lambda *a: add_requests.append(True))
+    file_list.connect("open-in-editor", lambda _fl, item: open_requests.append(item))
+
+    assert file_list.has_file("/tmp/file_0.ass") is True
+    assert file_list.has_file("/tmp/missing.ass") is False
+
+    file_list.deselect_all()
+    assert file_list.get_selected_files() == []
+    assert len(selection_events) == 1
+
+    file_list.select_all()
+    assert len(file_list.get_selected_files()) == 2
+    assert len(selection_events) == 2
+
+    file_list.add_files_button.emit("clicked")
+    assert add_requests == [True]
+
+    file_list._selection.select_item(0, True)
+    file_list._open_selected_in_editor()
+    assert open_requests == [file_list._files[0]]
+
+    # BatchFileRow updates title/subtitle on file_path change & guards bind() toggle
+    row = BatchFileRow()
+    item = file_list._files[0]
+    item.selected = False
+    before_count = len(selection_events)
+    row.bind(item, lambda _it: selection_events.append("spurious"))
+    assert len(selection_events) == before_count
+    item.file_path = "/tmp/renamed_ep01.ass"
+    assert row.get_title() == "renamed_ep01.ass"
+    assert row.get_subtitle() == "/tmp/renamed_ep01.ass"
+    row.unbind()
+
+
+def test_batch_operations_panel_new_operations_and_reset():
+    panel = _make_panel()
+    panel.set_style_props_styles([ASSStyle(name="Default", fontsize=20), ASSStyle(name="Sign", fontsize=30)])
+    assert panel.get_target_format() is None
+    assert panel.get_assign_style() is None
+
+    panel.target_format_row.set_selected(4)  # VTT
+    assert panel.get_target_format() == SubtitleFormat.VTT
+    assert panel.has_target_format_change() is True
+
+    panel.assign_style_row.set_selected(2)  # Sign
+    assert panel.get_assign_style() == "Sign"
+    assert panel.has_assign_style_change() is True
+    assert panel.has_any_operation() is True
+
+    summary = panel.get_summary()
+    assert "Convert format: VTT" in summary
+    assert "Assign style: Sign" in summary
+
+    triggered = []
+    panel.connect("find-replace-requested", lambda *a: triggered.append(True))
+    panel.find_replace_row.emit("activated")
+    assert triggered == [True]
+
+    panel.reset()
+    assert panel.get_target_format() is None
+    assert panel.get_assign_style() is None
+    assert int(panel.res_width_row.get_value()) == 1920
+    assert int(panel.res_height_row.get_value()) == 1080
+    assert panel.has_any_operation() is False
+
+
+def test_batch_rename_dialog_flags_disk_collisions(tmp_path):
+    from gsub.widgets.batch_rename_dialog import BatchRenameDialog
+
+    (tmp_path / "ep01.srt").write_text("existing", encoding="utf-8")
+    win = Adw.Window()
+    dlg = BatchRenameDialog(win, ["ep01.srt", "ep02.srt"], output_dir=str(tmp_path))
+    try:
+        assert dlg.get_disk_collisions() == ["ep01.srt"]
+        assert dlg.save_button.get_sensitive() is True
+        dlg.pattern_row.set_text("{name}_v2")
+        assert dlg.get_disk_collisions() == []
+    finally:
+        win.destroy()
+
+
+def test_batch_confirm_dialog_shows_clamp_warnings():
+    from gsub.widgets.batch_confirm_dialog import BatchConfirmDialog
+
+    win = Adw.Window()
+    dlg = BatchConfirmDialog(
+        win,
+        file_count=2,
+        operation_summary=["Time shift: -500ms"],
+        selected_count=2,
+        format_name="SRT",
+        clamped_warnings=[("ep01.srt", 3)],
+    )
+    try:
+        assert dlg.warnings_group is not None
+        assert dlg.warnings_group.get_title() == "Timing Clamp Warnings"
+    finally:
+        win.destroy()
+
+
+def test_batch_file_row_disables_pango_markup_for_special_chars(capfd):
+    from gsub.widgets.batch_file_list import BatchFileItem, BatchFileRow
+
+    path = "/tmp/Tom & Jerry/ep01 <2> & 3.srt"
+    item = BatchFileItem(SubtitleDocument(format=SubtitleFormat.SRT), path)
+    row = BatchFileRow()
+    capfd.readouterr()
+    row.bind(item, lambda _it: None)
+    err = capfd.readouterr().err
+
+    assert row.get_use_markup() is False
+    assert row.get_title() == "ep01 <2> & 3.srt"
+    assert row.get_subtitle() == path
+    assert "Failed to set text" not in err
+    row.unbind()
+
+
+def test_hidden_ass_tools_do_not_report_active_or_appear_in_summary():
+    panel = _make_panel()
+    panel.set_style_props_styles([
+        ASSStyle(name="Default", fontsize=20),
+        ASSStyle(name="Sign", fontsize=30),
+    ])
+
+    # Default resolution spin rows initialize to 1920x1080, not 0x0.
+    assert int(panel.res_width_row.get_value()) == 1920
+    assert int(panel.res_height_row.get_value()) == 1080
+    # res_enable_row activates res_enable_switch.
+    assert panel.res_enable_row.get_activatable_widget() is panel.res_enable_switch
+
+    # Configure all three ASS-only operations.
+    panel.res_enable_switch.set_active(True)
+    panel.assign_style_row.set_selected(2)  # Sign
+    panel.style_props.fontsize_check.set_active(True)
+    panel.style_props.fontsize_row.set_value(28)
+    assert panel.has_resolution_change() is True
+    assert panel.has_assign_style_change() is True
+    assert panel.has_style_props_change() is True
+    assert panel.has_any_operation() is True
+
+    # Hiding ASS tools (e.g., after converting batch to SRT) clears/ignores them.
+    panel.set_ass_tools_visible(False)
+    assert panel.has_resolution_change() is False
+    assert panel.has_assign_style_change() is False
+    assert panel.get_assign_style() is None
+    assert panel.has_style_props_change() is False
+    assert panel.has_any_operation() is False
+    assert panel.get_summary() == []
+
+    # Non-ASS operations still report normally while ASS tools are hidden.
+    panel.offset_row.set_value(500)
+    assert panel.has_any_operation() is True
+    assert panel.get_summary() == ["Time shift: +500ms"]

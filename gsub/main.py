@@ -3,7 +3,7 @@
 Gsub - Main Entry Point
 
 A modern subtitle editor using GTK 4 and libadwaita.
-Supports SRT and ASS/SSA subtitle formats with full editing capabilities.
+Supports SRT, ASS/SSA, and WebVTT subtitle formats with full editing capabilities.
 """
 
 import sys
@@ -56,17 +56,33 @@ class GsubApplication(Adw.Application):
     def do_open(self, files, n_files, hint):
         """Called when the application is asked to open files.
 
-        Videos (e.g. via "Open With" from the file manager) go to the video
-        player, everything else is treated as a subtitle file.
+        Videos go to the video player; a single subtitle (or first subtitle
+        when paired with a video) opens in the editor; multiple subtitles
+        without a video open together in batch mode.
         """
         self.do_activate()
-        if files and len(files) > 0:
-            # Open the first file
-            file = files[0]
-            if self._is_video_file(file):
-                self.window.open_video(file)
+        if not files:
+            return
+        videos = []
+        subtitles = []
+        for gfile in files:
+            if self._is_video_file(gfile):
+                videos.append(gfile)
             else:
-                self.window.open_file(file)
+                subtitles.append(gfile)
+
+        if videos and subtitles:
+            video = videos[0]
+            self.window.open_file(
+                subtitles[0],
+                on_opened=lambda: self.window.open_video(video),
+            )
+        elif videos:
+            self.window.open_video(videos[0])
+        elif len(subtitles) == 1:
+            self.window.open_file(subtitles[0])
+        elif len(subtitles) > 1:
+            self.window.open_batch_files(subtitles)
 
     @staticmethod
     def _is_video_file(gfile) -> bool:

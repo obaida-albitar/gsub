@@ -22,6 +22,7 @@ template $GsubStylePropsEditor : Adw.PreferencesGroup {
 
   Adw.ActionRow target_one_row {
     title: _("Selected style");
+    use-markup: false;
     visible: false;
     // Subtitle (the current style name) and visibility are set from code;
     // only hosts that provide a single-style source show this row.
@@ -83,7 +84,7 @@ template $GsubStylePropsEditor : Adw.PreferencesGroup {
       value: 20.0;
       adjustment: Adjustment {
         lower: 1;
-        upper: 200;
+        upper: 10000;
         step-increment: 1;
         page-increment: 10;
       };
@@ -292,7 +293,7 @@ template $GsubStylePropsEditor : Adw.PreferencesGroup {
       value: 100.0;
       adjustment: Adjustment {
         lower: 1;
-        upper: 1000;
+        upper: 10000;
         step-increment: 1;
         page-increment: 10;
       };
@@ -308,7 +309,7 @@ template $GsubStylePropsEditor : Adw.PreferencesGroup {
       value: 100.0;
       adjustment: Adjustment {
         lower: 1;
-        upper: 1000;
+        upper: 10000;
         step-increment: 1;
         page-increment: 10;
       };
@@ -430,6 +431,7 @@ template $GsubStylePropsEditor : Adw.PreferencesGroup {
           xalign: 0.0;
           halign: fill;
           hexpand: true;
+          vexpand: true;
           wrap: true;
           wrap-mode: word_char;
           max-width-chars: 0;

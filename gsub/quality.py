@@ -14,6 +14,7 @@ import unicodedata
 
 from gsub.models import SubtitleDocument, SubtitleFormat
 from gsub.parsers.ass_tags import BLOCK_PATTERN, parse_override_block
+from gsub.text_operations import SRT_BREAK_RE, SRT_TAG_RE
 
 
 @dataclass(frozen=True)
@@ -83,8 +84,8 @@ class QualityIssue:
     related_position: int | None = None
 
 
-_SRT_TAG = re.compile(r"</?(?:b|i|u|s|font)(?:\s+[^>]*?)?\s*>", re.I)
-_SRT_BREAK = re.compile(r"<br\s*/?>", re.I)
+_SRT_TAG = SRT_TAG_RE
+_SRT_BREAK = SRT_BREAK_RE
 # Pre-filter for override blocks that could contain a top-level \p or \r tag
 # (excluding \pos and \pbo, which never toggle drawing mode).
 _DRAWING_MAYBE_RE = re.compile(r"\\(?:[pP](?!os|bo)|[rR])")
@@ -244,6 +245,8 @@ def check_quality(document: SubtitleDocument,
     check_overlaps = settings.check_overlaps
 
     for position, entry in enumerate(document.entries):
+        if getattr(entry, "is_comment", False):
+            continue
         if is_ass:
             clean, had_drawing = _ass_visible(entry.text)
             if had_drawing and (not clean or not clean.strip()):

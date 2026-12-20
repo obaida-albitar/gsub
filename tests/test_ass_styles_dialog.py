@@ -106,3 +106,201 @@ def test_semantic_widget_changes_update_style_copy():
     assert style.alignment == 9
     assert style.border_style == 3
     assert style.encoding == 0
+
+
+def test_duplicate_style_inline_errors_and_high_limits():
+    dlg = _make_dialog_for_style(ASSStyle(name="Default", fontsize=500, scale_x=1500.0))
+    assert int(dlg.style_fontsize.get_value()) == 500
+    assert float(dlg.style_scale_x.get_value()) == 1500.0
+
+    # Duplicate style creates a unique copy
+    dlg.on_duplicate_style(None)
+    assert len(dlg._styles) == 2
+    assert dlg._styles[1].name == "Default Copy"
+    assert dlg._styles[1].fontsize == 500
+
+    # Inline error banner on validation error (no toast behind modal)
+    dlg._styles[1].name = "Default"
+    dlg.on_apply(None)
+    assert dlg.error_banner.get_revealed() is True
+    assert "unique" in dlg.error_banner.get_title().lower()
+
+    # Comma in style name also reveals inline banner
+    dlg._styles[1].name = "Bad,Name"
+    dlg.on_apply(None)
+    assert dlg.error_banner.get_revealed() is True
+    assert "comma" in dlg.error_banner.get_title().lower()
+
+
+def test_ass_info_dialog_includes_play_res_common_keys():
+    from gsub.widgets.dialogs import ASSInfoDialog
+
+    keys = [k for k, _label in ASSInfoDialog.COMMON_KEYS]
+    assert "PlayResX" in keys
+    assert "PlayResY" in keys
+
+
+def test_time_shift_dialog_target_and_scale_timing_dialog():
+    from gsub.commands import CommandManager
+    from gsub.models import SubtitleEntry, TimeCode
+    from gsub.widgets.dialogs import ScaleTimingDialog, TimeShiftDialog
+
+    doc = SubtitleDocument(
+        format=SubtitleFormat.SRT,
+        entries=[
+            SubtitleEntry(1, TimeCode.from_milliseconds(1000), TimeCode.from_milliseconds(3000), "Hi"),
+        ],
+    )
+
+    class _FakeList:
+        def get_selected_positions(self):
+            return [0]
+
+        def refresh(self, preserve_selection=False):
+            pass
+
+    class _FakeParent:
+        def __init__(self, d):
+            self.document = d
+            self.subtitle_list = _FakeList()
+            self.command_manager = CommandManager()
+            self.toasts = []
+
+        def _update_title(self):
+            pass
+
+        def _document_mutated(self):
+            pass
+
+        def _refresh_video_preview(self):
+            pass
+
+        def _show_toast(self, msg):
+            self.toasts.append(msg)
+
+    parent = _FakeParent(doc)
+    ts_dlg = TimeShiftDialog(parent)
+    assert ts_dlg.target == "both"
+    ts_dlg.target_row.set_selected(1)  # Start Only
+    assert ts_dlg.target == "start"
+    ts_dlg.offset_row.set_value(500)
+    ts_dlg.on_apply(None)
+    assert doc.entries[0].start_time.total_milliseconds == 1500
+    assert doc.entries[0].end_time.total_milliseconds == 3000
+
+    scale_dlg = ScaleTimingDialog(parent)
+    scale_dlg.mode_row.set_selected(1)  # Direct Multiplier
+    scale_dlg.multiplier_spin.set_value(2.0)
+    scale_dlg.on_apply(None)
+    assert doc.entries[0].start_time.total_milliseconds == 3000
+    assert doc.entries[0].end_time.total_milliseconds == 6000
+
+
+def test_ass_styles_dialog_rename_keystrokes_do_not_corrupt_unrelated_styles():
+    from gsub.commands import CommandManager
+    from gsub.models import SubtitleEntry, TimeCode
+    from gsub.widgets.dialogs import ASSStylesDialog
+
+    doc = SubtitleDocument(
+        format=SubtitleFormat.ASS,
+        styles=[ASSStyle(name="Default"), ASSStyle(name="Def")],
+        entries=[
+            SubtitleEntry(1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "A", style="Default"),
+            SubtitleEntry(2, TimeCode(0, 0, 3, 0), TimeCode(0, 0, 4, 0), "B", style="Def"),
+        ],
+    )
+
+    editor_updates = []
+    context_updates = []
+
+    class _FakeEditor:
+        def set_document_context(self, fmt, names):
+            context_updates.append((fmt, list(names)))
+
+    class _FakeList:
+        def refresh(self, preserve_selection=False):
+            pass
+
+    class _FakeParent:
+        def __init__(self, d):
+            self.document = d
+            self.command_manager = CommandManager()
+            self.editor_panel = _FakeEditor()
+            self.subtitle_list = _FakeList()
+            self.toasts = []
+
+        def _update_editor_after_change(self):
+            editor_updates.append(True)
+
+        def _update_title(self):
+            pass
+
+        def _document_mutated(self):
+            pass
+
+        def _refresh_video_preview(self):
+            pass
+
+        def _show_toast(self, msg):
+            self.toasts.append(msg)
+
+    parent = _FakeParent(doc)
+    dlg = ASSStylesDialog(parent)
+    # Simulate backspacing "Default" -> "Defaul" -> ... -> "Def" -> "De" -> "D" -> "Sub"
+    for intermediate in ("Defaul", "Defau", "Defa", "Def", "De", "D", "S", "Su", "Sub"):
+        dlg.style_name.set_text(intermediate)
+
+    assert dlg._compute_style_renames() == {"Default": "Sub"}
+    dlg.on_apply(None)
+
+    assert doc.entries[0].style == "Sub"
+    # Unrelated "Def" style must NOT have been rewritten to "Sub"
+    assert doc.entries[1].style == "Def"
+    assert editor_updates == [True]
+    assert "Sub" in context_updates[-1][1]
+    assert "Def" in context_updates[-1][1]
+
+
+def test_ass_styles_dialog_removes_preview_css_provider_on_close(monkeypatch):
+    dlg = _make_dialog("Arial")
+    provider = dlg._preview_css_provider
+    assert provider is not None
+
+    removed = []
+    orig_remove = Gtk.StyleContext.remove_provider_for_display
+
+    def track_remove(display, prov):
+        removed.append(prov)
+        return orig_remove(display, prov)
+
+    monkeypatch.setattr(Gtk.StyleContext, "remove_provider_for_display", track_remove)
+    dlg.emit("closed")
+    assert provider in removed
+    assert dlg._preview_css_provider is None
+
+
+def test_scale_timing_dialog_escapes_markup_cleanly():
+    from gsub.models import SubtitleEntry, TimeCode
+    from gsub.widgets.dialogs import ScaleTimingDialog
+
+    doc = SubtitleDocument(
+        format=SubtitleFormat.SRT,
+        entries=[
+            SubtitleEntry(1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "Hi"),
+        ],
+    )
+
+    class _FakeParent:
+        def __init__(self, d):
+            self.document = d
+
+    dlg = ScaleTimingDialog(_FakeParent(doc))
+    # SpinRow subtitle with >1.0 / <1.0 must disable markup so Pango does not fail.
+    assert dlg.multiplier_spin.get_use_markup() is False
+    assert ">1.0" in dlg.multiplier_spin.get_subtitle()
+    assert "<1.0" in dlg.multiplier_spin.get_subtitle()
+
+    # Options PreferencesGroup ("Pivot & Preview") must escape '&' for Pango markup.
+    options_group = dlg.pivot_spin.get_ancestor(Adw.PreferencesGroup)
+    assert options_group is not None
+    assert "&amp;" in options_group.get_title()

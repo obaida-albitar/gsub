@@ -741,6 +741,131 @@ class TestEditorPanelTagEditing:
         x_spin.set_value(100)  # touching X commits its (spin) value
         assert editor.get_block() == '{\\pos(100,75)}'
 
+    def test_v9_structured_tag_rows_and_validation(self):
+        from gsub.widgets.tag_editor import ADDABLE_TAGS, TagEditorRows
+        from gsub.widgets.style_widgets import AlignmentGrid
+
+        names = {item[0] for item in ADDABLE_TAGS}
+        assert {'alignment', 'alpha', 'scale-x', 'rot-z', 'fade', 'move', 'custom'} <= names
+
+        editor = TagEditorRows(Adw.PreferencesGroup())
+        editor.load_body('\\an5\\alpha&H40&\\fscx120\\frz45\\fad(100,200)\\move(1,2,3,4)')
+        rows = editor.get_rows()
+        assert len(rows) == 6
+        # \an uses AlignmentGrid suffix, \alpha and \fscx/\frz use Adw.SpinRow
+        assert isinstance(rows[1], Adw.SpinRow)
+        assert isinstance(rows[2], Adw.SpinRow)
+        assert isinstance(rows[3], Adw.SpinRow)
+        assert rows[0].get_title() == 'Alignment'
+        assert isinstance(rows[0].get_first_child(), object)
+        # Find AlignmentGrid inside row 0
+        def _has_grid(w):
+            if isinstance(w, AlignmentGrid):
+                return True
+            c = w.get_first_child()
+            while c is not None:
+                if _has_grid(c):
+                    return True
+                c = c.get_next_sibling()
+            return False
+
+        assert _has_grid(rows[0])
+
+        # Raw row shows 'error' CSS class when invalid, clears when valid
+        editor.load_body('\\t(\\fs20,\\fs30,1)')
+        raw_row = editor.get_rows()[0]
+        raw_row.set_text('\\t(\\fs20')
+        assert raw_row.has_css_class('error')
+        raw_row.set_text('\\t(\\fs20,\\fs30,1)')
+        assert not raw_row.has_css_class('error')
+
+        # Custom tag appends an editable raw row starting in error state until completed
+        editor.add_custom_tag()
+        custom_row = editor.get_rows()[-1]
+        assert isinstance(custom_row, Adw.EntryRow)
+        assert custom_row.has_css_class('error')
+        custom_row.set_text('\\be1')
+        assert not custom_row.has_css_class('error')
+        assert '\\be1' in editor.get_block()
+
+    def test_incomplete_custom_tag_never_corrupts_block_or_finish_inline_add(self):
+        from gsub.widgets.tag_editor import TagEditorRows
+
+        # Empty editor + uncommitted custom tag -> get_block() is None (never "{\}").
+        editor = TagEditorRows(Adw.PreferencesGroup())
+        editor.add_custom_tag()
+        assert editor.get_block() is None
+        assert editor.get_rows()[0].get_text() == '\\'
+        assert editor.get_rows()[0].has_css_class('error')
+
+        # Existing tag + uncommitted custom tag -> never "{\b1\}".
+        editor.load_body('\\b1')
+        editor.add_custom_tag()
+        assert editor.get_block() == '{\\b1}'
+
+        # Closing Add Formatting dialog with only an incomplete custom tag drops the group.
+        panel = _make_panel()
+        emitted = []
+        panel.connect('text-changed', lambda w, p, t: emitted.append(t))
+        panel.set_entry(_make_entry('hello world'), 0)
+
+        group = panel._inline_add_target(6)
+        dialog_editor = TagEditorRows(Adw.PreferencesGroup())
+        dialog_editor.add_custom_tag()
+        panel._finish_inline_add(dialog_editor, group)
+        assert panel._tag_groups == []
+        assert panel._compose_text() == 'hello world'
+        _wait_debounce(panel)
+        assert emitted == []
+
+    def test_leading_custom_tag_row_stays_before_per_line_group_headers(self):
+        panel = _make_panel()
+        panel.set_entry(_make_entry('{\\b1}lead line\n{\\i1}second line'), 0)
+
+        group_header = panel._tag_groups[0].header
+        panel.tag_editor.add_custom_tag()
+        lead_rows = panel.tag_editor.get_rows()
+        assert len(lead_rows) == 2
+        assert max(r.get_index() for r in lead_rows) < group_header.get_index()
+        # Uncommitted custom tag does not corrupt recomposed text.
+        assert panel._compose_text() == '{\\b1}lead line\n{\\i1}second line'
+
+    def test_inline_color_row_uses_24bit_bbggrr_without_alpha(self):
+        from gsub.widgets.tag_editor import ADDABLE_TAGS, TagEditorRows
+
+        # Default color tags in ADDABLE_TAGS are 24-bit &HBBGGRR&.
+        color_defaults = {
+            name: raw for name, _label, raw in ADDABLE_TAGS
+            if name.endswith('-color')
+        }
+        assert color_defaults['primary-color'] == '\\c&HFFFFFF&'
+        assert color_defaults['secondary-color'] == '\\2c&H0000FF&'
+        assert color_defaults['outline-color'] == '\\3c&H000000&'
+        assert color_defaults['shadow-color'] == '\\4c&H000000&'
+
+        editor = TagEditorRows(Adw.PreferencesGroup())
+        editor.load_body('\\c&HFFFFFF&')
+        row = editor.get_rows()[0]
+
+        def _find_color_button(widget):
+            if isinstance(widget, Gtk.ColorDialogButton):
+                return widget
+            child = widget.get_first_child()
+            while child is not None:
+                found = _find_color_button(child)
+                if found is not None:
+                    return found
+                child = child.get_next_sibling()
+            return None
+
+        btn = _find_color_button(row)
+        assert btn is not None
+        assert btn.get_dialog().get_with_alpha() is False
+
+        # Setting a semi-transparent RGBA still emits 24-bit &HBBGGRR&.
+        btn.set_rgba(Gdk.RGBA(1.0, 0.0, 0.5, 0.25))
+        assert editor.get_block() == '{\\c&H8000FF&}'
+
 
 class TestSubtitleListCleanDisplay:
     def _make_view(self, texts):

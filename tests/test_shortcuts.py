@@ -190,6 +190,7 @@ class TestTimelineSection:
             "Scrub (Drag)": "Left Drag",
             "Move Subtitle": "Ctrl + Drag on a subtitle region",
             "Resize Subtitle (Start/End)": "Drag the selected subtitle's edge handles",
+            "Create Subtitle on Timeline": "Shift + Drag on timeline",
             "Select Subtitle on Timeline": "Ctrl + Click",
         }
         assert gestures.keys() == expected.keys()

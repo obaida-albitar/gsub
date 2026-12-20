@@ -173,3 +173,16 @@ def test_bad_saved_settings_fall_back_to_defaults(bad):
 def test_invalid_settings_are_rejected_explicitly():
     with pytest.raises(ValueError):
         QualitySettings(max_duration_ms=100)
+
+
+def test_comment_entries_are_skipped_by_quality_checks():
+    doc = document(
+        cue("", start=0, end=100, is_comment=True),
+        cue("Valid", start=0, end=2000),
+        fmt=SubtitleFormat.ASS,
+    )
+    assert check_quality(doc) == []
+
+
+def test_vtt_and_srt_container_tags_ignored_in_visible_text():
+    assert visible_text("<v Alice><c.loud>Hello</c></v><br>World", SubtitleFormat.VTT) == "Hello\nWorld"

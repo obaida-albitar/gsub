@@ -36,7 +36,7 @@ Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,0,,CASE 04 — reversed braces:
 Dialogue: 0,0:00:08.00,0:00:10.00,Default,,0,0,0,0,,{\pos(320,240)\move(320,240,320,80)}CASE 05 — pos and move together
 Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,0,,{\an5\an8}CASE 06 — duplicate alignment tag
 Dialogue: 0,0:00:12.00,0:00:14.00,Default,,0,0,0,0,,{\a6\a2}CASE 07 — duplicate legacy alignment tag
-Dialogue: 0,0:00:14.00,0:00:16.00,Default,,0,0,0,0,,{\b1}CASE 08 — bold{\b0} and not bold
+Dialogue: 0,0:00:14.00,0:00:16.00,Default,,0,0,0,0,,{\b1\b0}CASE 08 — contradictory bold
 Dialogue: 0,0:00:16.00,0:00:18.00,Default,,0,0,0,0,,{\blur(20)}CASE 09 — excessive blur, parenthesized
 Dialogue: 0,0:00:18.00,0:00:20.00,Default,,0,0,0,0,,{\blur15}CASE 10 — excessive blur, bare form
 Dialogue: 0,0:00:20.00,0:00:22.00,Default,,0,0,0,0,,{\frz30\fscx150\t(\fs20,\fs40,1)}CASE 11 — renderer-dependent combo

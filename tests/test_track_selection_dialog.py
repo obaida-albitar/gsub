@@ -26,15 +26,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _tracks(count, kind):
+def _tracks(count, kind, extractable=True):
     """Build fake track dicts shaped like VideoPlayerWidget's output."""
     return [
         {
             "id": i + 1,
             "index": i + 1,
-            "title": f"{kind} {i + 1}",
+            "title": None if kind == "unnamed" else f"{kind} {i + 1}",
             "language": "eng",
-            "codec": "aac" if kind == "audio" else "ass",
+            "codec": "aac" if kind == "audio" else ("hdmv_pgs_subtitle" if not extractable else "ass"),
+            "extractable": extractable,
         }
         for i in range(count)
     ]
@@ -104,8 +105,78 @@ class TestSelectionSignal:
         fired = []
         dlg.connect("tracks-selected", lambda d, a, s: fired.append((a, s)))
 
-        dlg.audio_check_group[1].set_active(True)  # audio track index 2
+        # audio_check_group[0] is "None / Mute" (-1); tracks follow at 1, 2.
+        dlg.audio_check_group[2].set_active(True)  # audio track index 2
         dlg.subtitle_check_group[2].set_active(True)  # subtitle track index 2
         dlg.on_select_clicked(None)
 
         assert fired == [(2, 2)]
+
+    def test_audio_none_mute_option_and_one_based_labels(self):
+        from gsub.widgets.dialogs import TrackSelectionDialog
+
+        window = Gtk.Window()
+        dlg = TrackSelectionDialog(
+            window,
+            [{"id": 1, "index": 1, "title": None, "language": "eng", "codec": "aac"}],
+            [{"id": 1, "index": 1, "title": None, "language": "eng", "codec": "hdmv_pgs_subtitle", "extractable": False}],
+            current_audio=1,
+            current_subtitle=-1,
+        )
+        fired = []
+        dlg.connect("tracks-selected", lambda d, a, s: fired.append((a, s)))
+
+        # Selecting "None / Mute" sets selected_audio to -1
+        dlg.audio_check_group[0].set_active(True)
+        assert dlg.selected_audio == -1
+
+        # Untitled audio track at index 1 is labeled "Track 1" (not "Track 2")
+        audio_row = dlg.audio_check_group[1].get_ancestor(Adw.ActionRow)
+        assert audio_row is not None
+        assert audio_row.get_title() == "Track 1"
+
+        # Selecting a non-extractable bitmap subtitle disables extract_row
+        dlg.subtitle_check_group[1].set_active(True)
+        assert dlg.selected_subtitle == 1
+        assert dlg.extract_row.get_sensitive() is False
+        assert dlg.get_extract_selected() is False
+
+        dlg.on_select_clicked(None)
+        assert fired == [(-1, 1)]
+        window.destroy()
+
+    def test_track_titles_and_subtitles_disable_pango_markup(self):
+        from gsub.widgets.dialogs import TrackSelectionDialog
+
+        window = Gtk.Window()
+        dlg = TrackSelectionDialog(
+            window,
+            [{
+                "id": 1,
+                "index": 1,
+                "title": "English <5.1 & Commentary>",
+                "language": "eng <orig>",
+                "codec": "dts & hd",
+            }],
+            [{
+                "id": 1,
+                "index": 1,
+                "title": "Arabic <Signs & Songs>",
+                "language": "ara <v2>",
+                "codec": "ass & utf8",
+                "extractable": True,
+            }],
+            current_audio=1,
+            current_subtitle=1,
+        )
+        try:
+            audio_row = dlg.audio_check_group[1].get_ancestor(Adw.ActionRow)
+            sub_row = dlg.subtitle_check_group[1].get_ancestor(Adw.ActionRow)
+            assert audio_row.get_use_markup() is False
+            assert sub_row.get_use_markup() is False
+            assert audio_row.get_title() == "English <5.1 & Commentary>"
+            assert audio_row.get_subtitle() == "eng <orig>, dts & hd"
+            assert sub_row.get_title() == "Arabic <Signs & Songs>"
+            assert sub_row.get_subtitle() == "ara <v2>, ass & utf8"
+        finally:
+            window.destroy()

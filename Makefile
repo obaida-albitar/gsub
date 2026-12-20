@@ -24,6 +24,25 @@ build-resources:
 		--sourcedir data/blueprints --sourcedir data data/gsub.gresource.xml
 	@echo "Built gsub/gsub.gresource"
 
+pot:
+	@command -v blueprint-compiler >/dev/null 2>&1 || { echo "blueprint-compiler not found."; exit 1; }
+	@command -v xgettext >/dev/null 2>&1 || { echo "xgettext not found."; exit 1; }
+	@tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	for f in data/blueprints/*.blp; do \
+		blueprint-compiler compile --output "$$tmpdir/$$(basename "$${f%.blp}.ui")" "$$f"; \
+	done; \
+	(cd "$$tmpdir" && LC_ALL=C ls -1 *.ui) > "$$tmpdir/ui_files.txt"; \
+	xgettext --language=Glade --from-code=UTF-8 --keyword=_ --keyword=C_:1c,2 \
+		--directory="$$tmpdir" --files-from="$$tmpdir/ui_files.txt" \
+		--package-name=gsub --package-version=$(VERSION) \
+		--output=po/gsub.pot; \
+	xgettext --language=Python --from-code=UTF-8 \
+		--keyword=_ --keyword=N_ --keyword=ngettext:1,2 \
+		--join-existing --package-name=gsub --package-version=$(VERSION) \
+		--files-from=po/POTFILES.in --output=po/gsub.pot; \
+	echo "Updated po/gsub.pot"
+
 install-desktop:
 	install -d $(PREFIX)/share/applications
 	install -m 644 data/$(APP_ID).desktop $(PREFIX)/share/applications/
@@ -138,6 +157,6 @@ clean:
 
 reinstall: uninstall install
 
-.PHONY: all install install-pip build-resources install-desktop install-icon \
+.PHONY: all install install-pip build-resources pot install-desktop install-icon \
 	clean-legacy update-cache uninstall reinstall test test-fast coverage lint \
 	fmt run clean flatpak bundle clean-flatpak flatpak-remote-add flatpak-remote-delete

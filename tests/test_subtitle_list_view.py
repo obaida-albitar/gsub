@@ -789,3 +789,72 @@ class TestParallelItemsAndScale:
         view.search_entry.set_text("Dialogue line 4999")
         assert view._search_matches == [4999]
         assert view._items[0].entry_text == "[Drawing]"
+
+
+class TestV9SubtitleListEnhancements:
+    def test_comment_layer_actor_stored_and_displayed(self):
+        from gsub.widgets.subtitle_list import SubtitleListView
+
+        doc = SubtitleDocument(format=SubtitleFormat.ASS)
+        doc.entries = [
+            SubtitleEntry(
+                1,
+                TimeCode.from_milliseconds(0),
+                TimeCode.from_milliseconds(1000),
+                "note",
+                style="Default",
+                layer=2,
+                actor="Alice",
+                effect="Scroll",
+                is_comment=True,
+            )
+        ]
+        window = Gtk.Window()
+        view = SubtitleListView()
+        window.set_child(view)
+        view.set_document(doc)
+
+        item = view.list_store.get_item(0)
+        assert item.entry_layer == 2
+        assert item.entry_actor == "Alice"
+        assert item.entry_effect == "Scroll"
+        assert item.entry_is_comment is True
+        assert item.matches_entry(doc.entries[0], fmt=SubtitleFormat.ASS)
+
+        timing_texts = []
+        fake_row = types.SimpleNamespace(
+            classes=set(),
+            index_label=types.SimpleNamespace(set_text=lambda _t: None),
+            text_label=types.SimpleNamespace(set_markup=lambda _t: None),
+            timing_label=types.SimpleNamespace(set_text=timing_texts.append),
+            add_css_class=lambda _c: None,
+            remove_css_class=lambda _c: None,
+        )
+        view._apply_item(item, fake_row)
+        assert "Comment" in timing_texts[0]
+        assert "L2" in timing_texts[0]
+        assert "Alice" in timing_texts[0]
+
+    def test_quick_find_strips_srt_html_and_centers_long_match(self):
+        long_text = "a" * 150 + " <i>needle</i> " + "b" * 30
+        view, _doc = _make_view([long_text])
+        view.search_entry.set_text("needle")
+        assert view._search_matches == [0]
+        displayed = view.list_store.get_item(0).entry_text
+        assert "needle" in displayed
+        assert len(displayed) <= 120
+
+    def test_select_entry_emits_single_selection_changed_without_transient_empty(self):
+        view, _doc = _make_view(["first", "second", "third"])
+        view.select_entry(0)
+        assert view.get_selected_positions() == [0]
+
+        emissions = []
+        view.connect(
+            "selection-changed",
+            lambda w: emissions.append(w.get_selected_positions()),
+        )
+        view.select_entry(2, clear_others=True)
+
+        assert emissions == [[2]]
+        assert view.get_selected_positions() == [2]
