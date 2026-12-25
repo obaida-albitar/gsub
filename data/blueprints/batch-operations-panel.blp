@@ -82,6 +82,27 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             }
           }
 
+          // --- Translate ---
+          Adw.PreferencesGroup translate_group {
+            title: _("Translate");
+
+            Adw.ActionRow translate_row {
+              title: _("Translate Subtitles…");
+              subtitle: _("Translate selected files using the configured provider");
+              activatable: true;
+
+              [prefix]
+              Image {
+                icon-name: "preferences-desktop-locale-symbolic";
+              }
+
+              [suffix]
+              Image {
+                icon-name: "go-next-symbolic";
+              }
+            }
+          }
+
           // --- Resolution ---
           Adw.PreferencesGroup resolution_group {
             title: _("Resolution");

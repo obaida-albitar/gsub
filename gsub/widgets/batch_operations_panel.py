@@ -35,6 +35,7 @@ class BatchOperationsPanel(Adw.Bin):
     - Time shift (offset in ms)
     - Target format conversion (SRT / ASS / SSA / WebVTT)
     - Batch Find & Replace trigger
+    - Batch Translate trigger
     - Resolution (PlayResX/PlayResY for ASS)
     - Batch style assignment (ASS/SSA)
     - Style properties (font size, font, colours, layout for ASS styles)
@@ -45,6 +46,7 @@ class BatchOperationsPanel(Adw.Bin):
     __gsignals__ = {
         'operations-changed': (GObject.SignalFlags.RUN_FIRST, None, ()),
         'find-replace-requested': (GObject.SignalFlags.RUN_FIRST, None, ()),
+        'translate-requested': (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
     groups_box = Gtk.Template.Child()
@@ -54,6 +56,8 @@ class BatchOperationsPanel(Adw.Bin):
     target_format_row = Gtk.Template.Child()
     find_replace_group = Gtk.Template.Child()
     find_replace_row = Gtk.Template.Child()
+    translate_group = Gtk.Template.Child()
+    translate_row = Gtk.Template.Child()
     resolution_group = Gtk.Template.Child()
     res_enable_row = Gtk.Template.Child()
     res_enable_switch = Gtk.Template.Child()
@@ -155,6 +159,7 @@ class BatchOperationsPanel(Adw.Bin):
         self.res_height_row.connect('changed', self._on_res_text_changed)
         self.res_enable_switch.connect('toggled', self._on_res_enable_toggled)
         self.assign_style_row.connect('notify::selected', self._on_assign_style_selected)
+        self.translate_row.connect('activated', lambda *_: self.emit('translate-requested'))
 
     def _on_offset_changed(self, *_args):
         current = self.get_time_shift_ms()
