@@ -342,7 +342,7 @@ def _prune_composite(
 ) -> bool:
     remaining = []
     for child in cmd._commands:
-        if isinstance(child, BatchOperationsCommand):
+        if callable(getattr(child, "remove_item_snapshots", None)):
             if child.remove_item_snapshots(removed_items):
                 remaining.append(child)
         elif isinstance(child, CompositeCommand):
@@ -366,7 +366,7 @@ def prune_batch_history(command_manager, removed_items) -> None:
     def _filter_stack(stack: list) -> list:
         kept = []
         for cmd in stack:
-            if isinstance(cmd, BatchOperationsCommand):
+            if callable(getattr(cmd, "remove_item_snapshots", None)):
                 if cmd.remove_item_snapshots(removed_list):
                     kept.append(cmd)
             elif isinstance(cmd, CompositeCommand):

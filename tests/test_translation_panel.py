@@ -1009,3 +1009,56 @@ class TestTranslationPanelReviewAndLifecycle:
 
         _wait_until(lambda: not panel.is_running)
         assert recorder["busy"] == [True, False]
+
+    def test_mid_run_structural_edits_use_snapshot_and_remap_by_entry_identity(
+        self, panel_factory
+    ):
+        e0 = _cue("First", 1000, 2000)
+        e1 = _cue("Second", 3000, 4000)
+        e2 = _cue("Third", 5000, 6000)
+        doc = _doc(e0, e1, e2)
+        session = TranslationSession()
+        started = threading.Event()
+        release = threading.Event()
+        seen_texts: list[str] = []
+
+        class SlowSnapshotService:
+            def translate_document(self, document, settings, *, indices=None, **_kwargs):
+                started.set()
+                release.wait(timeout=3.0)
+                # Must read the isolated snapshot even though live doc.entries changed.
+                seen_texts.extend(entry.text for entry in document.entries)
+                return TranslationRunResult(
+                    translations={
+                        i: f"T:{document.entries[i].text}" for i in (indices or [])
+                    }
+                )
+
+        panel, recorder = panel_factory(
+            document=doc,
+            session=session,
+            service=SlowSnapshotService(),
+        )
+        assert panel.start_translation() is True
+        assert started.wait(timeout=2.0)
+
+        # Mutate live document.entries mid-run: delete e0 and prepend a brand-new cue.
+        inserted = _cue("Inserted", 0, 500)
+        doc.entries.pop(0)  # removes e0
+        doc.entries.insert(0, inserted)  # [inserted, e1, e2]
+        doc.reindex()
+
+        release.set()
+        _wait_until(lambda: not panel.is_running)
+
+        # Worker saw the original 3-cue snapshot without crashing.
+        assert seen_texts == ["First", "Second", "Third"]
+        # Inserted cue untouched; deleted e0 skipped; e1 & e2 remapped to indices 1 & 2.
+        assert doc.entries[0] is inserted
+        assert doc.entries[0].text == "Inserted"
+        assert doc.entries[1] is e1
+        assert doc.entries[1].text == "T:Second"
+        assert doc.entries[2] is e2
+        assert doc.entries[2].text == "T:Third"
+        assert session.get_status(e1) == CueStatus.TRANSLATED
+        assert session.get_status(e2) == CueStatus.TRANSLATED

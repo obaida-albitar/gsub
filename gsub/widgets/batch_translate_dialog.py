@@ -17,6 +17,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 from gsub.commands.translation_commands import BatchTranslateCommand  # noqa: E402
 from gsub.resources import get_translator  # noqa: E402
 from gsub.translation.models import (  # noqa: E402
+    AuthError,
     LANGUAGES,
     PROVIDER_ORDER,
     SOURCE_LANGUAGES,
@@ -514,6 +515,7 @@ class BatchTranslateDialog(Adw.Dialog):
         self.close_button.connect("clicked", self._on_close_clicked)
         self.translate_button.connect("clicked", self._on_primary_action_clicked)
         self.connect("close-attempt", self._on_close_attempt)
+        self.connect("closed", self._on_dialog_closed)
 
     @staticmethod
     def _select_choice(
@@ -725,6 +727,18 @@ class BatchTranslateDialog(Adw.Dialog):
         if self._running:
             self.cancel()
 
+    def cancel_and_invalidate(self) -> None:
+        """Cancel any active worker and invalidate all late idle callbacks."""
+        self._run_id += 1
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self._running = False
+        self._cancel_event = None
+        self._worker_thread = None
+
+    def _on_dialog_closed(self, _dialog: Adw.Dialog) -> None:
+        self.cancel_and_invalidate()
+
     def _on_primary_action_clicked(self, _button: Gtk.Button) -> None:
         if self._running:
             self.cancel()
@@ -901,6 +915,35 @@ class BatchTranslateDialog(Adw.Dialog):
                         "cancelled",
                         _("Cancelled"),
                     )
+                break
+            except AuthError as exc:
+                err_msg = str(exc).strip() or _("Authentication failed")
+                failed_files += 1
+                file_errors[display_name] = err_msg
+                GLib.idle_add(
+                    self._on_file_status_update,
+                    run_id,
+                    idx,
+                    "failed",
+                    _("Failed: {error}").format(error=err_msg),
+                )
+                for rem_idx in range(idx + 1, total_files):
+                    rem_name = self._file_entries[rem_idx].display_name
+                    failed_files += 1
+                    file_errors[rem_name] = err_msg
+                    GLib.idle_add(
+                        self._on_file_status_update,
+                        run_id,
+                        rem_idx,
+                        "failed",
+                        _("Failed: {error}").format(error=err_msg),
+                    )
+                GLib.idle_add(
+                    self._on_overall_progress,
+                    run_id,
+                    1.0,
+                    _("Stopped — authentication error: {error}").format(error=err_msg),
+                )
                 break
             except Exception as exc:
                 err_msg = str(exc).strip() or exc.__class__.__name__

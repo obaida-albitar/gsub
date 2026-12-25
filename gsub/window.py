@@ -714,10 +714,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._cancel_compat_refresh()
         self._stop_recovery_timer()
         if getattr(self, "_translation_panel", None) is not None:
-            if self._translation_panel.is_running:
-                self._translation_panel.cancel_translation()
+            self._translation_panel.set_document(None, None)
         if getattr(self, "_batch_translate_dialog", None) is not None:
-            if self._batch_translate_dialog.is_running():
+            if hasattr(self._batch_translate_dialog, "cancel_and_invalidate"):
+                self._batch_translate_dialog.cancel_and_invalidate()
+            elif self._batch_translate_dialog.is_running():
                 self._batch_translate_dialog.cancel()
         if hasattr(self, "editor_panel") and self.editor_panel is not None:
             self.editor_panel.cleanup()
@@ -1630,10 +1631,21 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.file_label.set_text(name)
         self.file_label.set_visible(True)
 
+    def _is_translating(self) -> bool:
+        """Return True while an editor translation worker is actively running."""
+        return bool(
+            getattr(self, "_translation_busy", False)
+            or (
+                getattr(self, "_translation_panel", None) is not None
+                and self._translation_panel.is_running
+            )
+        )
+
     def _update_undo_redo_buttons(self):
         """Update undo/redo button sensitivity."""
-        self.undo_button.set_sensitive(self.command_manager.can_undo())
-        self.redo_button.set_sensitive(self.command_manager.can_redo())
+        translating = self._is_translating()
+        self.undo_button.set_sensitive(self.command_manager.can_undo() and not translating)
+        self.redo_button.set_sensitive(self.command_manager.can_redo() and not translating)
         self.batch_undo_button.set_sensitive(self.batch_command_manager.can_undo())
         self.batch_redo_button.set_sensitive(self.batch_command_manager.can_redo())
         in_compat = self.content_stack.get_visible_child_name() == "compatibility"
@@ -1642,7 +1654,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if self.current_view == "batch" and not blocked:
             can_undo = self.batch_command_manager.can_undo()
             can_redo = self.batch_command_manager.can_redo()
-        elif self.current_view == "editor" and not blocked:
+        elif self.current_view == "editor" and not blocked and not translating:
             can_undo = self.command_manager.can_undo()
             can_redo = self.command_manager.can_redo()
         else:
@@ -1714,37 +1726,35 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if action is not None:
                 action.set_enabled(not has_dialog)
 
-        for name in ("convert-to-srt", "convert-to-ass", "convert-to-vtt",
-                     "add-entry", "find", "quality-check", "translate",
-                     "export-encoding"):
+        for name in ("find", "quality-check", "translate", "export-encoding"):
             action = self._actions.get(name)
             if action is not None:
                 action.set_enabled(editor_doc)
 
-        translating = bool(
-            getattr(self, "_translation_busy", False)
-            or (
-                getattr(self, "_translation_panel", None) is not None
-                and self._translation_panel.is_running
-            )
-        )
-        for name in ("export-translated", "load-reference-subtitle"):
+        translating = self._is_translating()
+        editor_editable = editor_doc and not translating
+        for name in (
+            "convert-to-srt",
+            "convert-to-ass",
+            "convert-to-vtt",
+            "add-entry",
+            "export-translated",
+            "load-reference-subtitle",
+        ):
             action = self._actions.get(name)
             if action is not None:
-                action.set_enabled(editor_doc and not translating)
+                action.set_enabled(editor_editable)
 
         clear_ref_action = self._actions.get("clear-reference")
         if clear_ref_action is not None:
             clear_ref_action.set_enabled(
-                editor_doc
-                and self._translation_session.is_active
-                and not translating
+                editor_editable and self._translation_session.is_active
             )
 
         for name in ("reopen-encoding",):
             action = self._actions.get(name)
             if action is not None:
-                action.set_enabled(editor_doc and bool(self.current_file))
+                action.set_enabled(editor_editable and bool(self.current_file))
 
         batch_add_action = self._actions.get("batch-add-files")
         if batch_add_action is not None:
@@ -1758,13 +1768,13 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                      "wrap-ltr", "strip-bidi"):
             action = self._actions.get(name)
             if action is not None:
-                action.set_enabled(editor_doc and entry_count > 0)
+                action.set_enabled(editor_editable and entry_count > 0)
 
         for name in ("sort-by-time", "resolve-overlaps",
                      "enforce-min-gap", "snap-to-next"):
             action = self._actions.get(name)
             if action is not None:
-                action.set_enabled(editor_doc and entry_count >= 2)
+                action.set_enabled(editor_editable and entry_count >= 2)
 
         for name in (
             "seek-nudge-back",
@@ -1811,7 +1821,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         replace_action = self._actions.get("replace")
         if replace_action is not None:
             if in_editor:
-                replace_action.set_enabled(has_doc)
+                replace_action.set_enabled(has_doc and not translating)
             elif in_batch:
                 replace_action.set_enabled(bool(self.batch_file_list.get_selected_files()))
             else:
@@ -1839,11 +1849,13 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         in_batch = self.current_view == "batch" and not blocked
         has_doc = self.document is not None
         editor_doc = in_editor and has_doc
+        translating = self._is_translating()
+        editor_editable = editor_doc and not translating
         positions = (
             self.subtitle_list.get_selected_positions()
             if editor_doc else []
         )
-        has_selection = bool(positions)
+        has_selection = bool(positions) and not translating
         entry_count = len(self.document.entries) if has_doc else 0
 
         for name in ("remove-entry", "duplicate-entry"):
@@ -1852,14 +1864,15 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 action.set_enabled(has_selection)
 
         contiguous = (len(positions) >= 2
-                      and max(positions) - min(positions) + 1 == len(positions))
-        can_move_up = bool(positions) and min(positions) > 0
-        can_move_down = bool(positions) and max(positions) < entry_count - 1
-        for name, enabled in (("split-entry", len(positions) == 1),
+                      and max(positions) - min(positions) + 1 == len(positions)
+                      and not translating)
+        can_move_up = bool(positions) and min(positions) > 0 and not translating
+        can_move_down = bool(positions) and max(positions) < entry_count - 1 and not translating
+        for name, enabled in (("split-entry", len(positions) == 1 and not translating),
                               ("merge-entries", contiguous),
                               ("rebalance-text", has_selection),
-                              ("insert-above", len(positions) == 1),
-                              ("insert-below", len(positions) == 1),
+                              ("insert-above", len(positions) == 1 and not translating),
+                              ("insert-below", len(positions) == 1 and not translating),
                               ("move-up", can_move_up),
                               ("move-down", can_move_down)):
             action = self._actions.get(name)
@@ -1874,7 +1887,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         create_cue_action = self._actions.get("create-cue-at-playhead")
         if create_cue_action is not None:
-            create_cue_action.set_enabled(editor_doc and bool(self.current_video_file))
+            create_cue_action.set_enabled(editor_editable and bool(self.current_video_file))
 
         action = self._actions.get("go-to-time")
         if action is not None:
@@ -3007,8 +3020,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
     def _close_document_dialogs(self):
         self._cancel_compat_refresh()
         if self._translation_panel is not None:
-            if self._translation_panel.is_running:
-                self._translation_panel.cancel_translation()
+            self._translation_panel.set_document(None, None)
             self._translation_panel.close()
             if self._translation_panel.get_parent() is self.translation_container:
                 self.translation_container.remove(self._translation_panel)
@@ -3094,6 +3106,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if hasattr(self.editor_panel, "set_reference_busy"):
             self.editor_panel.set_reference_busy(self._translation_busy)
         self._update_document_actions()
+        self._update_undo_redo_buttons()
 
     def _ensure_translation_panel(self, *, show: bool = True):
         """Ensure an active translation session and TranslationPanel exist."""
@@ -3106,7 +3119,24 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._translation_session.snapshot_document(self.document)
 
         if self._translation_panel is None:
-            self._translation_panel = TranslationPanel(
+            panel_holder = []
+
+            def _apply_from_panel(translations, rtl_style_names, description):
+                panel = panel_holder[0] if panel_holder else None
+                if (
+                    panel is None
+                    or panel is not self._translation_panel
+                    or panel.document is not self.document
+                ):
+                    return False
+                return self._apply_translations(
+                    translations,
+                    rtl_style_names,
+                    description,
+                    source_document=panel.document,
+                )
+
+            panel = TranslationPanel(
                 self,
                 self.document,
                 self._translation_session,
@@ -3114,7 +3144,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 secret_store=self._secret_store,
                 service=self._translation_service,
                 on_select=self._select_issue_entry,
-                on_apply_translations=self._apply_translations,
+                on_apply_translations=_apply_from_panel,
                 on_revert_cue=self._revert_translated_cue,
                 on_settings_changed=self._on_translation_settings_changed,
                 on_open_preferences=lambda: self._open_preferences(
@@ -3128,6 +3158,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 on_busy_changed=self._on_translation_busy_changed,
                 on_close=self._show_subtitle_list,
             )
+            panel_holder.append(panel)
+            self._translation_panel = panel
             self.translation_container.append(self._translation_panel)
         else:
             if (
@@ -3187,9 +3219,13 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         translations: dict[int, str],
         rtl_style_names: list[str],
         description: str,
+        *,
+        source_document=None,
     ) -> bool:
         """Apply a batch of translated cues and optional ASS RTL encodings atomically."""
         if self.document is None or not translations:
+            return False
+        if source_document is not None and source_document is not self.document:
             return False
 
         self.editor_panel.flush_pending_changes()
@@ -4779,9 +4815,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 and not getattr(self, "_navigating_replace_match", False)
                 and hasattr(self._replace_dialog, "update_selection")):
             self._replace_dialog.update_selection(positions)
-        if self._translation_panel is not None:
+        if getattr(self, "_translation_panel", None) is not None:
             self._translation_panel.set_selected_indices(positions)
-        if len(positions) != 1:
+        if len(positions) != 1 and hasattr(self, "_sync_editor_reference_card"):
             self._sync_editor_reference_card()
 
     def _on_entry_selected(self, widget, position):
@@ -4802,7 +4838,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             else:
                 self.editor_panel.clear()
                 self.editor_panel.set_sensitive(False)
-            self._sync_editor_reference_card()
+            if hasattr(self, "_sync_editor_reference_card"):
+                self._sync_editor_reference_card()
             if self.video_player:
                 if hasattr(self.video_player, "set_selected_positions"):
                     self.video_player.set_selected_positions(positions)
@@ -4812,11 +4849,13 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if 0 <= position < len(self.document.entries):
             entry = self.document.entries[position]
             self.editor_panel.set_entry(entry, position)
-            self._sync_editor_reference_card()
+            if hasattr(self, "_sync_editor_reference_card"):
+                self._sync_editor_reference_card()
             if self.video_player:
                 self.video_player.set_selected_position(position)
         else:
-            self._sync_editor_reference_card()
+            if hasattr(self, "_sync_editor_reference_card"):
+                self._sync_editor_reference_card()
             if self.video_player:
                 # Selection lost (e.g. everything unselected): clear the region
                 # highlight too.

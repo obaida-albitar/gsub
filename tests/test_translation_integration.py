@@ -594,6 +594,91 @@ class TestEditorTranslationWorkflow:
         assert window.editor_panel.reference_card.get_visible() is False
         assert window.review_stack.get_visible_child_name() == "subtitles"
 
+    def test_document_switch_mid_run_never_corrupts_new_document_with_partial_batch(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "doc_a.srt", SRT_SAMPLE)
+        doc_a = window.document
+        window.subtitle_list.select_entry(0)
+        _pump()
+        _activate(window, "translate")
+        panel = window._translation_panel
+
+        # Force 2 batches (batch_size=1) so batch 1 completes before doc switch
+        # while batch 2 is blocked in-flight.
+        batch1_settings = TranslationSettings(
+            provider="google_free",
+            target_language="es",
+            batch_size=1,
+        )
+        panel.set_settings(batch1_settings)
+        window._on_translation_settings_changed(batch1_settings)
+
+        batch2_started = threading.Event()
+        release_batch2 = threading.Event()
+        worker_finished = threading.Event()
+        call_count = 0
+
+        def two_batch_translate(cues, settings, api_key, cancel_event=None):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return {c.index: f"DOC_A_TRANSLATED_{c.index}" for c in cues}
+            batch2_started.set()
+            release_batch2.wait(timeout=3.0)
+            worker_finished.set()
+            return {c.index: f"DOC_A_LATE_{c.index}" for c in cues}
+
+        monkeypatch.setattr(
+            get_provider("google_free"), "translate_batch", two_batch_translate
+        )
+
+        assert panel.start_translation() is True
+        assert batch2_started.wait(timeout=2.0)
+
+        # Structural mutating actions are disabled while translating.
+        for action_name in (
+            "add-entry",
+            "remove-entry",
+            "duplicate-entry",
+            "split-entry",
+            "sort-by-time",
+            "convert-to-ass",
+            "replace",
+            "undo",
+            "redo",
+        ):
+            assert window.lookup_action(action_name).get_enabled() is False, action_name
+
+        # Switch to a completely different document while batch 2 is still in-flight!
+        doc_b_content = (
+            "1\n00:00:01,000 --> 00:00:02,000\nFresh Doc B line 1\n\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nFresh Doc B line 2\n"
+        )
+        _open_temp_file(window, tmp_path, "doc_b.srt", doc_b_content)
+        doc_b = window.document
+        assert doc_b is not doc_a
+
+        # Release the old worker and drain all queued GLib idle callbacks.
+        release_batch2.set()
+        assert worker_finished.wait(timeout=2.0)
+        _pump(40)
+
+        # Doc B must remain 100% untouched by Doc A's late/partial translation!
+        assert doc_b.entries[0].text == "Fresh Doc B line 1"
+        assert doc_b.entries[1].text == "Fresh Doc B line 2"
+        assert doc_b.modified is False
+        # Guard in _apply_translations also rejects stale source_document explicitly.
+        assert (
+            window._apply_translations(
+                {0: "Stale"}, [], "Stale", source_document=doc_a
+            )
+            is False
+        )
+        assert doc_b.entries[0].text == "Fresh Doc B line 1"
+        # Structural actions are re-enabled once the new idle document is active.
+        assert window.lookup_action("add-entry").get_enabled() is True
+
 
 class TestBatchTranslationIntegration:
     def test_batch_translate_no_selection_shows_toast(self, window):

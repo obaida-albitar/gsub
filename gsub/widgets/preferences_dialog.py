@@ -179,6 +179,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._loading = False
         self._loading_api_key = False
         self._loaded_key_source: str = "none"
+        self._loaded_key_text: str = ""
         self._testing_connection = False
         self._test_request_id = 0
         self._reset_dialog = None
@@ -368,11 +369,13 @@ class PreferencesDialog(Adw.PreferencesDialog):
         try:
             if provider_id == "google_free":
                 self._loaded_key_source = "none"
+                self._loaded_key_text = ""
                 self.api_key_row.set_text("")
                 self.api_key_clear_button.set_sensitive(False)
             else:
                 stored_key, stored_source = self.secret_store.get_stored_key(provider_id)
                 self._loaded_key_source = stored_source
+                self._loaded_key_text = stored_key
                 self.api_key_row.set_text(stored_key)
                 self.api_key_clear_button.set_sensitive(bool(stored_key))
         finally:
@@ -711,9 +714,13 @@ class PreferencesDialog(Adw.PreferencesDialog):
         if provider_id == "google_free":
             return
         text = self.api_key_row.get_text()
-        result = self.secret_store.set_api_key(provider_id, text)
+        cleaned = text.strip()
+        if cleaned == self._loaded_key_text:
+            return
+        result = self.secret_store.set_api_key(provider_id, cleaned)
+        self._loaded_key_text = cleaned
         self._loaded_key_source = "none" if result == "cleared" else result
-        self.api_key_clear_button.set_sensitive(bool(text.strip()))
+        self.api_key_clear_button.set_sensitive(bool(cleaned))
         self._update_api_key_status(provider_id)
         self._reset_test_connection_ui()
         if callable(self._on_change):
@@ -730,6 +737,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
             self.api_key_row.set_text("")
         finally:
             self._loading_api_key = False
+        self._loaded_key_text = ""
         self._loaded_key_source = "none"
         self.api_key_clear_button.set_sensitive(False)
         self._update_api_key_status(provider_id)

@@ -727,3 +727,89 @@ def test_real_translation_service_integration(monkeypatch, tmp_path):
     assert [e.text for e in item1.document.entries] == ["Hello", "World"]
     assert [e.text for e in item2.document.entries] == ["Good night"]
 
+
+def test_force_close_invalidates_late_worker_callbacks(monkeypatch, tmp_path):
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+    item1 = _make_item(["Hello"], "/tmp/late.srt")
+
+    started = threading.Event()
+    release = threading.Event()
+    worker_done = threading.Event()
+
+    class BlockingService:
+        def translate_document(self, doc, settings, *, cancel_event=None, **_kwargs):
+            started.set()
+            release.wait(timeout=3.0)
+            worker_done.set()
+            return TranslationRunResult(translations={0: "Late translation"})
+
+    completed = []
+    win = Adw.Window()
+    dlg = BatchTranslateDialog(
+        [item1],
+        TranslationSettings(provider="google_free", target_language="es"),
+        secret_store=store,
+        service=BlockingService(),
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+    try:
+        dlg.present(win)
+        assert dlg.start_translation() is True
+        assert started.wait(timeout=2.0)
+
+        # Force-closing mid-run cancels and invalidates late callbacks.
+        dlg.force_close()
+        _pump_until(lambda: not dlg.is_running())
+        release.set()
+        assert worker_done.wait(timeout=2.0)
+
+        ctx = GLib.MainContext.default()
+        for _ in range(25):
+            ctx.iteration(False)
+
+        assert completed == []
+        assert item1.document.entries[0].text == "Hello"
+    finally:
+        release.set()
+        win.destroy()
+
+
+def test_auth_error_stops_batch_translation_early(monkeypatch, tmp_path):
+    from gsub.translation.models import AuthError
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+    item1 = _make_item(["One"], "/tmp/auth1.srt")
+    item2 = _make_item(["Two"], "/tmp/auth2.srt")
+    item3 = _make_item(["Three"], "/tmp/auth3.srt")
+
+    calls = []
+
+    class AuthFailingService:
+        def translate_document(self, doc, settings, **_kwargs):
+            calls.append(doc.file_path)
+            raise AuthError("Invalid API key (401)")
+
+    completed = []
+    dlg = BatchTranslateDialog(
+        [item1, item2, item3],
+        TranslationSettings(provider="google_free", target_language="fr"),
+        secret_store=store,
+        service=AuthFailingService(),
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+
+    assert dlg.start_translation() is True
+    assert _pump_until(lambda: len(completed) == 1)
+
+    # Stopped immediately after the first AuthError instead of retrying remaining files.
+    assert calls == ["/tmp/auth1.srt"]
+    cmd, _st, summary = completed[0]
+    assert cmd.changed is False
+    assert summary["failed_files"] == 3
+    assert len(summary["errors"]) == 3
+

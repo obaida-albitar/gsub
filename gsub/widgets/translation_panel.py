@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 from typing import Callable, Iterable, Optional
 
@@ -14,7 +15,7 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Adw, GLib, GObject, Gtk, Pango
 
 from gsub.bidi import detect_text_direction
-from gsub.models import SubtitleDocument, SubtitleFormat
+from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat
 from gsub.parsers.ass_tags import strip_override_blocks
 from gsub.parsers.ass_validator import find_styles_needing_rtl_encoding
 from gsub.resources import get_translator
@@ -958,6 +959,28 @@ class TranslationPanel(Gtk.Box):
         run_session = self.session
         run_settings = TranslationSettings.from_dict(self.settings.to_dict())
         run_entries = {idx: run_document.entries[idx] for idx in target_indices}
+        snapshot_entries = [
+            SubtitleEntry(
+                index=e.index,
+                start_time=e.start_time,
+                end_time=e.end_time,
+                text=e.text,
+                style=e.style,
+                layer=e.layer,
+                actor=e.actor,
+                effect=e.effect,
+                is_comment=e.is_comment,
+            )
+            for e in run_document.entries
+        ]
+        snapshot_document = SubtitleDocument(
+            format=run_document.format,
+            entries=snapshot_entries,
+            styles=[copy.deepcopy(s) for s in (run_document.styles or [])],
+            metadata=dict(run_document.metadata or {}),
+            file_path=run_document.file_path,
+            encoding=run_document.encoding,
+        )
         cancel_event = threading.Event()
 
         self._cancel_event = cancel_event
@@ -984,6 +1007,7 @@ class TranslationPanel(Gtk.Box):
             args=(
                 run_id,
                 run_document,
+                snapshot_document,
                 run_session,
                 run_entries,
                 target_indices,
@@ -1029,6 +1053,7 @@ class TranslationPanel(Gtk.Box):
         self,
         run_id: int,
         run_document: SubtitleDocument,
+        snapshot_document: SubtitleDocument,
         run_session: TranslationSession,
         run_entries: dict[int, object],
         target_indices: list[int],
@@ -1055,7 +1080,7 @@ class TranslationPanel(Gtk.Box):
 
         try:
             result = self.service.translate_document(
-                run_document,
+                snapshot_document,
                 run_settings,
                 indices=target_indices,
                 secret_store=self.secret_store,
@@ -1069,7 +1094,7 @@ class TranslationPanel(Gtk.Box):
                 errors=dict(accumulated_errors),
                 cancelled=True,
                 rtl_style_names=self._compute_fallback_rtl_styles(
-                    run_document, run_settings, accumulated_translations
+                    snapshot_document, run_settings, accumulated_translations
                 ),
             )
         except (AuthError, TranslationError) as exc:
@@ -1079,7 +1104,7 @@ class TranslationPanel(Gtk.Box):
                 errors=dict(accumulated_errors),
                 cancelled=cancel_event.is_set(),
                 rtl_style_names=self._compute_fallback_rtl_styles(
-                    run_document, run_settings, accumulated_translations
+                    snapshot_document, run_settings, accumulated_translations
                 ),
             )
         except Exception as exc:  # pragma: no cover - defensive guard
@@ -1089,7 +1114,7 @@ class TranslationPanel(Gtk.Box):
                 errors=dict(accumulated_errors),
                 cancelled=cancel_event.is_set(),
                 rtl_style_names=self._compute_fallback_rtl_styles(
-                    run_document, run_settings, accumulated_translations
+                    snapshot_document, run_settings, accumulated_translations
                 ),
             )
         else:
@@ -1166,32 +1191,61 @@ class TranslationPanel(Gtk.Box):
                 self.on_busy_changed(False)
             return GLib.SOURCE_REMOVE
 
-        # 1. Update session statuses before applying so any synchronous UI
-        #    refresh inside on_apply_translations sees accurate statuses.
-        for idx in result.translations:
+        # 1. Remap results onto live entry indices by object identity (skipping
+        #    any cues deleted mid-run) and update session statuses before apply.
+        live_index_by_id = {
+            id(live_entry): live_idx
+            for live_idx, live_entry in enumerate(run_document.entries)
+        }
+
+        remapped_translations: dict[int, str] = {}
+        for idx, translated_text in result.translations.items():
             entry = run_entries.get(idx)
-            if entry is not None:
-                run_session.mark_translated(entry)
+            if entry is None:
+                continue
+            live_idx = live_index_by_id.get(id(entry))
+            if live_idx is None:
+                continue
+            remapped_translations[live_idx] = translated_text
+            run_session.mark_translated(entry)
+
+        remapped_errors: dict[int, str] = {}
         for idx, err_msg in result.errors.items():
             entry = run_entries.get(idx)
-            if entry is not None:
-                run_session.mark_failed(entry, err_msg)
+            if entry is None:
+                continue
+            live_idx = live_index_by_id.get(id(entry))
+            if live_idx is None:
+                continue
+            remapped_errors[live_idx] = err_msg
+            run_session.mark_failed(entry, err_msg)
+
+        remapped_skipped: dict[int, str] = {}
         for idx, reason in result.skipped.items():
             entry = run_entries.get(idx)
-            if entry is not None:
-                run_session.mark_skipped(entry, reason)
+            if entry is None:
+                continue
+            live_idx = live_index_by_id.get(id(entry))
+            if live_idx is None:
+                continue
+            remapped_skipped[live_idx] = reason
+            run_session.mark_skipped(entry, reason)
+
+        result.translations = remapped_translations
+        result.errors = remapped_errors
+        result.skipped = remapped_skipped
 
         # 2. Apply ALL completed translations in ONE undoable batch call.
-        if result.translations and callable(self.on_apply_translations):
+        if remapped_translations and callable(self.on_apply_translations):
             description = self._format_apply_description(
-                len(result.translations),
+                len(remapped_translations),
                 run_settings.target_language,
                 single_cue_index=single_cue_index,
             )
             self._applying = True
             try:
                 self.on_apply_translations(
-                    dict(result.translations),
+                    dict(remapped_translations),
                     list(result.rtl_style_names),
                     description,
                 )

@@ -326,7 +326,9 @@ class TranslationService:
             raise AuthError(f"API key is required for {provider.display_name}.")
 
         result = TranslationRunResult()
-        n = len(document.entries)
+        entries = list(document.entries)
+        styles = list(document.styles)
+        n = len(entries)
         if indices is None:
             target_indices = list(range(n))
         else:
@@ -334,7 +336,7 @@ class TranslationService:
 
         fmt = document.format
         visible_lines: list[Optional[str]] = []
-        for entry in document.entries:
+        for entry in entries:
             if settings.skip_comments and getattr(entry, "is_comment", False):
                 visible_lines.append(None)
                 continue
@@ -343,7 +345,7 @@ class TranslationService:
 
         work_items: list[tuple[int, CueInput, ProtectedText]] = []
         for idx in target_indices:
-            entry = document.entries[idx]
+            entry = entries[idx]
             ok, reason = is_translatable_cue(
                 entry, fmt, skip_comments=settings.skip_comments
             )
@@ -465,11 +467,11 @@ class TranslationService:
             seen_styles: set[str] = set()
             rtl_styles: list[str] = []
             for idx in sorted(result.translations):
-                entry = document.entries[idx]
+                entry = entries[idx]
                 needed = find_styles_needing_rtl_encoding(
                     result.translations[idx],
                     entry.style,
-                    document.styles,
+                    styles,
                 )
                 for style_name in needed:
                     if style_name not in seen_styles:
