@@ -31,6 +31,11 @@ from .bulk_style_commands import (
     BulkUpdateStylePropsCommand,
 )
 
+from .translation_commands import (
+    BatchTranslateCommand,
+    TranslateEntriesCommand,
+)
+
 __all__ = [
     'Command',
     'CommandManager',
@@ -55,4 +60,6 @@ __all__ = [
     'BatchTimingFixCommand',
     'ScaleTimingCommand',
     'TransformTextCommand',
+    'TranslateEntriesCommand',
+    'BatchTranslateCommand',
 ]

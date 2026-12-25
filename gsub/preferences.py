@@ -12,6 +12,7 @@ import time
 from typing import Any, Optional
 
 from gsub.quality import QualitySettings
+from gsub.translation.models import TranslationSettings
 
 _APP_DIR_NAME = "gsub"
 _LEGACY_DIR_NAME = "subtitle-editor"
@@ -196,6 +197,11 @@ class AppPreferences:
     # Quality
     quality_settings: QualitySettings = field(default_factory=QualitySettings)
 
+    # Translation
+    translation_settings: TranslationSettings = field(
+        default_factory=TranslationSettings
+    )
+
     def __post_init__(self):
         if isinstance(self.color_scheme, str):
             scheme = self.color_scheme.strip().lower()
@@ -264,9 +270,17 @@ class AppPreferences:
                 self.quality_settings if isinstance(self.quality_settings, dict) else None
             )
 
+        if not isinstance(self.translation_settings, TranslationSettings):
+            self.translation_settings = TranslationSettings.from_dict(
+                self.translation_settings
+                if isinstance(self.translation_settings, dict)
+                else None
+            )
+
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["quality_settings"] = self.quality_settings.to_dict()
+        data["translation_settings"] = self.translation_settings.to_dict()
         return data
 
     @classmethod
@@ -279,6 +293,12 @@ class AppPreferences:
             q_raw
             if isinstance(q_raw, QualitySettings)
             else QualitySettings.from_dict(q_raw if isinstance(q_raw, dict) else None)
+        )
+        t_raw = values.get("translation_settings")
+        translation = (
+            t_raw
+            if isinstance(t_raw, TranslationSettings)
+            else TranslationSettings.from_dict(t_raw if isinstance(t_raw, dict) else None)
         )
         return cls(
             color_scheme=values.get("color_scheme", defaults.color_scheme),
@@ -326,6 +346,7 @@ class AppPreferences:
             subtitle_scale=values.get("subtitle_scale", defaults.subtitle_scale),
             player_muted=values.get("player_muted", defaults.player_muted),
             quality_settings=quality,
+            translation_settings=translation,
         )
 
 
@@ -335,6 +356,7 @@ def _overlay_player_conf(prefs: AppPreferences, conf: dict[str, str]) -> AppPref
         return AppPreferences.from_dict(prefs.to_dict())
     data = prefs.to_dict()
     data["quality_settings"] = prefs.quality_settings
+    data["translation_settings"] = prefs.translation_settings
     if "waveform_enabled" in conf:
         data["default_waveform_enabled"] = _coerce_bool(
             conf["waveform_enabled"], prefs.default_waveform_enabled
@@ -399,6 +421,8 @@ def load_preferences(config_dir: Optional[str] = None) -> AppPreferences:
 
     if "quality_settings" in config and "quality_settings" not in raw_prefs:
         raw_prefs["quality_settings"] = config["quality_settings"]
+    if "translation_settings" in config and "translation_settings" not in raw_prefs:
+        raw_prefs["translation_settings"] = config["translation_settings"]
 
     active_conf_path = os.path.join(active_dir, _PREFERENCES_FILENAME)
     if os.path.isfile(active_conf_path):
@@ -434,8 +458,10 @@ def save_preferences(prefs: AppPreferences, config_dir: Optional[str] = None) ->
     config = load_config_dict(config_dir)
     prefs_dict = prefs.to_dict()
     quality_dict = prefs_dict.pop("quality_settings")
+    translation_dict = prefs_dict.pop("translation_settings")
     config["preferences"] = prefs_dict
     config["quality_settings"] = quality_dict
+    config["translation_settings"] = translation_dict
     save_config_dict(config, config_dir)
 
     # Sync overlapping keys into preferences.conf while preserving existing keys
