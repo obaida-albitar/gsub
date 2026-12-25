@@ -228,7 +228,7 @@ def update_ass_preview(label: Gtk.Label, css_provider: Gtk.CssProvider, style: A
             css += f".ass-preview-label {{ {props}; }}\n"
             css += f".ass-preview-label > text {{ {props}; }}\n"
 
-        css_provider.load_from_data(css.encode('utf-8'))
+        css_provider.load_from_string(css)
 
     except Exception:
         label.set_attributes(None)

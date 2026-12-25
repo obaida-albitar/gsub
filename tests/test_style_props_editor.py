@@ -223,6 +223,33 @@ def test_unknown_encoding_shows_custom_entry_and_round_trips():
     assert editor.get_checked_props()['encoding'] == 74
 
 
+def test_encoding_minus_one_round_trips_in_style_props_editor_and_batch_dialog():
+    editor = _make_editor(styles=[ASSStyle(name="Default", encoding=-1)])
+    assert editor._choice_rows['encoding'].get_value() == -1
+    assert (
+        editor.encoding_row.get_selected_item().get_string()
+        == "Unicode / Auto BiDi (libass RTL)"
+    )
+
+    editor.encoding_check.set_active(True)
+    props = editor.get_checked_props()
+    assert props['encoding'] == -1
+    assert isinstance(props['encoding'], int)
+
+    # BatchStylePropsDialog applies encoding=-1 undoably.
+    doc = _ass_doc_with_entries()
+    assert doc.styles[0].encoding == 1
+    dialog = _make_props_dialog(doc)
+    dialog.style_props._choice_rows['encoding'].set_value(-1)
+    assert dialog.style_props.encoding_check.get_active() is True
+    dialog.on_apply(None)
+
+    assert doc.styles[0].encoding == -1
+    assert doc.styles[1].encoding == 1  # untouched
+    dialog.parent_window.command_manager.undo()
+    assert doc.styles[0].encoding == 1
+
+
 def test_reset_unticks_semantic_rows():
     editor = _make_editor()
     editor.alignment_check.set_active(True)

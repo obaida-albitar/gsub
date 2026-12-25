@@ -59,7 +59,12 @@ from gsub.preferences import (
     merge_player_conf,
     save_preferences,
 )
-from gsub.resources import get_ngettext, get_translator, template_resource_path
+from gsub.resources import (
+    apply_color_scheme,
+    get_ngettext,
+    get_translator,
+    template_resource_path,
+)
 from gsub.search import (
     SearchOptions,
     build_replace_command,
@@ -681,6 +686,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Cancel timers and in-flight background work before tearing down."""
         self._cancel_compat_refresh()
         self._stop_recovery_timer()
+        if hasattr(self, "editor_panel") and self.editor_panel is not None:
+            self.editor_panel.cleanup()
         super().destroy()
 
     @staticmethod
@@ -922,6 +929,12 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         transform_menu.append(_("Sentence case"), "win.transform-case-sentence")
         transform_menu.append(_("Strip Formatting Tags"), "win.strip-tags")
         transform_menu.append(_("Strip SDH Annotations"), "win.strip-sdh")
+        bidi_section = Gio.Menu()
+        bidi_section.append(_("Fix RTL Punctuation"), "win.fix-rtl-punctuation")
+        bidi_section.append(_("Wrap as RTL"), "win.wrap-rtl")
+        bidi_section.append(_("Wrap as LTR"), "win.wrap-ltr")
+        bidi_section.append(_("Strip BiDi Controls"), "win.strip-bidi")
+        transform_menu.append_section(_("RTL / BiDi"), bidi_section)
         cue_tools.append_submenu(_("Transform Text"), transform_menu)
         list_tools.append_section(None, cue_tools)
         timing_tools = Gio.Menu()
@@ -1298,6 +1311,22 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             "strip-sdh",
             lambda _a, _p: self._apply_transform_text("strip_sdh"),
         )
+        self._create_action(
+            "fix-rtl-punctuation",
+            lambda _a, _p: self._apply_transform_text("fix_rtl_punctuation"),
+        )
+        self._create_action(
+            "wrap-rtl",
+            lambda _a, _p: self._apply_transform_text("wrap_rtl"),
+        )
+        self._create_action(
+            "wrap-ltr",
+            lambda _a, _p: self._apply_transform_text("wrap_ltr"),
+        )
+        self._create_action(
+            "strip-bidi",
+            lambda _a, _p: self._apply_transform_text("strip_bidi"),
+        )
         self._create_action("ass-info", self._on_ass_info_styles)
         self._create_action("ass-styles", self._on_ass_styles)
         self._create_action("bulk-apply-style", self._on_bulk_apply_style)
@@ -1630,7 +1659,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         for name in ("time-shift", "scale-timing",
                      "transform-case-upper", "transform-case-lower",
                      "transform-case-title", "transform-case-sentence",
-                     "strip-tags", "strip-sdh"):
+                     "strip-tags", "strip-sdh",
+                     "fix-rtl-punctuation", "wrap-rtl",
+                     "wrap-ltr", "strip-bidi"):
             action = self._actions.get(name)
             if action is not None:
                 action.set_enabled(editor_doc and entry_count > 0)
@@ -1921,12 +1952,19 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
     def _apply_preferences(self, prefs: AppPreferences, *, sync_player_prefs: bool = True):
         """Apply updated AppPreferences live across all active components."""
         self._preferences = prefs
+        apply_color_scheme(prefs.color_scheme)
         if hasattr(self, "_update_recovery_timer"):
             self._update_recovery_timer()
         if hasattr(self.editor_panel, "set_quality_settings"):
             self.editor_panel.set_quality_settings(
                 prefs.quality_settings,
                 highlight_live=prefs.highlight_quality_issues_live,
+            )
+        if hasattr(self.editor_panel, "set_spellcheck_settings"):
+            self.editor_panel.set_spellcheck_settings(
+                enabled=prefs.spellcheck_enabled,
+                language=prefs.spellcheck_language,
+                config_dir=self._get_config_dir(),
             )
         quality_dialog = getattr(self, "_quality_dialog", None)
         if quality_dialog is not None and hasattr(quality_dialog, "set_settings"):
@@ -2318,10 +2356,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _show_error(self, message: str):
         """Show an error dialog."""
-        dialog = Adw.MessageDialog.new(self, message, "")
+        dialog = Adw.AlertDialog.new(message, None)
         dialog.add_response("ok", _("OK"))
         dialog.set_default_response("ok")
-        dialog.present()
+        dialog.set_close_response("ok")
+        dialog.present(self)
 
     # Action callbacks
 
@@ -3205,7 +3244,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._show_toast(_("No subtitles needed snapping"))
 
     def _apply_transform_text(self, mode: str):
-        """Apply a text transformation (case, strip tags, strip SDH)."""
+        """Apply a text transformation (case, strip tags, strip SDH, RTL / BiDi)."""
         if not self.document or not self.document.entries:
             return
         self.editor_panel.flush_pending_changes()
@@ -3767,17 +3806,18 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_about(self, action, param):
         """Show about dialog."""
-        about = Adw.AboutWindow(
-            transient_for=self,
+        about = Adw.AboutDialog(
             application_name="Gsub",
             application_icon="io.github.obaidaalbitar.gsub",
             developer_name="Gsub Contributors",
             version=__version__,
             license_type=Gtk.License.GPL_3_0,
             developers=["Gsub Contributors"],
-            comments=_("A modern subtitle editor")
+            comments=_("A modern subtitle editor"),
+            website="https://github.com/obaida-albitar/gsub",
+            issue_url="https://github.com/obaida-albitar/gsub/issues",
         )
-        about.present()
+        about.present(self)
     
     def _on_show_shortcuts(self, action, param):
         """Show keyboard shortcuts dialog."""
@@ -4436,6 +4476,33 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             cmds.append(EditTextCommand(self.document, pos, new_text))
             self._show_toast(_("Fixed: \\blur clamped"))
 
+        elif kind == "encoding":
+            style_name = fix.get("style") or ""
+            target_encoding = fix.get("encoding", -1)
+            style = (self.document.get_style_by_name(style_name)
+                     if style_name else None)
+            if style is None:
+                self._show_toast(_("Could not determine the style for this fix."))
+                return
+            if style.encoding == target_encoding:
+                self._show_toast(_("Nothing to fix"))
+                return
+            new_styles = [copy.deepcopy(s) for s in self.document.styles]
+            for s in new_styles:
+                if s.name == style_name:
+                    s.encoding = target_encoding
+            cmds.append(ReplaceASSHeaderCommand(
+                self.document,
+                metadata=self.document.metadata,
+                aegisub_project_garbage=getattr(
+                    self.document, 'aegisub_project_garbage', {}),
+                styles=new_styles,
+            ))
+            if target_encoding == -1:
+                self._show_toast(_("Fixed: encoding set to -1 (Unicode / Auto BiDi)"))
+            else:
+                self._show_toast(_("Fixed: encoding set to %d") % target_encoding)
+
         else:
             self._show_toast(_("No automatic fix available for this issue."))
             return
@@ -4522,6 +4589,15 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 clamped = clamp_blur(current_text)
                 if clamped != current_text:
                     text_updates[idx] = clamped
+            elif kind == "encoding":
+                style_name = fix.get("style") or ""
+                target_encoding = fix.get("encoding", -1)
+                if not style_name:
+                    continue
+                for s in new_styles:
+                    if s.name == style_name and s.encoding != target_encoding:
+                        s.encoding = target_encoding
+                        styles_dirty = True
 
         cmds = []
         if styles_dirty:

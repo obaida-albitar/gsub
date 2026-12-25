@@ -282,6 +282,8 @@ def test_mapped_batch_row_focuses_checkbox_and_keeps_it_interactive(capfd):
         assert window.get_mapped()
         row = next(widget for widget in descendants(file_list.list_view)
                    if isinstance(widget, BatchFileRow))
+        assert isinstance(row, Gtk.Box)
+        assert not isinstance(row, Adw.ActionRow)
         assert row.grab_focus()
         pump()
         assert window.get_focus() is row.check
@@ -296,7 +298,10 @@ def test_mapped_batch_row_focuses_checkbox_and_keeps_it_interactive(capfd):
     finally:
         window.destroy()
         pump()
-    assert "gtk_list_box_row_grab_focus" not in capfd.readouterr().err
+    err = capfd.readouterr().err
+    assert "gtk_list_box_row_grab_focus" not in err
+    assert "Adwaita-WARNING" not in err
+    assert "can only be placed into GtkListBox" not in err
 
 
 def test_batch_file_list_select_all_deselect_all_duplicate_and_signals():

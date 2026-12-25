@@ -23,6 +23,8 @@ class SaveWorkflowMixin:
 
     def _init_save_workflow(self):
         self._save_guard_active = False
+        self._save_guard_dialog = None
+        self._recovery_dialog = None
         self._close_confirmed = False
         self._recovery_store = RecoveryStore(os.path.join(self._get_config_dir(), "recovery"))
         # Previous sessions live separately from the current session, so
@@ -71,6 +73,26 @@ class SaveWorkflowMixin:
                 GLib.source_remove(debounce)
                 self._recovery_debounce_id = None
 
+    def _connect_alert_response(self, dialog, callback, *, ref_attr=None):
+        """Connect to Adw.AlertDialog::response so the callback fires at most once."""
+        handled = False
+        handler_id = None
+
+        def _once(dlg, response):
+            nonlocal handled, handler_id
+            if handled:
+                return
+            handled = True
+            if handler_id is not None and hasattr(dlg, "disconnect"):
+                dlg.disconnect(handler_id)
+                handler_id = None
+            if ref_attr is not None and getattr(self, ref_attr, None) is dlg:
+                setattr(self, ref_attr, None)
+            callback(dlg, response)
+
+        handler_id = dialog.connect("response", _once)
+        return handler_id
+
     def _dirty_batch_items(self):
         return [item for item in self.batch_file_list.get_all_files()
                 if item.modified or item.document.modified]
@@ -100,7 +122,7 @@ class SaveWorkflowMixin:
         body = _("Save changes before continuing?\n") + "\n".join(names[:8])
         if len(names) > 8:
             body += "\n" + _("…and %d more files") % (len(names) - 8)
-        dialog = Adw.MessageDialog.new(self, _("Unsaved Changes"), body)
+        dialog = Adw.AlertDialog.new(_("Unsaved Changes"), body)
         dialog.add_response("save", _("Save All") if len(names) > 1 else _("Save"))
         dialog.add_response("discard", _("Discard"))
         dialog.add_response("cancel", _("Cancel"))
@@ -108,11 +130,19 @@ class SaveWorkflowMixin:
         dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("save")
         dialog.set_close_response("cancel")
-        dialog.connect("response", lambda _dialog, response:
-                       self._resolve_unsaved_response(response, continuation, include_batch,
-                                                      include_editor, on_decline=on_decline))
+        self._connect_alert_response(
+            dialog,
+            lambda _dialog, response: self._resolve_unsaved_response(
+                response,
+                continuation,
+                include_batch,
+                include_editor,
+                on_decline=on_decline,
+            ),
+            ref_attr="_save_guard_dialog",
+        )
         self._save_guard_dialog = dialog
-        dialog.present()
+        dialog.present(self)
         return False
 
     def _resolve_unsaved_response(
@@ -190,8 +220,7 @@ class SaveWorkflowMixin:
             return
         self._snapshot_recovery()
         self._save_guard_active = True
-        dialog = Adw.MessageDialog.new(
-            self,
+        dialog = Adw.AlertDialog.new(
             _("Unsaved Changes"),
             _("Save changes to %d file(s) before removing them?") % len(dirty),
         )
@@ -210,9 +239,9 @@ class SaveWorkflowMixin:
                 self._mark_recovery_dirty()
                 self._snapshot_recovery()
 
-        dialog.connect("response", respond)
+        self._connect_alert_response(dialog, respond, ref_attr="_save_guard_dialog")
         self._save_guard_dialog = dialog
-        dialog.present()
+        dialog.present(self)
 
     def _batch_save_plan(self, items, protected_document=None, target_paths=None):
         """Reject different unsaved versions targeting the same physical file."""
@@ -395,8 +424,7 @@ class SaveWorkflowMixin:
             GLib.idle_add(self._offer_recovery)
             return GLib.SOURCE_REMOVE
         count = int(session.editor is not None) + len(session.batch)
-        dialog = Adw.MessageDialog.new(
-            self,
+        dialog = Adw.AlertDialog.new(
             _("Restore Unsaved Work?"),
             _("Recovery copies of %d unsaved document(s) are available. "
               "Restoring them will not change the original files.") % count,
@@ -430,9 +458,9 @@ class SaveWorkflowMixin:
                     self._show_error(_("Could not discard recovery copies: %s") % error)
             GLib.idle_add(self._offer_recovery)
 
-        dialog.connect("response", respond)
+        self._connect_alert_response(dialog, respond, ref_attr="_recovery_dialog")
         self._recovery_dialog = dialog
-        dialog.present()
+        dialog.present(self)
         return GLib.SOURCE_REMOVE
 
     def _restore_recovery(self, session):

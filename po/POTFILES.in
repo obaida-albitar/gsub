@@ -12,6 +12,7 @@ gsub/widgets/find_replace_dialog.py
 gsub/widgets/preferences_dialog.py
 gsub/widgets/quality_panel.py
 gsub/widgets/style_props_editor.py
+gsub/widgets/style_widgets.py
 gsub/widgets/tag_editor.py
 gsub/widgets/timestamp_popover.py
 gsub/widgets/video_player.py

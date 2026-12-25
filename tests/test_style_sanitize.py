@@ -256,6 +256,72 @@ class TestAssStyleSanitization:
         round_tripped = ASSStyle.from_fields(style.to_fields())
         assert round_tripped == style
 
+    @pytest.mark.unit
+    @pytest.mark.models
+    def test_encoding_minus_one_preserved_and_bounds_clamped(self):
+        warnings = []
+        style = ASSStyle.from_fields({'name': 'RTL', 'encoding': '-1'}, warnings=warnings)
+        assert style.encoding == -1
+        assert warnings == []
+
+        # to_fields -> from_fields and to_ass_string / to_ssa_string preserve -1.
+        round_tripped = ASSStyle.from_fields(style.to_fields(), warnings=warnings)
+        assert round_tripped.encoding == -1
+        assert warnings == []
+        assert style.to_ass_string().endswith(',-1')
+        assert style.to_ssa_string().endswith(',-1')
+
+        # Values below -1 clamp to -1; values above 255 clamp to 255.
+        low_warnings = []
+        too_low = ASSStyle.from_fields({'name': 'Low', 'encoding': '-2'}, warnings=low_warnings)
+        assert too_low.encoding == -1
+        assert any('Encoding' in w and '-1' in w for w in low_warnings)
+
+        high_warnings = []
+        too_high = ASSStyle.from_fields({'name': 'High', 'encoding': '300'}, warnings=high_warnings)
+        assert too_high.encoding == 255
+        assert any('Encoding' in w and '255' in w for w in high_warnings)
+
+    @pytest.mark.parser
+    @pytest.mark.unit
+    def test_encoding_minus_one_full_parse_serialize_round_trip(self):
+        from gsub.converters.format_converter import FormatConverter
+        from gsub.models import SubtitleFormat
+
+        ass_content = """[Script Info]
+Title: RTL Whole Text Layout
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,-1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,مرحبا {\\c&H0000FF&}بالعالم
+"""
+        warnings = []
+        doc = ASSParser.parse(ass_content, warnings)
+        assert warnings == []
+        assert doc.styles[0].encoding == -1
+
+        serialized = ASSParser.serialize(doc)
+        assert ",10,10,10,-1\n" in serialized
+
+        reparsed_warnings = []
+        reparsed = ASSParser.parse(serialized, reparsed_warnings)
+        assert reparsed_warnings == []
+        assert reparsed.styles[0].encoding == -1
+
+        # Converting ASS -> SSA -> ASS also preserves Encoding = -1.
+        ssa_doc = FormatConverter.convert(doc, SubtitleFormat.SSA)
+        assert ssa_doc.styles[0].encoding == -1
+        ssa_text = ASSParser.serialize(ssa_doc)
+        ssa_warnings = []
+        reparsed_ssa = ASSParser.parse(ssa_text, ssa_warnings)
+        assert ssa_warnings == []
+        assert reparsed_ssa.styles[0].encoding == -1
+
 
 class TestAssParserRobustness:
     """ASSParser should never crash on malformed style values."""

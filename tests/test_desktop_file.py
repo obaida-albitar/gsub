@@ -124,8 +124,8 @@ def test_i18n_potfiles_makefile_and_locale_discovery(tmp_path, monkeypatch):
         if line.strip() and not line.strip().startswith("#")
     ]
     assert "gsub/shortcuts.py" in potfiles
+    assert "gsub/widgets/style_widgets.py" in potfiles
     assert "gsub/widgets/home_screen.py" not in potfiles
-    assert "gsub/widgets/style_widgets.py" not in potfiles
 
     makefile = (repo / "Makefile").read_text(encoding="utf-8")
     assert "--keyword=N_" in makefile

@@ -66,6 +66,12 @@ def pump():
         context.iteration(False)
 
 
+def respond_alert(dialog, response):
+    """Trigger an Adw.AlertDialog response and dismiss it like a button click."""
+    dialog.emit("response", response)
+    dialog.force_close()
+
+
 @pytest.fixture(scope="module")
 def workflow_window(tmp_path_factory):
     directory = tmp_path_factory.mktemp("workflow-config")
@@ -383,7 +389,7 @@ def offer_single_workspace_recovery(win, tmp_path, workspace):
         store.save(recovered)
     win._pending_recovery_stores = [store]
     win._offer_recovery()
-    win._recovery_dialog.response("restore")
+    respond_alert(win._recovery_dialog, "restore")
     return store
 
 
@@ -398,7 +404,7 @@ def test_restore_discard_targets_only_workspace_being_replaced(window, tmp_path,
         assert batch_path.name in body and editor_path.name not in body
     else:
         assert editor_path.name in body and batch_path.name not in body
-    window._save_guard_dialog.response("discard")
+    respond_alert(window._save_guard_dialog, "discard")
     pump()
     assert not window._save_guard_active
     assert not pending.path.exists()
@@ -421,7 +427,7 @@ def test_restore_discard_targets_only_workspace_being_replaced(window, tmp_path,
 def test_cancel_restore_keeps_both_workspaces_dirty_and_pending_copy(window, tmp_path, workspace):
     _, _, editor, batch_item = dirty_both_workspaces(window, tmp_path)
     pending = offer_single_workspace_recovery(window, tmp_path, workspace)
-    window._save_guard_dialog.response("cancel")
+    respond_alert(window._save_guard_dialog, "cancel")
     pump()
     assert window.document is editor and editor.modified
     assert window.batch_file_list.get_all_files()[0] is batch_item
@@ -439,7 +445,7 @@ def test_failed_restore_retains_current_editor_batch_and_both_recovery_copies(wi
 
     monkeypatch.setattr(window.video_player, "set_document", fail_set_document)
     pending = offer_single_workspace_recovery(window, tmp_path, "editor")
-    window._save_guard_dialog.response("discard")
+    respond_alert(window._save_guard_dialog, "discard")
     pump()
     assert window.document is editor
     assert editor.modified
@@ -472,8 +478,8 @@ def test_partial_batch_restore_failure_rolls_back_both_workspaces_and_undo_histo
     monkeypatch.setattr(window.batch_file_list, "add_file", fail_recovered_batch)
     window._pending_recovery_stores = [pending]
     window._offer_recovery()
-    window._recovery_dialog.response("restore")
-    window._save_guard_dialog.response("discard")
+    respond_alert(window._recovery_dialog, "restore")
+    respond_alert(window._save_guard_dialog, "discard")
     pump()
     assert window.document is editor and editor.modified
     assert editor.entries[0].text == "Current unsaved editor work"
@@ -530,7 +536,7 @@ def test_new_waits_for_real_save_chooser_callback_and_saves_latest_edit(window, 
     target = tmp_path / "untitled-saved.srt"
     captured = capture_save_chooser(monkeypatch, target)
     activate(window, "new")
-    window._save_guard_dialog.response("save")
+    respond_alert(window._save_guard_dialog, "save")
     assert window.document is old_document
     assert window._save_guard_active and window._save_dialog_pending
     window.editor_panel.text_buffer.set_text("Latest edit before finishing Save As")

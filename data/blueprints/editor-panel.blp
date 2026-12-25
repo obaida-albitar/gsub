@@ -49,67 +49,172 @@ template $GsubEditorPanel : Gtk.Box {
               icon-name: "text-editor-symbolic";
             }
 
-            // Compact SRT/VTT formatting toolbar (hidden for ASS/SSA).
-            Box srt_format_bar {
-              orientation: horizontal;
-              spacing: 4;
+            // Unified text editor card: compact vertically centered toolbar
+            // directly above the TextView inside a single card.
+            Box text_editor_card {
+              orientation: vertical;
+              overflow: hidden;
               margin-start: 12;
               margin-end: 12;
-              margin-top: 6;
-              visible: false;
-
-              Button srt_bold_btn {
-                icon-name: "format-text-bold-symbolic";
-                tooltip-text: _("Bold (<b>)");
-                styles ["flat"]
-                clicked => $on_srt_bold();
-              }
-
-              Button srt_italic_btn {
-                icon-name: "format-text-italic-symbolic";
-                tooltip-text: _("Italic (<i>)");
-                styles ["flat"]
-                clicked => $on_srt_italic();
-              }
-
-              Button srt_underline_btn {
-                icon-name: "format-text-underline-symbolic";
-                tooltip-text: _("Underline (<u>)");
-                styles ["flat"]
-                clicked => $on_srt_underline();
-              }
-
-              Button srt_color_btn {
-                label: _("Color");
-                tooltip-text: _("Font Color (<font>)");
-                styles ["flat"]
-                clicked => $on_srt_color();
-              }
-            }
-
-            // Text editor — a full-width row of the expander (matches the
-            // original add_row(text_scroll)). It must NOT be a [suffix] of an
-            // ActionRow, which constrains it to a narrow right-aligned slot.
-            ScrolledWindow text_scroll {
-              styles ["card"]
-              min-content-height: 150;
-              max-content-height: 300;
-              hscrollbar-policy: never;
-              vscrollbar-policy: automatic;
-              margin-start: 12;
-              margin-end: 12;
-              margin-top: 6;
+              margin-top: 8;
               margin-bottom: 12;
+              styles ["card"]
 
-              child: TextView text_view {
-                wrap-mode: word_char;
-                pixels-above-lines: 8;
-                pixels-below-lines: 8;
-                left-margin: 16;
-                right-margin: 16;
-                top-margin: 16;
-                bottom-margin: 16;
-              };
+              // Editor text toolbar: SRT/VTT formatting controls on the start
+              // (or a subtle Direction caption for ASS/SSA) and compact
+              // RTL/BiDi direction + RLM controls on the end.
+              Box text_toolbar {
+                orientation: horizontal;
+                spacing: 8;
+                valign: center;
+                styles ["editor-text-toolbar"]
+
+                // Compact SRT/VTT formatting toolbar (hidden for ASS/SSA).
+                Box srt_format_bar {
+                  orientation: horizontal;
+                  spacing: 2;
+                  valign: center;
+                  visible: false;
+
+                  Button srt_bold_btn {
+                    icon-name: "format-text-bold-symbolic";
+                    tooltip-text: _("Bold (<b>)");
+                    valign: center;
+                    focus-on-click: false;
+                    styles ["flat"]
+                    clicked => $on_srt_bold();
+                  }
+
+                  Button srt_italic_btn {
+                    icon-name: "format-text-italic-symbolic";
+                    tooltip-text: _("Italic (<i>)");
+                    valign: center;
+                    focus-on-click: false;
+                    styles ["flat"]
+                    clicked => $on_srt_italic();
+                  }
+
+                  Button srt_underline_btn {
+                    icon-name: "format-text-underline-symbolic";
+                    tooltip-text: _("Underline (<u>)");
+                    valign: center;
+                    focus-on-click: false;
+                    styles ["flat"]
+                    clicked => $on_srt_underline();
+                  }
+
+                  Button srt_color_btn {
+                    label: _("Color");
+                    tooltip-text: _("Font Color (<font>)");
+                    valign: center;
+                    focus-on-click: false;
+                    styles ["flat"]
+                    clicked => $on_srt_color();
+                  }
+                }
+
+                // Subtle left-side label shown when SRT formatting bar is hidden
+                // (ASS/SSA), keeping the toolbar balanced and self-explanatory.
+                Box bidi_label_box {
+                  orientation: horizontal;
+                  spacing: 6;
+                  valign: center;
+                  margin-start: 2;
+
+                  Image {
+                    icon-name: "format-text-direction-symbolic";
+                    pixel-size: 16;
+                    valign: center;
+                    styles ["dim-label"]
+                  }
+
+                  Label {
+                    label: _("Direction");
+                    valign: center;
+                    styles ["dim-label", "caption-heading"]
+                  }
+                }
+
+                Box {
+                  hexpand: true;
+                }
+
+                Box bidi_controls_bar {
+                  orientation: horizontal;
+                  spacing: 6;
+                  valign: center;
+
+                  Box direction_toggle_box {
+                    orientation: horizontal;
+                    valign: center;
+                    styles ["linked", "editor-dir-toggle"]
+
+                    ToggleButton dir_auto_btn {
+                      label: _("Auto");
+                      tooltip-text: _("Automatic text direction");
+                      active: true;
+                      valign: center;
+                      focus-on-click: false;
+                      toggled => $on_dir_auto_toggled();
+                    }
+
+                    ToggleButton dir_ltr_btn {
+                      label: _("LTR");
+                      tooltip-text: _("Force Left-to-Right text direction");
+                      group: dir_auto_btn;
+                      valign: center;
+                      focus-on-click: false;
+                      toggled => $on_dir_ltr_toggled();
+                    }
+
+                    ToggleButton dir_rtl_btn {
+                      label: _("RTL");
+                      tooltip-text: _("Force Right-to-Left text direction");
+                      group: dir_auto_btn;
+                      valign: center;
+                      focus-on-click: false;
+                      toggled => $on_dir_rtl_toggled();
+                    }
+                  }
+
+                  Separator {
+                    orientation: vertical;
+                    margin-top: 4;
+                    margin-bottom: 4;
+                  }
+
+                  Button insert_rlm_btn {
+                    label: _("RLM");
+                    tooltip-text: _("Insert Right-to-Left Mark (RLM)");
+                    valign: center;
+                    focus-on-click: false;
+                    styles ["flat", "editor-rlm-btn"]
+                    clicked => $on_insert_rlm();
+                  }
+                }
+              }
+
+              Separator text_toolbar_sep {
+                orientation: horizontal;
+              }
+
+              // Text editor — full-width inside the unified card.
+              ScrolledWindow text_scroll {
+                min-content-height: 150;
+                max-content-height: 300;
+                hscrollbar-policy: never;
+                vscrollbar-policy: automatic;
+
+                child: TextView text_view {
+                  wrap-mode: word_char;
+                  pixels-above-lines: 8;
+                  pixels-below-lines: 8;
+                  left-margin: 14;
+                  right-margin: 14;
+                  top-margin: 12;
+                  bottom-margin: 14;
+                };
+              }
             }
           }
 

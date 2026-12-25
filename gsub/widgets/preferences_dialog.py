@@ -11,6 +11,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, GObject, Gtk  # noqa: E402
 
+from gsub import spellcheck  # noqa: E402
 from gsub.preferences import (  # noqa: E402
     AppPreferences,
     load_preferences,
@@ -20,6 +21,12 @@ from gsub.quality import QualitySettings  # noqa: E402
 from gsub.resources import N_, get_translator, template_resource_path  # noqa: E402
 
 _ = get_translator()
+
+COLOR_SCHEME_CHOICES: tuple[tuple[str, str], ...] = (
+    ("system", N_("Follow System")),
+    ("light", N_("Light")),
+    ("dark", N_("Dark")),
+)
 
 FORMAT_CHOICES: tuple[tuple[str, str], ...] = (
     ("srt", N_("SubRip (.srt)")),
@@ -47,7 +54,7 @@ ENCODING_CHOICES: tuple[tuple[str, str], ...] = (
 
 @Gtk.Template(resource_path=template_resource_path("preferences-dialog"))
 class PreferencesDialog(Adw.PreferencesDialog):
-    """Unified Preferences dialog for General, Editor & ASS, Video & Timeline, and Quality."""
+    """Unified Preferences dialog for General, Editor, Playback, and Quality."""
 
     __gtype_name__ = "GsubPreferencesDialog"
 
@@ -56,21 +63,25 @@ class PreferencesDialog(Adw.PreferencesDialog):
     }
 
     # General
+    color_scheme_row = Gtk.Template.Child()
     default_new_format_row = Gtk.Template.Child()
     default_encoding_row = Gtk.Template.Child()
     recent_files_limit_row = Gtk.Template.Child()
     autosave_enabled_row = Gtk.Template.Child()
     autosave_interval_row = Gtk.Template.Child()
+    reset_defaults_row = Gtk.Template.Child()
 
-    # Editor & ASS
+    # Editor
     undo_coalesce_row = Gtk.Template.Child()
     live_quality_row = Gtk.Template.Child()
+    spellcheck_enabled_row = Gtk.Template.Child()
+    spellcheck_language_row = Gtk.Template.Child()
     play_res_x_row = Gtk.Template.Child()
     play_res_y_row = Gtk.Template.Child()
     default_font_row = Gtk.Template.Child()
     default_fontsize_row = Gtk.Template.Child()
 
-    # Video & Timeline
+    # Playback
     default_waveform_row = Gtk.Template.Child()
     timeline_snap_row = Gtk.Template.Child()
     timeline_auto_follow_row = Gtk.Template.Child()
@@ -103,7 +114,12 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._config_dir = config_dir
         self._on_change = on_change
         self._loading = False
+        self._reset_dialog = None
         self._encoding_choices: list[tuple[str, str]] = list(ENCODING_CHOICES)
+        self._spellcheck_language_choices: list[tuple[str, str]] = [
+            ("auto", N_("Automatic"))
+        ]
+        self._spellcheck_has_dictionaries: bool = False
 
         self.preferences = (
             preferences
@@ -111,6 +127,9 @@ class PreferencesDialog(Adw.PreferencesDialog):
             else load_preferences(config_dir=self._config_dir)
         )
 
+        self.color_scheme_row.set_model(
+            Gtk.StringList.new([_(label) for _code, label in COLOR_SCHEME_CHOICES])
+        )
         self.default_new_format_row.set_model(
             Gtk.StringList.new([_(label) for _code, label in FORMAT_CHOICES])
         )
@@ -130,11 +149,56 @@ class PreferencesDialog(Adw.PreferencesDialog):
             Gtk.StringList.new([_(label) for _code, label in choices])
         )
 
+    def _rebuild_spellcheck_language_model(self, current_language: str) -> None:
+        langs = list(spellcheck.available_languages())
+        self._spellcheck_has_dictionaries = bool(langs)
+        choices: list[tuple[str, str]] = [("auto", N_("Automatic"))]
+        seen: set[str] = {"auto"}
+        for code in langs:
+            cleaned = (code or "").strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower().replace("-", "_")
+            if key not in seen:
+                seen.add(key)
+                choices.append((cleaned, cleaned))
+        saved = (current_language or "auto").strip() or "auto"
+        saved_key = saved.lower().replace("-", "_")
+        if saved_key != "auto" and saved_key not in seen:
+            choices.append((saved, saved))
+        self._spellcheck_language_choices = choices
+        self.spellcheck_language_row.set_model(
+            Gtk.StringList.new([
+                _(label) if code == "auto" else label
+                for code, label in choices
+            ])
+        )
+        if self._spellcheck_has_dictionaries:
+            self.spellcheck_language_row.set_subtitle("")
+        else:
+            self.spellcheck_language_row.set_subtitle(
+                _("No spell-check dictionaries found")
+            )
+
+    def _update_spellcheck_row_sensitivity(self) -> None:
+        self.spellcheck_language_row.set_sensitive(
+            self._spellcheck_has_dictionaries
+            and bool(self.spellcheck_enabled_row.get_active())
+        )
+
     def set_preferences(self, prefs: AppPreferences) -> None:
         """Populate every widget from ``prefs`` without firing change callbacks."""
         self._loading = True
         try:
             self.preferences = prefs
+            scheme_codes = [code for code, _label in COLOR_SCHEME_CHOICES]
+            scheme_idx = (
+                scheme_codes.index(prefs.color_scheme)
+                if prefs.color_scheme in scheme_codes
+                else 0
+            )
+            self.color_scheme_row.set_selected(scheme_idx)
+
             fmt_codes = [code for code, _label in FORMAT_CHOICES]
             fmt_idx = fmt_codes.index(prefs.default_new_format) if prefs.default_new_format in fmt_codes else 0
             self.default_new_format_row.set_selected(fmt_idx)
@@ -152,6 +216,21 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
             self.undo_coalesce_row.set_value(prefs.text_undo_coalesce_ms)
             self.live_quality_row.set_active(prefs.highlight_quality_issues_live)
+            self.spellcheck_enabled_row.set_active(prefs.spellcheck_enabled)
+            self._rebuild_spellcheck_language_model(prefs.spellcheck_language)
+            spell_keys = [
+                code.lower().replace("-", "_")
+                for code, _label in self._spellcheck_language_choices
+            ]
+            norm_lang = (
+                (prefs.spellcheck_language or "auto")
+                .strip()
+                .lower()
+                .replace("-", "_")
+            )
+            spell_idx = spell_keys.index(norm_lang) if norm_lang in spell_keys else 0
+            self.spellcheck_language_row.set_selected(spell_idx)
+            self._update_spellcheck_row_sensitivity()
             self.play_res_x_row.set_value(prefs.default_play_res_x)
             self.play_res_y_row.set_value(prefs.default_play_res_y)
             self.default_font_row.set_text(prefs.default_font)
@@ -180,14 +259,18 @@ class PreferencesDialog(Adw.PreferencesDialog):
             self._loading = False
 
     def _connect_signals(self) -> None:
+        self.color_scheme_row.connect("notify::selected", self._on_changed)
         self.default_new_format_row.connect("notify::selected", self._on_changed)
         self.default_encoding_row.connect("notify::selected", self._on_changed)
         self.recent_files_limit_row.connect("notify::value", self._on_changed)
         self.autosave_enabled_row.connect("notify::active", self._on_changed)
         self.autosave_interval_row.connect("notify::value", self._on_changed)
+        self.reset_defaults_row.connect("activated", self._on_reset_requested)
 
         self.undo_coalesce_row.connect("notify::value", self._on_changed)
         self.live_quality_row.connect("notify::active", self._on_changed)
+        self.spellcheck_enabled_row.connect("notify::active", self._on_changed)
+        self.spellcheck_language_row.connect("notify::selected", self._on_changed)
         self.play_res_x_row.connect("notify::value", self._on_changed)
         self.play_res_y_row.connect("notify::value", self._on_changed)
         self.default_font_row.connect("notify::text", self._on_changed)
@@ -216,6 +299,13 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
     def get_preferences(self) -> AppPreferences:
         """Read current UI control values into a validated :class:`AppPreferences`."""
+        scheme_idx = int(self.color_scheme_row.get_selected())
+        scheme_code = (
+            COLOR_SCHEME_CHOICES[scheme_idx][0]
+            if 0 <= scheme_idx < len(COLOR_SCHEME_CHOICES)
+            else "system"
+        )
+
         fmt_idx = int(self.default_new_format_row.get_selected())
         fmt_code = FORMAT_CHOICES[fmt_idx][0] if 0 <= fmt_idx < len(FORMAT_CHOICES) else "srt"
 
@@ -223,6 +313,13 @@ class PreferencesDialog(Adw.PreferencesDialog):
         enc_code = (
             self._encoding_choices[enc_idx][0]
             if 0 <= enc_idx < len(self._encoding_choices)
+            else "auto"
+        )
+
+        spell_idx = int(self.spellcheck_language_row.get_selected())
+        spell_lang = (
+            self._spellcheck_language_choices[spell_idx][0]
+            if 0 <= spell_idx < len(self._spellcheck_language_choices)
             else "auto"
         )
 
@@ -237,6 +334,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         )
 
         return AppPreferences(
+            color_scheme=scheme_code,
             default_new_format=fmt_code,
             default_encoding=enc_code,
             autosave_recovery_enabled=bool(self.autosave_enabled_row.get_active()),
@@ -248,6 +346,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
             default_fontsize=int(self.default_fontsize_row.get_value()),
             text_undo_coalesce_ms=int(self.undo_coalesce_row.get_value()),
             highlight_quality_issues_live=bool(self.live_quality_row.get_active()),
+            spellcheck_enabled=bool(self.spellcheck_enabled_row.get_active()),
+            spellcheck_language=spell_lang,
             default_waveform_enabled=bool(self.default_waveform_row.get_active()),
             timeline_snap_enabled=bool(self.timeline_snap_row.get_active()),
             timeline_auto_follow=bool(self.timeline_auto_follow_row.get_active()),
@@ -265,6 +365,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         if self._loading:
             return
         self.autosave_interval_row.set_sensitive(self.autosave_enabled_row.get_active())
+        self._update_spellcheck_row_sensitivity()
         try:
             prefs = self.get_preferences()
         except ValueError:
@@ -280,6 +381,58 @@ class PreferencesDialog(Adw.PreferencesDialog):
         if callable(self._on_change):
             self._on_change(prefs)
         self.emit("preferences-changed", prefs)
+
+    def _on_reset_requested(self, *_args) -> None:
+        if self._reset_dialog is not None:
+            return
+        dialog = Adw.AlertDialog.new(
+            _("Reset All Preferences?"),
+            _(
+                "All preferences across every tab will be restored to their "
+                "default values. Recent files and window size will not be affected."
+            ),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("reset", _("Reset"))
+        dialog.set_response_appearance("reset", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        handled = False
+        handler_id = None
+
+        def on_response(dlg, response: str) -> None:
+            nonlocal handled, handler_id
+            if handled:
+                return
+            handled = True
+            if handler_id is not None and hasattr(dlg, "disconnect"):
+                dlg.disconnect(handler_id)
+                handler_id = None
+            if self._reset_dialog is dlg:
+                self._reset_dialog = None
+            if response == "reset":
+                self._apply_reset_to_defaults()
+
+        def on_closed(dlg, *_closed_args) -> None:
+            if self._reset_dialog is dlg:
+                self._reset_dialog = None
+
+        handler_id = dialog.connect("response", on_response)
+        if isinstance(dialog, Adw.Dialog):
+            dialog.connect("closed", on_closed)
+        self._reset_dialog = dialog
+        parent = self if self.get_root() is not None else self.parent_window
+        dialog.present(parent)
+
+    def _apply_reset_to_defaults(self) -> None:
+        defaults = AppPreferences()
+        self.set_preferences(defaults)
+        save_preferences(defaults, config_dir=self._config_dir)
+        if callable(self._on_change):
+            self._on_change(defaults)
+        self.emit("preferences-changed", defaults)
+        self.add_toast(Adw.Toast.new(_("Preferences reset to defaults")))
 
     def present(self, parent=None) -> None:
         super().present(parent or self.parent_window)

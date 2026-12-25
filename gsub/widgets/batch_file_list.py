@@ -355,27 +355,58 @@ class BatchFileList(Adw.Bin):
 
 
 @Gtk.Template(resource_path=template_resource_path('batch-file-row'))
-class BatchFileRow(Adw.ActionRow):
+class BatchFileRow(Gtk.Box):
     """A single row in the batch file list."""
 
     __gtype_name__ = 'GsubBatchFileRow'
 
     check = Gtk.Template.Child()
+    title_label = Gtk.Template.Child()
+    subtitle_label = Gtk.Template.Child()
     format_label = Gtk.Template.Child()
     count_label = Gtk.Template.Child()
     modified_icon = Gtk.Template.Child()
 
     def __init__(self):
         super().__init__()
-        self.set_use_markup(False)
+        self._use_markup = False
         self._item = None
         self._callback = None
         self._handlers: list[int] = []
         self._binding = False
         self.check.connect('toggled', self._on_toggled)
 
+    def get_title(self) -> str:
+        return self.title_label.get_text()
+
+    def set_title(self, title: str) -> None:
+        text = title or ""
+        if self._use_markup:
+            self.title_label.set_markup(text)
+        else:
+            self.title_label.set_text(text)
+
+    def get_subtitle(self) -> str:
+        return self.subtitle_label.get_text()
+
+    def set_subtitle(self, subtitle: str) -> None:
+        text = subtitle or ""
+        if self._use_markup:
+            self.subtitle_label.set_markup(text)
+        else:
+            self.subtitle_label.set_text(text)
+        self.subtitle_label.set_visible(bool(text))
+
+    def get_use_markup(self) -> bool:
+        return self._use_markup
+
+    def set_use_markup(self, use_markup: bool) -> None:
+        self._use_markup = bool(use_markup)
+        self.title_label.set_use_markup(self._use_markup)
+        self.subtitle_label.set_use_markup(self._use_markup)
+
     def do_grab_focus(self):
-        """Focus the interactive checkbox without requiring a ListBox parent."""
+        """Focus the interactive checkbox when keyboard focus lands on the row."""
         return self.check.grab_focus()
 
     def _apply_item(self, item: BatchFileItem):

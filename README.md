@@ -87,7 +87,20 @@ files with modified-file badges and multi-file undo/redo:
   (`Ctrl+Shift+K`), merge adjacent selected cues (`Ctrl+M`), rebalance text
   (`Ctrl+Shift+B`, configurable line count), or use the **Transform Text**
   submenu (`UPPERCASE`, `lowercase`, `Title Case`, `Sentence case`, **Strip
-  Formatting Tags**, **Strip SDH Annotations**).
+  Formatting Tags**, **Strip SDH Annotations**, and **RTL / BiDi** helpers:
+  **Fix RTL Punctuation**, **Wrap as RTL**, **Wrap as LTR**, and **Strip BiDi
+  Controls**).
+- **Inline spell checking** — live red-underline spell checking in the subtitle
+  text editor powered by system Enchant / Hunspell dictionaries (with
+  markup-aware tokenization that skips ASS `{…}` blocks, `\N`/`\n`/`\h`
+  escapes, HTML tags, URLs, and emails). Right-click misspelled words for
+  replacement suggestions, **Add to Dictionary** (persisted to your personal
+  dictionary), or **Ignore** for the current session.
+- **RTL / BiDi editing helpers** — compact **Auto / LTR / RTL** direction
+  toggles and an **Insert RLM** (`U+200F`) button in the editor toolbar keep
+  Arabic, Hebrew, and mixed-direction subtitles cleanly aligned even when
+  wrapped in SRT/VTT HTML tags, alongside formatting-aware **RTL / BiDi**
+  transform actions.
 - **Timing utilities** — shift timings (`Both`, `Start Only`, or `End Only`),
   run **Change Framerate / Stretch Time…** (FPS conversion or linear scaling),
   **Resolve Overlaps**, **Enforce Minimum Gap**, **Snap End to Next Start**,
@@ -118,10 +131,12 @@ files with modified-file badges and multi-file undo/redo:
   `Ctrl+Shift+Z`) and overwrite/conflict-protected **Save Selected** and
   **Save Selected As…**.
 - **Preferences (`Ctrl+,`)** — unified GNOME Preferences dialog organized into
-  **General**, **Editor & ASS**, **Video & Timeline**, and **Quality** tabs
-  (default new format, default encoding, recent files limit, crash recovery
-  interval, text undo merge window, live quality warnings, ASS defaults,
-  waveform/snap/auto-follow defaults, volume/speed/scale, and quality limits).
+  **General**, **Editor**, **Playback**, and **Quality** tabs (Appearance color
+  scheme — **Follow System**, **Light**, or **Dark**; default new format;
+  default encoding; recent files limit; crash recovery interval; text undo
+  merge window; live quality warnings; inline spell checking and dictionary
+  language; ASS defaults; waveform/snap/auto-follow defaults; volume/speed/
+  scale; quality limits; and **Reset to Defaults**).
 - **Home screen & recent files** — quick **Start** and **Start Batch** cards,
   **Recent Files** history with **Clear Recent** (also in the Editor menu),
   drag-and-drop file loading, and **Home Screen** back-navigation
@@ -254,7 +269,9 @@ You can also open files directly:
 2. Create a new SRT, ASS, SSA, or WebVTT file or open an existing one. Use
    **Reopen with Encoding…** if a legacy file needs a specific codepage.
 3. Edit cues, ASS `Layer`/`Actor`/`Effect`, styles, and override tags in the
-   editor panel.
+   editor panel; right-click underlined words for spelling suggestions or use
+   the **Auto / LTR / RTL** direction toggle, **Insert RLM**, and **Transform
+   Text → RTL / BiDi** helpers for right-to-left subtitles.
 4. Load a video to preview subtitles live (including embedded MKV fonts),
    time lines on the timeline (`Set Start`, `Set End`, `Ctrl+Alt+N`, or
    `Shift + Drag`), and optionally extract embedded text subtitle tracks.
@@ -262,7 +279,9 @@ You can also open files directly:
    for proofreading, quick fixes, and **Fix All**.
 6. Switch to **Batch** for bulk shifts, format conversion, Find & Replace,
    resolution changes, and style assignment across multiple files.
-7. Open **Preferences…** (`Ctrl+,`) to configure defaults and quality thresholds.
+7. Open **Preferences…** (`Ctrl+,`) to switch Appearance (**Follow System**,
+   **Light**, **Dark**), configure inline spell checking, adjust defaults and
+   quality thresholds, or **Reset to Defaults**.
 
 Try the [editing test files and guided exercises](examples/README.md) to test
 quality checks, split/merge/rebalance, replacement, and multi-file undo/redo.

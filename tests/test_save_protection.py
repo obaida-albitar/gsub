@@ -32,11 +32,12 @@ _APPLICATIONS = []
 class DecisionDialog:
     created = []
 
-    def __init__(self, parent, title, body):
+    def __init__(self, title, body):
         self.title, self.body = title, body
         self.responses = {}
         self.handlers = []
         self.presented = False
+        self.parent = None
         self.created.append(self)
 
     def add_response(self, key, label):
@@ -54,7 +55,8 @@ class DecisionDialog:
     def connect(self, signal, handler):
         self.handlers.append(handler)
 
-    def present(self):
+    def present(self, parent=None):
+        self.parent = parent
         self.presented = True
 
     def respond(self, response):
@@ -97,7 +99,7 @@ def win(real_window, monkeypatch):
     monkeypatch.setattr(win, "_show_error", win.errors.append)
     monkeypatch.setattr(win, "_show_toast", win.toasts.append)
     DecisionDialog.created = []
-    monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", DecisionDialog)
+    monkeypatch.setattr(save_workflow.Adw.AlertDialog, "new", DecisionDialog)
     yield win
     win._stop_recovery_timer()
 
@@ -597,3 +599,29 @@ def test_heavy_document_uses_longer_recovery_debounce(win, monkeypatch):
     win._queue_recovery()
     assert delays[-1] == save_workflow._HEAVY_RECOVERY_DEBOUNCE_MS
     win._recovery_debounce_id = None
+
+
+def test_closed_alert_dialog_references_are_cleared(win, tmp_path):
+    # Document replacement save-guard dialog ref clears after response.
+    dirty_editor(win, tmp_path)
+    win._on_new(None, None)
+    assert win._save_guard_dialog is DecisionDialog.created[-1]
+    DecisionDialog.created[-1].respond("cancel")
+    assert win._save_guard_dialog is None
+
+    # Batch removal save-guard dialog ref clears after response.
+    dirty_batch(win, tmp_path)
+    win.batch_file_list._selection.set_selected(0)
+    win.batch_file_list.remove_selected()
+    assert win._save_guard_dialog is DecisionDialog.created[-1]
+    DecisionDialog.created[-1].respond("cancel")
+    assert win._save_guard_dialog is None
+
+    # Recovery dialog ref clears after response.
+    win._snapshot_recovery()
+    win.document = None
+    win._init_save_workflow()
+    win._offer_recovery()
+    assert win._recovery_dialog is DecisionDialog.created[-1]
+    DecisionDialog.created[-1].respond("later")
+    assert win._recovery_dialog is None

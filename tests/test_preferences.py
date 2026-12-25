@@ -20,6 +20,7 @@ from gsub.quality import QualitySettings
 @pytest.mark.unit
 def test_app_preferences_defaults_and_validation():
     prefs = AppPreferences()
+    assert prefs.color_scheme == "system"
     assert prefs.default_new_format == "srt"
     assert prefs.default_encoding == "auto"
     assert prefs.autosave_recovery_enabled is True
@@ -31,6 +32,8 @@ def test_app_preferences_defaults_and_validation():
     assert prefs.default_fontsize == 52
     assert prefs.text_undo_coalesce_ms == 1500
     assert prefs.highlight_quality_issues_live is True
+    assert prefs.spellcheck_enabled is True
+    assert prefs.spellcheck_language == "auto"
     assert prefs.default_waveform_enabled is False
     assert prefs.timeline_snap_enabled is True
     assert prefs.timeline_auto_follow is True
@@ -39,20 +42,34 @@ def test_app_preferences_defaults_and_validation():
 
     # Invalid/out-of-range values fall back safely or clamp.
     sanitized = AppPreferences.from_dict({
+        "color_scheme": "neon",
         "default_new_format": "bogus",
         "default_fontsize": 999999,
         "text_undo_coalesce_ms": -5,
+        "spellcheck_enabled": "false",
+        "spellcheck_language": "  ",
         "default_volume": "bad",
         "autosave_interval_seconds": 1,
         "subtitle_scale": 5.0,
     })
+    assert sanitized.color_scheme == "system"
     assert sanitized.default_new_format == "srt"
     assert sanitized.default_fontsize == 10000
     assert sanitized.text_undo_coalesce_ms == 0
+    assert sanitized.spellcheck_enabled is False
+    assert sanitized.spellcheck_language == "auto"
     assert sanitized.default_volume == 1.0
     assert sanitized.autosave_interval_seconds == 2
     assert sanitized.subtitle_scale == 1.5
     assert AppPreferences(subtitle_scale=0.1).subtitle_scale == 0.5
+    assert AppPreferences(color_scheme="DARK").color_scheme == "dark"
+    assert AppPreferences(color_scheme=" Light ").color_scheme == "light"
+    assert AppPreferences(color_scheme=123).color_scheme == "system"
+    assert AppPreferences(spellcheck_enabled="invalid").spellcheck_enabled is True
+    assert AppPreferences(spellcheck_language="AUTO").spellcheck_language == "auto"
+    assert AppPreferences(spellcheck_language=" en_US ").spellcheck_language == "en_US"
+    assert AppPreferences(spellcheck_language="en US").spellcheck_language == "auto"
+    assert AppPreferences(spellcheck_language=123).spellcheck_language == "auto"
 
 
 @pytest.mark.unit
@@ -70,10 +87,13 @@ def test_save_and_load_consolidates_config_json_and_preferences_conf(tmp_path):
     assert loaded_initial.default_waveform_enabled is True
 
     updated = AppPreferences(
+        color_scheme="dark",
         default_new_format="ass",
         default_encoding="utf-8",
         default_play_res_x=1280,
         default_play_res_y=720,
+        spellcheck_enabled=False,
+        spellcheck_language="en_GB",
         default_waveform_enabled=False,
         default_volume=0.65,
         player_muted=True,
@@ -83,12 +103,16 @@ def test_save_and_load_consolidates_config_json_and_preferences_conf(tmp_path):
 
     reloaded = load_preferences(cfg_dir)
     assert reloaded == updated
+    assert reloaded.spellcheck_enabled is False
+    assert reloaded.spellcheck_language == "en_GB"
 
     # Unrelated config.json and preferences.conf keys stay intact.
     with open(os.path.join(cfg_dir, "config.json"), "r", encoding="utf-8") as f:
         cfg_json = json.load(f)
     assert cfg_json["window_width"] == 1200
     assert cfg_json["last_directory"] == "/tmp"
+    assert cfg_json["preferences"]["spellcheck_enabled"] is False
+    assert cfg_json["preferences"]["spellcheck_language"] == "en_GB"
     assert cfg_json["quality_settings"]["max_cps"] == 18.0
 
     with open(os.path.join(cfg_dir, "preferences.conf"), "r", encoding="utf-8") as f:

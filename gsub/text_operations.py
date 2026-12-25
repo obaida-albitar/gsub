@@ -9,6 +9,13 @@ import html
 import re
 import unicodedata
 
+from gsub.bidi import (
+    detect_text_direction as detect_text_direction,
+    fix_rtl_punctuation as fix_rtl_punctuation,
+    strip_bidi_controls as strip_bidi_controls,
+    wrap_ltr as wrap_ltr,
+    wrap_rtl as wrap_rtl,
+)
 from gsub.models import SubtitleFormat
 from gsub.parsers.ass_tags import (
     BLOCK_PATTERN,

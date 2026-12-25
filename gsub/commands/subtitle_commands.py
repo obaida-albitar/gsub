@@ -6,9 +6,13 @@ from typing import Callable, List, Optional, Union
 from gsub.commands.command import Command
 from gsub.models import SubtitleEntry, SubtitleDocument, SubtitleFormat, TimeCode
 from gsub.text_operations import (
+    fix_rtl_punctuation,
+    strip_bidi_controls,
     strip_formatting_tags,
     strip_sdh_annotations,
     transform_case,
+    wrap_ltr,
+    wrap_rtl,
 )
 from gsub.timing_operations import scale_times, step_ms_for_format
 
@@ -582,6 +586,10 @@ class TransformTextCommand(Command):
         "sentence": "Convert to Sentence case",
         "strip_tags": "Strip formatting tags",
         "strip_sdh": "Strip SDH annotations",
+        "fix_rtl_punctuation": "Fix RTL punctuation",
+        "wrap_rtl": "Wrap as RTL",
+        "wrap_ltr": "Wrap as LTR",
+        "strip_bidi": "Strip BiDi controls",
     }
 
     def __init__(
@@ -600,6 +608,14 @@ class TransformTextCommand(Command):
                 fn = strip_formatting_tags
             elif mode == "strip_sdh":
                 fn = strip_sdh_annotations
+            elif mode == "fix_rtl_punctuation":
+                fn = fix_rtl_punctuation
+            elif mode == "wrap_rtl":
+                fn = wrap_rtl
+            elif mode == "wrap_ltr":
+                fn = wrap_ltr
+            elif mode == "strip_bidi":
+                fn = strip_bidi_controls
             else:
                 raise ValueError(f"Unsupported text transform: {mode!r}")
             default_desc = self._MODE_LABELS.get(mode, "Transform subtitle text")

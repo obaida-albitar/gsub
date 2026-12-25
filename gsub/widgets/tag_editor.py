@@ -191,6 +191,11 @@ def _rgba_to_inline_ass_color(rgba: Gdk.RGBA) -> str:
     return f'&H{bb:02X}{gg:02X}{rr:02X}&'
 
 
+def _is_reset_tag(piece: OverrideTag) -> bool:
+    """Whether a structured tag carries no argument (ASS reset-to-style-default)."""
+    return not piece.args or (len(piece.args) == 1 and not piece.args[0].strip())
+
+
 def _valid_raw_tag(text: str) -> bool:
     """Minimal validation for a raw tag edited in an entry row.
 
@@ -383,12 +388,18 @@ class TagEditorRows(GObject.Object):
                 return None
             return self._build_raw_row(piece)
         if name in COLOR_TAG_TITLES:
+            if _is_reset_tag(piece):
+                return self._build_reset_row(piece, COLOR_TAG_TITLES[name])
             return self._build_color_row(piece)
         if name in ALPHA_TAG_TITLES:
+            if _is_reset_tag(piece):
+                return self._build_reset_row(piece, ALPHA_TAG_TITLES[name])
             return self._build_alpha_row(piece)
         if name in SWITCH_TAG_TITLES:
             return self._build_switch_row(piece)
         if name == 'fn':
+            if _is_reset_tag(piece):
+                return self._build_reset_row(piece, N_('Font'))
             return self._build_font_row(piece)
         if name == 'an':
             return self._build_alignment_row(piece)
@@ -399,10 +410,107 @@ class TagEditorRows(GObject.Object):
         if name == 'move':
             return self._build_move_row(piece)
         if name in SPIN_TAG_SPECS:
+            if _is_reset_tag(piece):
+                return self._build_reset_row(piece, SPIN_TAG_SPECS[name][0])
             return self._build_spin_row(piece)
         return self._build_raw_row(piece)
 
     # --- Row builders -----------------------------------------------------------
+
+    def _build_reset_row(self, piece: OverrideTag, title_label: str) -> Adw.ActionRow:
+        row = Adw.ActionRow(
+            title=_('Reset %s') % _(title_label),
+            subtitle='\\' + piece.name,
+        )
+        label = Gtk.Label(label=_('Style default'), valign=Gtk.Align.CENTER)
+        label.add_css_class('dim-label')
+        row.add_suffix(label)
+        row.add_suffix(self._make_remove_button(piece, row))
+        return row
+
+    def _build_multi_spin_row(
+        self,
+        piece: OverrideTag,
+        title: str,
+        subtitle: str,
+        fields: list[tuple[str, float, float, float, float, float]],
+        width_chars: int,
+        on_change,
+    ) -> Adw.PreferencesRow:
+        """Build a stacked PreferencesRow with a header and 2-column spin grid."""
+        row = Adw.PreferencesRow(title=title, activatable=False)
+
+        outer = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+            margin_start=12,
+            margin_end=12,
+            margin_top=8,
+            margin_bottom=10,
+        )
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=2,
+            hexpand=True,
+            valign=Gtk.Align.CENTER,
+        )
+        title_label = Gtk.Label(label=title, xalign=0)
+        title_label.add_css_class('title')
+        subtitle_label = Gtk.Label(label=subtitle, xalign=0)
+        subtitle_label.add_css_class('subtitle')
+        subtitle_label.add_css_class('dim-label')
+        title_box.append(title_label)
+        title_box.append(subtitle_label)
+        header.append(title_box)
+        header.append(self._make_remove_button(piece, row))
+        outer.append(header)
+
+        grid = Gtk.Grid(
+            row_spacing=6,
+            column_spacing=8,
+            column_homogeneous=True,
+        )
+        spins: list[Gtk.SpinButton] = []
+        for idx, (label, value, lower, upper, step, page) in enumerate(fields):
+            cell = Gtk.Box(
+                orientation=Gtk.Orientation.HORIZONTAL,
+                spacing=4,
+                hexpand=True,
+            )
+            field_label = Gtk.Label(label=label, xalign=0)
+            field_label.add_css_class('dim-label')
+            spin = Gtk.SpinButton(
+                adjustment=Gtk.Adjustment(
+                    value=min(max(value, lower), upper),
+                    lower=lower,
+                    upper=upper,
+                    step_increment=step,
+                    page_increment=page,
+                    page_size=0,
+                ),
+                numeric=True,
+                hexpand=True,
+            )
+            spin.set_width_chars(width_chars)
+            spins.append(spin)
+            cell.append(field_label)
+            cell.append(spin)
+            grid.attach(cell, idx % 2, idx // 2, 1, 1)
+
+        def on_value_changed(spin):
+            if self._updating:
+                return
+            index = spins.index(spin)
+            on_change(index, spin.get_value())
+
+        for spin in spins:
+            spin.connect('value-changed', on_value_changed)
+
+        outer.append(grid)
+        row.set_child(outer)
+        return row
 
     def _build_spin_row(self, piece: OverrideTag) -> Adw.SpinRow:
         title, lower, upper, digits = SPIN_TAG_SPECS[piece.name]
@@ -504,50 +612,39 @@ class TagEditorRows(GObject.Object):
         row.add_suffix(self._make_remove_button(piece, row))
         return row
 
-    def _build_pos_row(self, piece: OverrideTag) -> Adw.ActionRow:
+    def _build_pos_row(self, piece: OverrideTag) -> Adw.PreferencesRow:
         args = [a for a in (piece.args or [])]
         if len(args) == 1 and ',' in args[0]:
-            args = args[0].split(',', 1)
+            args = [p.strip() for p in args[0].split(',', 1)]
         x = _parse_float(args[0] if args else None)
         y = _parse_float(args[1] if len(args) > 1 else None)
-        row = Adw.ActionRow(title=_('Position'), subtitle='\\pos(x,y)')
-
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
-                      spacing=4, valign=Gtk.Align.CENTER)
-        spins = []
-        for label, value in (('X:', x), ('Y:', y)):
-            box.append(Gtk.Label(label=label))
-            spin = Gtk.SpinButton(
-                adjustment=Gtk.Adjustment(
-                    value=min(max(value, _POS_RANGE[0]), _POS_RANGE[1]),
-                    lower=_POS_RANGE[0], upper=_POS_RANGE[1],
-                    step_increment=1, page_increment=100, page_size=0),
-                numeric=True)
-            spin.set_width_chars(5)
-            spins.append(spin)
-            box.append(spin)
-        row.add_suffix(box)
 
         # The spin range caps what can be entered, but the tag's own value
         # may lie outside it (shown clamped) or carry decimals. Only the
         # coordinate whose spin the user touched is rewritten; the other
         # keeps its current argument verbatim.
-        current = [args[0] if args else '0',
-                   args[1] if len(args) > 1 else '0']
+        current = [
+            args[0] if args else '0',
+            args[1] if len(args) > 1 else '0',
+        ]
 
-        def on_value_changed(spin):
-            if self._updating:
-                return
-            index = 0 if spin is spins[0] else 1
-            current[index] = _format_number(spin.get_value())
+        def on_change(index: int, value: float):
+            current[index] = _format_number(value)
             piece.args = list(current)
             piece.raw = '\\pos({},{})'.format(*current)
             self._emit_changed()
 
-        for spin in spins:
-            spin.connect('value-changed', on_value_changed)
-        row.add_suffix(self._make_remove_button(piece, row))
-        return row
+        return self._build_multi_spin_row(
+            piece,
+            title=_('Position'),
+            subtitle='\\pos(x,y)',
+            fields=[
+                ('X', x, _POS_RANGE[0], _POS_RANGE[1], 1, 100),
+                ('Y', y, _POS_RANGE[0], _POS_RANGE[1], 1, 100),
+            ],
+            width_chars=4,
+            on_change=on_change,
+        )
 
     def _build_alignment_row(self, piece: OverrideTag) -> Adw.ActionRow:
         paren = _is_paren_form(piece)
@@ -556,6 +653,8 @@ class TagEditorRows(GObject.Object):
         row = Adw.ActionRow(title=_('Alignment'), subtitle='\\an')
         grid = AlignmentGrid()
         grid.set_valign(Gtk.Align.CENTER)
+        grid.set_margin_top(6)
+        grid.set_margin_bottom(6)
         grid.set_value(val)
         row.add_suffix(grid)
 
@@ -594,48 +693,37 @@ class TagEditorRows(GObject.Object):
         row.add_suffix(self._make_remove_button(piece, row))
         return row
 
-    def _build_fad_row(self, piece: OverrideTag) -> Adw.ActionRow:
+    def _build_fad_row(self, piece: OverrideTag) -> Adw.PreferencesRow:
         args = [a for a in (piece.args or [])]
         if len(args) == 1 and ',' in args[0]:
             args = [p.strip() for p in args[0].split(',', 1)]
         t_in = _parse_float(args[0] if args else None)
         t_out = _parse_float(args[1] if len(args) > 1 else None)
-        row = Adw.ActionRow(title=_('Fade'), subtitle='\\fad(in,out)')
 
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
-                      spacing=4, valign=Gtk.Align.CENTER)
-        spins = []
-        for label, value in (('In:', t_in), ('Out:', t_out)):
-            box.append(Gtk.Label(label=label))
-            spin = Gtk.SpinButton(
-                adjustment=Gtk.Adjustment(
-                    value=min(max(value, _FAD_RANGE[0]), _FAD_RANGE[1]),
-                    lower=_FAD_RANGE[0], upper=_FAD_RANGE[1],
-                    step_increment=50, page_increment=200, page_size=0),
-                numeric=True)
-            spin.set_width_chars(5)
-            spins.append(spin)
-            box.append(spin)
-        row.add_suffix(box)
+        current = [
+            args[0] if args else '0',
+            args[1] if len(args) > 1 else '0',
+        ]
 
-        current = [args[0] if args else '0',
-                   args[1] if len(args) > 1 else '0']
-
-        def on_value_changed(spin):
-            if self._updating:
-                return
-            index = 0 if spin is spins[0] else 1
-            current[index] = _format_number(spin.get_value())
+        def on_change(index: int, value: float):
+            current[index] = _format_number(value)
             piece.args = list(current)
             piece.raw = '\\fad({},{})'.format(*current)
             self._emit_changed()
 
-        for spin in spins:
-            spin.connect('value-changed', on_value_changed)
-        row.add_suffix(self._make_remove_button(piece, row))
-        return row
+        return self._build_multi_spin_row(
+            piece,
+            title=_('Fade'),
+            subtitle='\\fad(in,out)',
+            fields=[
+                (_('In'), t_in, _FAD_RANGE[0], _FAD_RANGE[1], 50, 200),
+                (_('Out'), t_out, _FAD_RANGE[0], _FAD_RANGE[1], 50, 200),
+            ],
+            width_chars=5,
+            on_change=on_change,
+        )
 
-    def _build_move_row(self, piece: OverrideTag) -> Adw.ActionRow:
+    def _build_move_row(self, piece: OverrideTag) -> Adw.PreferencesRow:
         args = [a for a in (piece.args or [])]
         if len(args) == 1 and ',' in args[0]:
             args = [p.strip() for p in args[0].split(',')]
@@ -643,23 +731,6 @@ class TagEditorRows(GObject.Object):
         y1 = _parse_float(args[1] if len(args) > 1 else None)
         x2 = _parse_float(args[2] if len(args) > 2 else None)
         y2 = _parse_float(args[3] if len(args) > 3 else None)
-        row = Adw.ActionRow(title=_('Move'), subtitle='\\move(x1,y1,x2,y2)')
-
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
-                      spacing=3, valign=Gtk.Align.CENTER)
-        spins = []
-        for label, value in (('X1:', x1), ('Y1:', y1), ('X2:', x2), ('Y2:', y2)):
-            box.append(Gtk.Label(label=label))
-            spin = Gtk.SpinButton(
-                adjustment=Gtk.Adjustment(
-                    value=min(max(value, _POS_RANGE[0]), _POS_RANGE[1]),
-                    lower=_POS_RANGE[0], upper=_POS_RANGE[1],
-                    step_increment=1, page_increment=100, page_size=0),
-                numeric=True)
-            spin.set_width_chars(4)
-            spins.append(spin)
-            box.append(spin)
-        row.add_suffix(box)
 
         current = [
             args[0] if len(args) > 0 else '0',
@@ -668,19 +739,25 @@ class TagEditorRows(GObject.Object):
             args[3] if len(args) > 3 else '0',
         ] + list(args[4:])
 
-        def on_value_changed(spin):
-            if self._updating:
-                return
-            index = spins.index(spin)
-            current[index] = _format_number(spin.get_value())
+        def on_change(index: int, value: float):
+            current[index] = _format_number(value)
             piece.args = list(current)
             piece.raw = '\\move({})'.format(','.join(current))
             self._emit_changed()
 
-        for spin in spins:
-            spin.connect('value-changed', on_value_changed)
-        row.add_suffix(self._make_remove_button(piece, row))
-        return row
+        return self._build_multi_spin_row(
+            piece,
+            title=_('Move'),
+            subtitle='\\move(x1,y1,x2,y2)',
+            fields=[
+                ('X1', x1, _POS_RANGE[0], _POS_RANGE[1], 1, 100),
+                ('Y1', y1, _POS_RANGE[0], _POS_RANGE[1], 1, 100),
+                ('X2', x2, _POS_RANGE[0], _POS_RANGE[1], 1, 100),
+                ('Y2', y2, _POS_RANGE[0], _POS_RANGE[1], 1, 100),
+            ],
+            width_chars=4,
+            on_change=on_change,
+        )
 
     def _build_raw_row(self, piece: OverrideTag, display_text: str | None = None) -> Adw.EntryRow:
         row = Adw.EntryRow(title=_('Tag'))

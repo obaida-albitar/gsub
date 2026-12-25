@@ -128,7 +128,7 @@ modules:
         - --share=network
     build-commands:
       # PyGObject/pycairo are NOT installed here: the GNOME runtime already
-      # ships them (3.52.4 in runtime 48, above our >=3.42 floor), and pip
+      # ships them (bundled in runtime 50, above our >=3.42 floor), and pip
       # cannot uninstall the SDK copy (no RECORD file) to replace it.
       - pip3 install --no-deps --prefix=/app
         python-mpv==1.0.8

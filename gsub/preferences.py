@@ -19,6 +19,7 @@ _CONFIG_FILENAME = "config.json"
 _PREFERENCES_FILENAME = "preferences.conf"
 
 VALID_NEW_FORMATS = ("srt", "ass", "ssa", "vtt")
+VALID_COLOR_SCHEMES = ("system", "light", "dark")
 
 
 def get_config_dir(config_dir: Optional[str] = None) -> str:
@@ -161,6 +162,7 @@ class AppPreferences:
     """Consolidated user preferences for Gsub."""
 
     # General
+    color_scheme: str = "system"
     default_new_format: str = "srt"
     default_encoding: str = "auto"
     autosave_recovery_enabled: bool = True
@@ -176,6 +178,8 @@ class AppPreferences:
     # Editor
     text_undo_coalesce_ms: int = 1500
     highlight_quality_issues_live: bool = True
+    spellcheck_enabled: bool = True
+    spellcheck_language: str = "auto"
 
     # Timeline & Video
     default_waveform_enabled: bool = False
@@ -193,6 +197,12 @@ class AppPreferences:
     quality_settings: QualitySettings = field(default_factory=QualitySettings)
 
     def __post_init__(self):
+        if isinstance(self.color_scheme, str):
+            scheme = self.color_scheme.strip().lower()
+            self.color_scheme = scheme if scheme in VALID_COLOR_SCHEMES else "system"
+        else:
+            self.color_scheme = "system"
+
         if isinstance(self.default_new_format, str):
             fmt = self.default_new_format.strip().lower()
             self.default_new_format = fmt if fmt in VALID_NEW_FORMATS else "srt"
@@ -228,6 +238,15 @@ class AppPreferences:
 
         self.text_undo_coalesce_ms = _coerce_int(self.text_undo_coalesce_ms, 1500, 0, 10000)
         self.highlight_quality_issues_live = _coerce_bool(self.highlight_quality_issues_live, True)
+        self.spellcheck_enabled = _coerce_bool(self.spellcheck_enabled, True)
+        if isinstance(self.spellcheck_language, str):
+            lang = self.spellcheck_language.strip()
+            if not lang or lang.lower() == "auto" or any(ch.isspace() for ch in lang):
+                self.spellcheck_language = "auto"
+            else:
+                self.spellcheck_language = lang
+        else:
+            self.spellcheck_language = "auto"
 
         self.default_waveform_enabled = _coerce_bool(self.default_waveform_enabled, False)
         self.timeline_snap_enabled = _coerce_bool(self.timeline_snap_enabled, True)
@@ -262,6 +281,7 @@ class AppPreferences:
             else QualitySettings.from_dict(q_raw if isinstance(q_raw, dict) else None)
         )
         return cls(
+            color_scheme=values.get("color_scheme", defaults.color_scheme),
             default_new_format=values.get("default_new_format", defaults.default_new_format),
             default_encoding=values.get("default_encoding", defaults.default_encoding),
             autosave_recovery_enabled=values.get(
@@ -280,6 +300,12 @@ class AppPreferences:
             ),
             highlight_quality_issues_live=values.get(
                 "highlight_quality_issues_live", defaults.highlight_quality_issues_live
+            ),
+            spellcheck_enabled=values.get(
+                "spellcheck_enabled", defaults.spellcheck_enabled
+            ),
+            spellcheck_language=values.get(
+                "spellcheck_language", defaults.spellcheck_language
             ),
             default_waveform_enabled=values.get(
                 "default_waveform_enabled", defaults.default_waveform_enabled

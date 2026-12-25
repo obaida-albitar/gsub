@@ -289,6 +289,35 @@ class TestNavigationAndFixAll:
         panel._on_row_released(None, 1, 5.0, 5.0, row, fix_button, issue)
         assert selected == []
 
+    def test_rtl_encoding_issue_supports_fix_and_jump_to_first_cue(self):
+        panel, fixed = _make_panel()
+        selected = []
+        panel.on_select = selected.append
+        issue = CompatIssue(
+            severity=CompatSeverity.WARNING,
+            code="text.rtl_inline_encoding",
+            message=(
+                "Style 'Default' (Dialogue entry 3): inline formatting on RTL text "
+                "reverses word order in libass/mpv unless Encoding is set to -1"
+            ),
+            location="Style 'Default'",
+            suggestion="Set Encoding to -1 (Unicode / Auto BiDi) for this style",
+            fix={"kind": "encoding", "style": "Default", "encoding": -1},
+            entry_index=3,
+        )
+        panel.set_issues([issue])
+        row = _rows(panel)[0]
+        fix_button = _row_widgets(row)[2]
+        assert fix_button.get_visible() is True
+        assert fix_button.get_sensitive() is True
+        assert "-1" in fix_button.get_tooltip_text()
+
+        fix_button.emit("clicked")
+        assert fixed == [issue]
+
+        panel._on_row_released(None, 1, 5.0, 5.0, row, fix_button, issue)
+        assert selected == [2]
+
 
 @pytest.mark.integration
 class TestI18nStrings:

@@ -2,7 +2,7 @@
 Semantic input widgets and choice tables for enumerative ASS style fields.
 
 Alignment, BorderStyle and Encoding are plain numbers in the ASS format
-(a 1-9 numpad grid, 1/3, and 0-255 charset IDs). The widgets here replace
+(a 1-9 numpad grid, 1/3, and -1..255 charset IDs). The widgets here replace
 bare number spinners with inputs users can understand, while still exchanging
 plain ints with the ASSStyle fields:
 
@@ -20,15 +20,21 @@ gi.require_version('Adw', '1')
 
 from gi.repository import Adw, GObject, Gtk  # noqa: E402
 
+from gsub.resources import N_, get_translator  # noqa: E402
+
+_ = get_translator()
+
 
 # --- Choice tables (pure data; no GTK calls) --------------------------------
 
 BORDER_STYLE_CHOICES = ((1, "Outline + Shadow"), (3, "Opaque Box"))
 
 # The standard SSA/ASS Encoding field: a Windows charset ID, not a text
-# encoding. 0 and the 128+ range differ subtly (e.g. 4 vs 128 "Shift JIS"),
-# so both spellings are listed.
+# encoding. -1 enables libass whole-text BiDi layout (fixing RTL word order
+# across mid-line override tags). 0 and the 128+ range differ subtly
+# (e.g. 4 vs 128 "Shift JIS"), so both spellings are listed.
 ENCODING_CHOICES = (
+    (-1, N_("Unicode / Auto BiDi (libass RTL)")),
     (0, "ANSI (default)"),
     (1, "Default"),
     (2, "Symbol"),
@@ -223,7 +229,7 @@ class ChoiceRow:
         choices = tuple(choices)
         self._choices = choices
         self._values = [value for value, _label in choices]
-        self.row.set_model(Gtk.StringList.new([label for _value, label in choices]))
+        self.row.set_model(Gtk.StringList.new([_(label) for _value, label in choices]))
 
     def get_value(self):
         """Semantic value of the selected entry, or None when unset."""

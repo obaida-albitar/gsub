@@ -56,8 +56,12 @@
   <releases>
     <release version="1.0" date="2026-12-25">
       <description>
-        <p>Polished batch operations, reliable keyboard playback control, a full shortcuts audit, and refreshed screenshots.</p>
+        <p>Inline spell checking, RTL and BiDi helpers, redesigned Preferences with Appearance and Reset to Defaults, polished batch operations, reliable keyboard playback control, runtime cleanup, and refreshed screenshots.</p>
         <ul>
+          <li>Inline spell checking in the subtitle editor with markup-aware tokenization, right-click suggestions, personal dictionary, and dictionary language selection</li>
+          <li>RTL and BiDi helpers: Fix RTL Punctuation, Wrap as RTL, Wrap as LTR, Strip BiDi Controls, plus editor Auto/LTR/RTL direction controls and Insert RLM</li>
+          <li>Redesigned Preferences tabs (General, Editor, Playback, Quality) with Follow System/Light/Dark appearance switching and confirmation-guarded Reset to Defaults</li>
+          <li>Eliminated runtime warnings and migrated deprecated dialogs to Adw.AlertDialog and Adw.AboutDialog</li>
           <li>Batch operations auto-select a style property or resolution as soon as its value is changed, including while typing</li>
           <li>Native GNOME-style Batch icon and a valid modified indicator on changed batch files</li>
           <li>Space now toggles playback regardless of which control has focus, without reopening previously used menus</li>

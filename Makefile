@@ -4,6 +4,7 @@ APP_ID = io.github.obaidaalbitar.gsub
 # install and uninstall so old entries don't linger in the app grid.
 LEGACY_APP_IDS = app.gsub io.github.obaida-albitar.gsub
 PYTHON ?= python3
+RUFF ?= $(shell command -v ruff 2>/dev/null || echo "$(PYTHON) -m ruff")
 
 all: install
 
@@ -83,10 +84,10 @@ coverage:
 	@echo "HTML coverage report written to htmlcov/index.html"
 
 lint:
-	$(PYTHON) -m ruff check .
+	$(RUFF) check .
 
 fmt:
-	$(PYTHON) -m ruff format .
+	$(RUFF) format .
 
 run:
 	$(PYTHON) -m gsub.main

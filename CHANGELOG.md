@@ -8,12 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0] - 2026-12-25
 
 ### Added
+- **Inline spell checking**: live misspelling underlines in the subtitle text editor via `libenchant-2` / Hunspell dictionaries (with markup-aware tokenization skipping ASS `{...}` blocks, `\N`/`\n`/`\h` escapes, SRT/VTT HTML tags, URLs, and emails), right-click replacement suggestions, persistent **Add to Dictionary** (`user_dictionary.txt`), session **Ignore**, and Preferences controls to toggle spell checking or choose a dictionary language (`Automatic` or any installed dictionary).
+- **RTL / BiDi subtitle helpers**: formatting-aware **Fix RTL Punctuation**, **Wrap as RTL**, **Wrap as LTR**, and **Strip BiDi Controls** actions in the **Transform Text → RTL / BiDi** submenu (undoable via `TransformTextCommand`), plus per-paragraph **Auto / LTR / RTL** direction toggles and an **Insert RLM** (`U+200F`) button in the editor toolbar.
+- **Preferences Appearance & Reset to Defaults**: added an **Appearance** color scheme selector (**Follow System**, **Light**, **Dark**) applied at startup and live, plus a confirmation-guarded **Reset to Defaults** action on the **General** tab.
 - **Batch property auto-selection**: changing any of the 22 style properties (Text, Colours, Layout) or the target style list in Batch Operations now ticks its checkbox automatically, including while typing into spin rows; unticking manually still works.
 - **Editable batch resolution**: Width/Height are always editable and enable **Change Resolution** automatically when edited.
 - **Live typing in batch Time Shift**: typing an offset immediately enables **Apply…**; pending typed values are committed before applying.
 - Shortcut hints in tooltips for skip back/forward (`Shift+Left`/`Shift+Right`), Add Files (`Ctrl+Shift+A`), and Remove file (`Delete`), plus a `Delete` hint on the subtitle list **Remove** menu item.
 
 ### Changed
+- **Preferences dialog tabs**: shortened tab labels to **General**, **Editor**, **Playback**, and **Quality** and widened default content width (`680 px`) so tabs fit cleanly without ellipsizing.
+- **Runtime & deprecation cleanup**: migrated `Adw.MessageDialog` to `Adw.AlertDialog`, `Adw.AboutWindow` to `Adw.AboutDialog`, `Gtk.CssProvider.load_from_data` to `load_from_string`, and replaced `Adw.ActionRow` inside batch `Gtk.ListView` rows with a styled `Gtk.Box` to eliminate `Adwaita-WARNING` output.
 - Redrew the Batch icon (`gsub-documents-symbolic`) in native GNOME/Adwaita symbolic style to match the other header icons.
 - Space, Left/Right, `,`/`.`, and subtitle size keys are handled in the capture phase when a video is loaded, so they work no matter which control has focus (text inputs, sliders, open menus, and dialogs are respected).
 - Menu buttons no longer grab focus on click, so pressing Space after using a menu no longer reopens it (Tab navigation is unchanged).

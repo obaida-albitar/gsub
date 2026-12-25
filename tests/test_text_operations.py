@@ -492,3 +492,21 @@ def test_transform_case_title_preserves_word_continuity_across_combining_marks()
     assert transform_case("na\u0308ive re\u0301sume\u0301", SubtitleFormat.ASS, "title") == (
         "Na\u0308ive Re\u0301sume\u0301"
     )
+
+
+def test_bidi_helpers_reexported_from_text_operations():
+    from gsub.text_operations import (
+        detect_text_direction,
+        fix_rtl_punctuation,
+        strip_bidi_controls,
+        wrap_ltr,
+        wrap_rtl,
+    )
+
+    assert detect_text_direction("<i>مرحبا!</i>", SubtitleFormat.SRT) == "rtl"
+    fixed = fix_rtl_punctuation(".مرحبا", SubtitleFormat.SRT)
+    assert fixed == "مرحبا.\u200f"
+    wrapped = wrap_rtl(fixed, SubtitleFormat.SRT)
+    assert wrapped == "\u202bمرحبا.\u200f\u202c"
+    assert wrap_ltr(wrapped, SubtitleFormat.SRT) == "\u202aمرحبا.\u200f\u202c"
+    assert strip_bidi_controls(wrapped, SubtitleFormat.SRT) == "مرحبا."

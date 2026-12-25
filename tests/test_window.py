@@ -232,6 +232,9 @@ def window():
     def _error(message):
         errors.append(message)
         real_error(message)
+        visible = win.get_visible_dialog()
+        if isinstance(visible, Adw.AlertDialog):
+            visible.force_close()
 
     win._show_error = _error
     win.errors = errors
@@ -2584,8 +2587,10 @@ class TestM5WindowIntegration:
 
         orig_player = window.video_player
         window.video_player = FullPlayer()
+        style_manager = Adw.StyleManager.get_default()
         try:
             updated = AppPreferences(
+                color_scheme="dark",
                 default_volume=0.45,
                 player_muted=True,
                 default_waveform_enabled=True,
@@ -2594,14 +2599,44 @@ class TestM5WindowIntegration:
                 quality_settings=QualitySettings(max_cps=18.0),
             )
             window._apply_preferences(updated, sync_player_prefs=True)
+            assert style_manager.get_color_scheme() == Adw.ColorScheme.FORCE_DARK
             assert ("cache", 350) in recorded
             assert ("volume", 0.45, True) in recorded
             assert ("waveform", True) in recorded
             assert ("scale", 1.3) in recorded
             assert q_panel.settings.max_cps == 18.0
         finally:
+            style_manager.set_color_scheme(Adw.ColorScheme.DEFAULT)
             window.video_player = orig_player
             window._close_document_dialogs()
+
+    def test_error_and_about_use_modern_adw_dialogs(self, window, monkeypatch):
+        from gsub import __version__
+
+        presented = []
+
+        def record_present(dlg, parent=None):
+            presented.append((dlg, parent))
+
+        monkeypatch.setattr(Adw.AlertDialog, "present", record_present)
+        monkeypatch.setattr(Adw.AboutDialog, "present", record_present)
+
+        GsubWindow._show_error(window, "Something failed")
+        assert len(presented) == 1
+        err_dlg, err_parent = presented[0]
+        assert isinstance(err_dlg, Adw.AlertDialog)
+        assert err_parent is window
+        assert err_dlg.get_heading() == "Something failed"
+        assert err_dlg.get_default_response() == "ok"
+        assert err_dlg.get_close_response() == "ok"
+
+        window._on_about(None, None)
+        assert len(presented) == 2
+        about_dlg, about_parent = presented[1]
+        assert isinstance(about_dlg, Adw.AboutDialog)
+        assert about_parent is window
+        assert about_dlg.get_application_name() == "Gsub"
+        assert about_dlg.get_version() == __version__
 
     def test_clean_subtitle_html_preserves_br_as_newlines(self, window, tmp_path):
         srt_file = tmp_path / "br.srt"
@@ -2645,7 +2680,7 @@ class TestV09ReviewRegressions:
         prompts = []
 
         class FakePrompt:
-            def __init__(self, parent, title, body):
+            def __init__(self, title, body):
                 self.title = title
                 self.body = body
                 self.handlers = []
@@ -2666,15 +2701,15 @@ class TestV09ReviewRegressions:
             def connect(self, _sig, handler):
                 self.handlers.append(handler)
 
-            def present(self):
-                pass
+            def present(self, parent=None):
+                self.parent = parent
 
             def respond(self, resp):
                 for h in self.handlers:
                     h(self, resp)
 
         monkeypatch.setattr(window_module, "_EncodingPickerDialog", RecordingPicker)
-        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+        monkeypatch.setattr(save_workflow.Adw.AlertDialog, "new", FakePrompt)
 
         def unsaved_prompts():
             return [p for p in prompts if p.title == "Unsaved Changes"]
@@ -3069,14 +3104,14 @@ class TestV09ReviewRegressions:
             def connect(self, _sig, handler):
                 self.handlers.append(handler)
 
-            def present(self):
+            def present(self, *_a):
                 pass
 
             def respond(self, resp):
                 for h in self.handlers:
                     h(self, resp)
 
-        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+        monkeypatch.setattr(save_workflow.Adw.AlertDialog, "new", FakePrompt)
         try:
             window._extract_and_load_subtitle_now(1)
             assert len(prompts) == 1
@@ -3201,14 +3236,14 @@ class TestV09ReviewRegressions:
             def connect(self, _sig, handler):
                 self.handlers.append(handler)
 
-            def present(self):
+            def present(self, *_a):
                 pass
 
             def respond(self, resp):
                 for h in self.handlers:
                     h(self, resp)
 
-        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+        monkeypatch.setattr(save_workflow.Adw.AlertDialog, "new", FakePrompt)
         sub_gfile = Gio.File.new_for_path(str(tmp_path / "new.srt"))
         (tmp_path / "new.srt").write_text(SRT_CONTENT, encoding="utf-8")
         vid_gfile = Gio.File.new_for_path(str(tmp_path / "clip.mp4"))
@@ -3777,6 +3812,250 @@ class TestCaptureTransportAndFocusGuards:
 
         window._on_batch_apply()
         assert flush_calls
+        if (dlg := window.get_visible_dialog()) is not None:
+            dlg.force_close()
+            for _ in range(15):
+                GLib.MainContext.default().iteration(False)
         window.batch_operations.reset()
         window.batch_file_list.clear()
         window._navigate_to_editor()
+
+    def test_apply_preferences_forwards_spellcheck_settings(self, window, monkeypatch):
+        from gsub.preferences import AppPreferences
+
+        calls = []
+        orig = window.editor_panel.set_spellcheck_settings
+
+        def spy(*, enabled, language="auto", config_dir=None, checker=None):
+            calls.append((enabled, language, config_dir))
+            return orig(
+                enabled=enabled,
+                language=language,
+                config_dir=config_dir,
+                checker=checker,
+            )
+
+        monkeypatch.setattr(window.editor_panel, "set_spellcheck_settings", spy)
+        try:
+            window._apply_preferences(
+                AppPreferences(spellcheck_enabled=False, spellcheck_language="en_GB"),
+                sync_player_prefs=False,
+            )
+            assert calls[-1] == (False, "en_GB", window._get_config_dir())
+            assert window.editor_panel._spellcheck_enabled is False
+
+            window._apply_preferences(
+                AppPreferences(spellcheck_enabled=True, spellcheck_language="auto"),
+                sync_player_prefs=False,
+            )
+            assert calls[-1] == (True, "auto", window._get_config_dir())
+            assert window.editor_panel._spellcheck_enabled is True
+        finally:
+            monkeypatch.undo()
+            window._apply_preferences(AppPreferences(), sync_player_prefs=False)
+
+    def test_rtl_bidi_transform_menu_gating_and_undo_redo(self, window, tmp_path):
+        bidi_actions = (
+            "fix-rtl-punctuation",
+            "wrap-rtl",
+            "wrap-ltr",
+            "strip-bidi",
+        )
+
+        # 1. Verify Transform Text submenu exposes the titled "RTL / BiDi" section.
+        tools_menu = window.tools_button.get_menu_model()
+        assert tools_menu is not None
+
+        def find_submenu(menu, target_label):
+            for i in range(menu.get_n_items()):
+                label = menu.get_item_attribute_value(
+                    i, Gio.MENU_ATTRIBUTE_LABEL, None
+                )
+                sub = menu.get_item_link(i, Gio.MENU_LINK_SUBMENU)
+                if sub is not None:
+                    if label is not None and label.get_string() == target_label:
+                        return sub
+                    nested = find_submenu(sub, target_label)
+                    if nested is not None:
+                        return nested
+                sec = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+                if sec is not None:
+                    nested = find_submenu(sec, target_label)
+                    if nested is not None:
+                        return nested
+            return None
+
+        transform_menu = find_submenu(tools_menu, "Transform Text")
+        assert transform_menu is not None
+
+        bidi_section = None
+        for i in range(transform_menu.get_n_items()):
+            lbl = transform_menu.get_item_attribute_value(
+                i, Gio.MENU_ATTRIBUTE_LABEL, None
+            )
+            sec = transform_menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+            if sec is not None and lbl is not None and lbl.get_string() == "RTL / BiDi":
+                bidi_section = sec
+                break
+        assert bidi_section is not None
+
+        menu_items = []
+        for i in range(bidi_section.get_n_items()):
+            lbl = bidi_section.get_item_attribute_value(
+                i, Gio.MENU_ATTRIBUTE_LABEL, None
+            ).get_string()
+            act = bidi_section.get_item_attribute_value(
+                i, Gio.MENU_ATTRIBUTE_ACTION, None
+            ).get_string()
+            menu_items.append((lbl, act))
+        assert menu_items == [
+            ("Fix RTL Punctuation", "win.fix-rtl-punctuation"),
+            ("Wrap as RTL", "win.wrap-rtl"),
+            ("Wrap as LTR", "win.wrap-ltr"),
+            ("Strip BiDi Controls", "win.strip-bidi"),
+        ]
+
+        # 2. Sensitivity gating across empty doc, populated Editor, Home, Batch,
+        #    Compatibility, and open Adw.Dialog.
+        window._create_new_document(SubtitleFormat.SRT)
+        assert len(window.document.entries) == 0
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is False
+
+        rtl_srt = (
+            "1\n00:00:01,000 --> 00:00:03,000\n<i>.مرحبا</i>\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\nHello world\n"
+        )
+        _open(window, tmp_path, "bidi.srt", rtl_srt)
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is True
+
+        window._navigate_to_home()
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is False
+
+        window._navigate_to_batch()
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is False
+
+        window._navigate_to_editor()
+        window._on_compat_toggle(window.compat_btn)
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is False
+        window._on_compat_toggle(window.compat_btn)
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is True
+
+        dlg = Adw.Dialog(title="Blocking Dialog")
+        dlg.set_child(Gtk.Box())
+        window.present()
+        dlg.present(window)
+        for _ in range(15):
+            GLib.MainContext.default().iteration(False)
+        try:
+            assert window.get_visible_dialog() is dlg
+            for name in bidi_actions:
+                assert window.lookup_action(name).get_enabled() is False
+        finally:
+            dlg.force_close()
+            for _ in range(15):
+                GLib.MainContext.default().iteration(False)
+        assert window.get_visible_dialog() is None
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is True
+
+        # 3. Execute all 4 RTL/BiDi transforms via actions + verify Undo/Redo.
+        _select(window, 0)
+        window.activate_action("win.fix-rtl-punctuation", None)
+        fixed = window.document.entries[0].text
+        assert fixed == "<i>مرحبا.\u200f</i>"
+        assert window.document.entries[1].text == "Hello world"
+
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == "<i>.مرحبا</i>"
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == fixed
+
+        window.activate_action("win.wrap-rtl", None)
+        wrapped_rtl = window.document.entries[0].text
+        assert wrapped_rtl == "<i>\u202bمرحبا.\u200f\u202c</i>"
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == fixed
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == wrapped_rtl
+
+        window.activate_action("win.wrap-ltr", None)
+        wrapped_ltr = window.document.entries[0].text
+        assert wrapped_ltr == "<i>\u202aمرحبا.\u200f\u202c</i>"
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == wrapped_rtl
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == wrapped_ltr
+
+        window.activate_action("win.strip-bidi", None)
+        stripped = window.document.entries[0].text
+        assert stripped == "<i>مرحبا.</i>"
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == wrapped_ltr
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == stripped
+
+    def test_rtl_inline_encoding_compat_fix_and_fix_all_are_undoable(self, window, tmp_path):
+        rtl_ass = """[Script Info]
+Title: RTL Compat Test
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: HebrewStyle,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,177
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,مرحبا بالعالم
+Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,مرحبا {\\c&H0000FF&}بالعالم
+Dialogue: 0,0:00:04.00,0:00:06.00,HebrewStyle,,0,0,0,,שלום {\\b1}עולם{\\b0}
+Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,{\\blur(25)}English blur
+"""
+        _open(window, tmp_path, "rtl_inline.ass", rtl_ass)
+        rtl_issues = [
+            i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
+        ]
+        assert [(i.fix["style"], i.entry_index) for i in rtl_issues] == [
+            ("Default", 2),
+            ("HebrewStyle", 3),
+        ]
+
+        # 1-click Fix on a single style updates only that style and is undoable.
+        window._apply_compat_fix(rtl_issues[0])
+        assert window.document.get_style_by_name("Default").encoding == -1
+        assert window.document.get_style_by_name("HebrewStyle").encoding == 177
+        remaining = [
+            i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
+        ]
+        assert [i.fix["style"] for i in remaining] == ["HebrewStyle"]
+
+        # Undo restores Default.encoding = 1 and re-surfaces both RTL issues.
+        window._on_undo(None, None)
+        assert window.document.get_style_by_name("Default").encoding == 1
+        assert len([
+            i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
+        ]) == 2
+
+        # Fix All updates both affected styles + blur in one undo step.
+        window._apply_all_compat_fixes()
+        assert window.document.get_style_by_name("Default").encoding == -1
+        assert window.document.get_style_by_name("HebrewStyle").encoding == -1
+        assert "\\blur(10)" in window.document.entries[3].text
+        assert not any(i.fix for i in window.compat_issues)
+
+        # Single Undo restores both styles and the blur text.
+        window._on_undo(None, None)
+        assert window.document.get_style_by_name("Default").encoding == 1
+        assert window.document.get_style_by_name("HebrewStyle").encoding == 177
+        assert "\\blur(25)" in window.document.entries[3].text
+        assert len([
+            i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
+        ]) == 2

@@ -599,3 +599,154 @@ class TestNewValidatorChecksAndSrt:
         # Same decimal string is still invalid in ASS v4+.
         ass_doc = make_doc(styles=[ASSStyle(name="Default", primary_color="16777215")])
         assert any(i.code == "color.unknown_format" for i in validate_document(ass_doc))
+
+
+@pytest.mark.unit
+@pytest.mark.parser
+class TestValidatorRtlInlineEncoding:
+    """Detection and caching for RTL text with mid-line visual override tags."""
+
+    def test_arabic_midline_color_flagged_when_encoding_not_minus_one(self):
+        for enc in (1, 0, 178):
+            doc = make_doc(
+                entries_text=[r"مرحبا {\c&H0000FF&}بالعالم"],
+                styles=[ASSStyle(name="Default", encoding=enc)],
+            )
+            issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+            assert len(issues) == 1
+            iss = issues[0]
+            assert iss.location == "Style 'Default'"
+            assert iss.entry_index == 1
+            assert iss.fix == {"kind": "encoding", "style": "Default", "encoding": -1}
+            assert "-1" in iss.message
+            assert iss.suggestion and "-1" in iss.suggestion
+
+    def test_hebrew_and_various_midline_visual_tags_flagged(self):
+        samples = [
+            r"שלום {\c&H00FF00&}עולם",
+            r"שלום {\b1}עולם{\b0}",
+            r"مرحبا {\fs32}بكم",
+            r"{\c&H00FF00&}أهلا{\c} وسهلا",
+            r"مرحبا {\t(0,500,\c&H0000FF&)}بكم",
+            r"مرحبا {\r}بكم",
+            r"مرحبا {\bord4}بكم",
+            r"مرحبا {\alpha&H80&}بكم",
+        ]
+        for text in samples:
+            doc = make_doc(entries_text=[text], styles=[ASSStyle(name="Default", encoding=1)])
+            issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+            assert len(issues) == 1, f"Expected rtl_inline_encoding for {text!r}"
+
+    def test_not_flagged_for_plain_rtl_leading_only_ltr_or_encoding_minus_one(self):
+        # Plain RTL without override tags.
+        doc_plain = make_doc(entries_text=["مرحبا بالعالم", "שלום עולם"])
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_plain))
+
+        # Leading-only tags, whole-line paired tags, multi-line leading tags,
+        # punctuation-prefixed styled lines, comments, and layout-only tags.
+        safe_rtl = [
+            r"{\c&H0000FF&}مرحبا بالعالم",
+            r"{\b1}مرحبا بالعالم{\b0}",
+            r"{\an8}{\c&H0000FF&}مرحبا بالعالم",
+            "{\\fs30}سطر أول\n{\\fs22}سطر ثاني",
+            r"- {\i1}مرحبا بالعالم{\i0}",
+            r"({\c&H00FFFF&}موسيقى هادئة{\c})",
+            r"مرحبا {comment only}بالعالم",
+            r"مرحبا {\an8}بالعالم",
+            r"{\p1}m 0 0 l 10 10{\p0}مرحبا بالعالم",
+        ]
+        doc_safe = make_doc(entries_text=safe_rtl, styles=[ASSStyle(name="Default", encoding=1)])
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_safe))
+
+        # English / non-ASCII LTR with mid-line tags (including stray RLM or Arabic comment).
+        ltr_samples = [
+            r"Hello {\c&H0000FF&}world",
+            r"Café {\b1}naïve{\b0}",
+            r"Hello {\c&H0000FF&}world {مرحبا}",
+            "Hello \u200f{\\c&H0000FF&}world",
+        ]
+        doc_ltr = make_doc(entries_text=ltr_samples, styles=[ASSStyle(name="Default", encoding=1)])
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_ltr))
+
+        # RTL with mid-line tags when style already has Encoding = -1.
+        doc_ok = make_doc(
+            entries_text=[r"مرحبا {\c&H0000FF&}بالعالم", r"שלום {\b1}עולם{\b0}"],
+            styles=[ASSStyle(name="Default", encoding=-1)],
+        )
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_ok))
+
+    def test_leading_fe_minus_one_suppresses_unless_reset_by_r(self):
+        # Leading \fe-1 suppresses the warning even when style.encoding == 1.
+        doc_fe = make_doc(
+            entries_text=[
+                r"{\fe-1}مرحبا {\c&H0000FF&}بالعالم",
+                "{\\fe-1}سطر أول\nمرحبا {\\c&H0000FF&}بالعالم",
+            ],
+            styles=[ASSStyle(name="Default", encoding=1)],
+        )
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_fe))
+
+        # Resetting \fe-1 mid-line with \r brings back style.encoding != -1 -> flagged.
+        doc_reset = make_doc(
+            entries_text=[r"{\fe-1}مرحبا {\r}بالعالم"],
+            styles=[ASSStyle(name="Default", encoding=1)],
+        )
+        assert any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_reset))
+
+        # Resetting to a named style whose encoding is -1 keeps whole-text layout -> not flagged.
+        doc_reset_ok = make_doc(
+            entries_text=[r"{\fe-1}مرحبا {\rRTLStyle}بالعالم"],
+            styles=[ASSStyle(name="Default", encoding=1), ASSStyle(name="RTLStyle", encoding=-1)],
+        )
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_reset_ok))
+
+    def test_one_issue_per_style_pointing_to_first_affected_cue_and_default_fallback(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.ASS,
+            styles=[
+                ASSStyle(name="Default", encoding=1),
+                ASSStyle(name="Arabic", encoding=178),
+                ASSStyle(name="FixedRTL", encoding=-1),
+            ],
+            entries=[
+                SubtitleEntry(1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "مرحبا", style="Default"),
+                SubtitleEntry(2, TimeCode(0, 0, 2, 0), TimeCode(0, 0, 3, 0), r"أهلا {\c&H0000FF&}وسهلا", style=None),
+                SubtitleEntry(3, TimeCode(0, 0, 3, 0), TimeCode(0, 0, 4, 0), r"שלום {\b1}עולם", style="Arabic"),
+                SubtitleEntry(4, TimeCode(0, 0, 4, 0), TimeCode(0, 0, 5, 0), r"كلمة {\fs30}ثانية", style="Default"),
+                SubtitleEntry(5, TimeCode(0, 0, 5, 0), TimeCode(0, 0, 6, 0), r"نص {\c&H00FF00&}سليم", style="FixedRTL"),
+            ],
+        )
+        issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+        assert [(i.fix["style"], i.entry_index) for i in issues] == [
+            ("Default", 2),
+            ("Arabic", 3),
+        ]
+        assert "1 more" in issues[0].message
+
+    def test_cache_invalidates_when_style_encoding_changes(self):
+        doc = make_doc(
+            entries_text=[r"مرحبا {\c&H0000FF&}بالعالم"],
+            styles=[ASSStyle(name="Default", encoding=1)],
+        )
+        assert any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc))
+
+        doc.styles[0].encoding = -1
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc))
+
+        doc.styles[0].encoding = 1
+        assert any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc))
+
+    def test_ssa_document_flagged_for_rtl_midline_tags(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.SSA,
+            styles=[ASSStyle(name="Default", encoding=1)],
+            entries=[
+                SubtitleEntry(
+                    1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                    r"مرحبا {\c&H0000FF&}بالعالم", style="Default",
+                ),
+            ],
+        )
+        issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+        assert len(issues) == 1
+        assert issues[0].fix == {"kind": "encoding", "style": "Default", "encoding": -1}

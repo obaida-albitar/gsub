@@ -378,8 +378,10 @@ class ASSStyle:
         style.margin_v = cls._coerce_int(
             raw.get("marginv"), 10, 0, 9999, warnings, label("MarginV"))
 
+        # -1 enables libass whole-text layout (ASS_FEATURE_WHOLE_TEXT_LAYOUT),
+        # preserving RTL word order across mid-line override tags.
         style.encoding = cls._coerce_int(
-            raw.get("encoding"), 1, 0, 255, warnings, label("Encoding"))
+            raw.get("encoding"), 1, -1, 255, warnings, label("Encoding"))
 
         return style
 
