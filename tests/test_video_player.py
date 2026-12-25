@@ -1415,3 +1415,114 @@ class TestReviewFixesAndLifecycle:
         adj = types.SimpleNamespace(get_value=lambda: 125.0)
         VideoPlayerWidget._on_timeline_scrollbar_changed(player, adj)
         assert scrolled == [125.0]
+
+
+class TestSubtitleScaleKeyHandling:
+    """Modifier-safe subtitle size shortcuts (+, =, -, 0, keypad) & MenuButton focus."""
+
+    def _make_stub_player(self, initial=1.0):
+        state = {"val": initial}
+        slider = types.SimpleNamespace(
+            get_value=lambda: state["val"],
+            set_value=lambda v: state.__setitem__("val", v),
+        )
+        player = types.SimpleNamespace(subtitle_scale_slider=slider)
+        return player, state
+
+    @pytest.mark.unit
+    def test_plain_and_shift_plus_and_keypad_adjust_scale(self):
+        from gi.repository import Gdk
+
+        player, state = self._make_stub_player(1.0)
+        shift = int(Gdk.ModifierType.SHIFT_MASK)
+
+        # Plain and shifted main-row keys work across international layouts
+        # (e.g. US Shift+'+', QWERTZ Shift+0 -> KEY_equal, AZERTY Shift+à -> KEY_0).
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_plus, 0) is True
+        assert state["val"] == pytest.approx(1.05)
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_plus, shift) is True
+        assert state["val"] == pytest.approx(1.10)
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_equal, 0) is True
+        assert state["val"] == pytest.approx(1.15)
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_equal, shift) is True
+        assert state["val"] == pytest.approx(1.20)
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_KP_Add, 0) is True
+        assert state["val"] == pytest.approx(1.25)
+
+        # Minus (plain/shifted) and keypad subtract decrease scale.
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_minus, 0) is True
+        assert state["val"] == pytest.approx(1.20)
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_minus, shift) is True
+        assert state["val"] == pytest.approx(1.15)
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_KP_Subtract, 0) is True
+        assert state["val"] == pytest.approx(1.10)
+
+        # 0 (plain/shifted) and keypad 0 reset to 1.0.
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_0, 0) is True
+        assert state["val"] == pytest.approx(1.0)
+        state["val"] = 1.25
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_0, shift) is True
+        assert state["val"] == pytest.approx(1.0)
+        state["val"] = 1.3
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_KP_0, 0) is True
+        assert state["val"] == pytest.approx(1.0)
+
+    @pytest.mark.unit
+    def test_modifier_combos_are_rejected(self):
+        from gi.repository import Gdk
+
+        player, state = self._make_stub_player(1.0)
+        ctrl = int(Gdk.ModifierType.CONTROL_MASK)
+        alt = int(Gdk.ModifierType.ALT_MASK)
+        super_mod = int(Gdk.ModifierType.SUPER_MASK)
+        shift = int(Gdk.ModifierType.SHIFT_MASK)
+
+        rejected = (
+            (Gdk.KEY_plus, ctrl),
+            (Gdk.KEY_plus, alt),
+            (Gdk.KEY_plus, super_mod),
+            (Gdk.KEY_plus, ctrl | shift),
+            (Gdk.KEY_equal, ctrl),
+            (Gdk.KEY_equal, alt),
+            (Gdk.KEY_equal, super_mod),
+            (Gdk.KEY_equal, ctrl | shift),
+            (Gdk.KEY_minus, ctrl),
+            (Gdk.KEY_minus, alt),
+            (Gdk.KEY_minus, super_mod),
+            (Gdk.KEY_minus, ctrl | shift),
+            (Gdk.KEY_0, ctrl),
+            (Gdk.KEY_0, alt),
+            (Gdk.KEY_0, super_mod),
+            (Gdk.KEY_0, ctrl | shift),
+            # US Shift+0 produces KEY_parenright and must not reset scale.
+            (Gdk.KEY_parenright, shift),
+            # Keypad keys stay plain-only.
+            (Gdk.KEY_KP_0, shift),
+            (Gdk.KEY_KP_0, ctrl),
+            (Gdk.KEY_KP_Add, shift),
+            (Gdk.KEY_KP_Add, ctrl),
+            (Gdk.KEY_KP_Subtract, shift),
+            (Gdk.KEY_KP_Subtract, alt),
+        )
+        for keyval, mods in rejected:
+            assert VideoPlayerWidget.handle_subtitle_scale_key(player, keyval, mods) is False
+        assert state["val"] == pytest.approx(1.0)
+
+    @pytest.mark.unit
+    def test_missing_slider_is_safe_noop(self):
+        from gi.repository import Gdk
+
+        player = types.SimpleNamespace()
+        assert VideoPlayerWidget.handle_subtitle_scale_key(player, Gdk.KEY_plus, 0) is False
+
+    @pytest.mark.unit
+    def test_disable_menu_button_focus_on_click(self):
+        from gi.repository import Gdk, Gtk
+
+        if Gdk.Display.get_default() is None:
+            pytest.skip("no display available")
+        mb = Gtk.MenuButton()
+        VideoPlayerWidget._disable_menu_button_focus_on_click(mb)
+        assert mb.get_focus_on_click() is False
+        assert mb.get_first_child().get_focus_on_click() is False
+        assert mb.get_first_child().get_focusable() is True

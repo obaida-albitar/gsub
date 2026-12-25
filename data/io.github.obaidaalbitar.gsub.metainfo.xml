@@ -33,23 +33,40 @@
   <content_rating type="oars-1.1"/>
   <screenshots>
     <screenshot type="default">
-      <caption>The home screen</caption>
+      <caption>Home screen with quick-start cards and recent files</caption>
       <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/1.png</image>
     </screenshot>
     <screenshot>
-      <caption>The timeline with an audio waveform and draggable subtitle regions</caption>
-      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/4.png</image>
+      <caption>Editor with live video preview and audio waveform timeline</caption>
+      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/2.png</image>
     </screenshot>
     <screenshot>
       <caption>Visual editing of ASS override tags</caption>
       <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/3.png</image>
     </screenshot>
     <screenshot>
-      <caption>The editor with a live video preview</caption>
-      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/2.png</image>
+      <caption>Persistent Subtitle Quality Check with live fix preview</caption>
+      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/4.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Batch operations across multiple subtitle files</caption>
+      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/5.png</image>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.0" date="2026-12-25">
+      <description>
+        <p>Polished batch operations, reliable keyboard playback control, a full shortcuts audit, and refreshed screenshots.</p>
+        <ul>
+          <li>Batch operations auto-select a style property or resolution as soon as its value is changed, including while typing</li>
+          <li>Native GNOME-style Batch icon and a valid modified indicator on changed batch files</li>
+          <li>Space now toggles playback regardless of which control has focus, without reopening previously used menus</li>
+          <li>Editor main menu stays compact when recent files have long names</li>
+          <li>Keyboard shortcuts audited: seek keys work from the subtitle list, subtitle size keys work across keyboard layouts, and shortcuts no longer fire behind open dialogs</li>
+          <li>Cleaner Shortcuts dialog, consistent shortcut hints in menus and tooltips, and updated screenshots</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.9" date="2026-12-06">
       <description>
         <p>WebVTT support, unified Preferences, lossless ASS/SSA and encoding fixes, expanded visual tag and timeline tools, and full batch parity.</p>

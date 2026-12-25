@@ -86,18 +86,18 @@ def test_every_blueprint_is_listed_in_meson():
 
 def test_release_version_consistency():
     repo = DESKTOP_FILE.parent.parent
-    assert gsub.__version__ == "0.9"
+    assert gsub.__version__ == "1.0"
 
     meson_text = (repo / "meson.build").read_text(encoding="utf-8")
     match = re.search(r"^\s*version:\s*'([^']+)'", meson_text, re.MULTILINE)
     assert match is not None
-    assert match.group(1) == "0.9"
+    assert match.group(1) == "1.0"
 
     metainfo_path = repo / "data" / "io.github.obaidaalbitar.gsub.metainfo.xml"
     root = ET.parse(metainfo_path).getroot()
     releases = root.findall("./releases/release")
     assert releases, "metainfo.xml must contain at least one <release>"
-    assert releases[0].attrib.get("version") == "0.9"
+    assert releases[0].attrib.get("version") == "1.0"
 
 
 def test_desktop_categories_have_single_main_category():

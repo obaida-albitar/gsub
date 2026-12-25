@@ -1,7 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-  <!-- Back sheet. Its outline is cut along the front sheet's border so the
-       two rings never overlap (symbolic icons are rendered as flat fills). -->
-  <path fill="#2e3436" fill-rule="evenodd" d="M 7 0.5 H 13 A 1.5 1.5 0 0 1 14.5 2 V 9.5 A 1.5 1.5 0 0 1 13 11 H 10 V 8 L 7 5 H 5.5 V 2 A 1.5 1.5 0 0 1 7 0.5 Z M 7 1.5 H 13 A 0.5 0.5 0 0 1 13.5 2 V 9.5 A 0.5 0.5 0 0 1 13 10 H 10 V 8 L 7 5 H 6.5 V 2 A 0.5 0.5 0 0 1 7 1.5 Z"/>
-  <!-- Front sheet with a folded top-right corner. -->
-  <path fill="#2e3436" fill-rule="evenodd" d="M 2.5 5 H 7 L 10 8 V 13.5 A 1.5 1.5 0 0 1 8.5 15 H 2.5 A 1.5 1.5 0 0 1 1 13.5 V 6.5 A 1.5 1.5 0 0 1 2.5 5 Z M 3 6 H 6.586 L 9 8.414 V 13.5 A 0.5 0.5 0 0 1 8.5 14 H 2.5 A 0.5 0.5 0 0 1 2 13.5 V 6.5 A 0.5 0.5 0 0 1 2.5 6 Z"/>
+  <!-- Stacked documents in native GNOME/Adwaita 2px-stroke symbolic style:
+       front document with folded top-right corner + offset back sheet. -->
+  <path fill="#2e3436" d="M 4 0 H 8 C 8.265625 0 8.519531 0.105469 8.707031 0.292969 L 11.707031 3.292969 C 11.894531 3.480469 12 3.734375 12 4 V 10 A 3 3 0 0 1 9 13 H 4 A 3 3 0 0 1 1 10 V 3 A 3 3 0 0 1 4 0 Z M 4 2 A 1 1 0 0 0 3 3 V 10 A 1 1 0 0 0 4 11 H 9 A 1 1 0 0 0 10 10 V 5 H 8.5 A 1.5 1.5 0 0 1 7 3.5 V 2 Z M 14 4 A 1 1 0 0 0 13 5 V 13 A 1 1 0 0 1 12 14 H 5 A 1 1 0 0 0 4 15 A 1 1 0 0 0 5 16 H 12 A 3 3 0 0 0 15 13 V 5 A 1 1 0 0 0 14 4 Z"/>
 </svg>

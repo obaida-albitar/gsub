@@ -121,7 +121,7 @@ class BatchFileList(Adw.Bin):
         menu.append_item(remove_item)
         clear_item = Gio.MenuItem.new(_('Clear All'), 'batch-list.clear-all')
         clear_item.set_attribute_value(
-            'accel', GLib.Variant.new_string('<Ctrl><Shift>Delete'))
+            'accel', GLib.Variant.new_string('<Primary><Shift>Delete'))
         menu.append_item(clear_item)
 
         self.context_popover = Gtk.PopoverMenu.new_from_model(menu)
@@ -170,15 +170,15 @@ class BatchFileList(Adw.Bin):
         """Delete removes the selected file; Ctrl+Shift+Delete clears all."""
         if self.file_count == 0:
             return False
-        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
-        if keyval == Gdk.KEY_Delete:
-            if ctrl and shift:
-                self._request_clear_all()
-                return True
-            if not ctrl and not shift:
-                self.remove_selected()
-                return True
+        if keyval not in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            return False
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if mods == (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
+            self._request_clear_all()
+            return True
+        if mods == 0:
+            self.remove_selected()
+            return True
         return False
 
     def _create_factory(self):

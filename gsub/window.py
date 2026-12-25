@@ -21,6 +21,7 @@ import os
 import re
 import tempfile
 import threading
+import unicodedata
 
 from gsub.batch_logic import (
     batch_format_label,
@@ -132,19 +133,162 @@ def should_show_track_dialog(n_audio: int, n_subs: int) -> bool:
     return n_subs >= 1 or n_audio > 1
 
 
+def _char_display_width(ch: str) -> int:
+    """Return terminal-style column width for *ch* (2 for wide/fullwidth, 0 for combining)."""
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _display_width(text: str) -> int:
+    """Return the approximate visual column width of *text*."""
+    return sum(_char_display_width(ch) for ch in text)
+
+
+def _take_prefix_width(text: str, budget: int) -> str:
+    """Take the longest prefix of *text* whose display width is <= *budget*."""
+    out = []
+    used = 0
+    for ch in text:
+        w = _char_display_width(ch)
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def _take_suffix_width(text: str, budget: int) -> str:
+    """Take the longest suffix of *text* whose display width is <= *budget*."""
+    out = []
+    used = 0
+    for ch in reversed(text):
+        w = _char_display_width(ch)
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    out.reverse()
+    start = 0
+    while start < len(out) and unicodedata.combining(out[start]):
+        start += 1
+    return "".join(out[start:])
+
+
+def _format_recent_menu_label(path: str, max_width: int = 36) -> str:
+    """Format a recent file path for Gtk.PopoverMenu without inflating menu width.
+
+    Middle-truncates long basenames while preserving the file extension so
+    distinguishing episode suffixes and formats remain visible. Wide/CJK
+    characters count as 2 columns via ``unicodedata.east_asian_width``.
+    """
+    name = os.path.basename(path) or path
+    if max_width <= 0:
+        return ""
+    if _display_width(name) <= max_width:
+        return name
+    if max_width == 1:
+        return "…"
+
+    stem, ext = os.path.splitext(name)
+    ext_width = _display_width(ext)
+    if ext and stem and ext_width <= max_width // 3:
+        avail = max_width - ext_width - 1  # 1 column for "…"
+        head_budget = (avail * 3 + 2) // 5  # ~60% head, ~40% tail
+        tail_budget = avail - head_budget
+        head = _take_prefix_width(stem, head_budget)
+        tail = _take_suffix_width(stem, tail_budget) if tail_budget > 0 else ""
+        return f"{head}…{tail}{ext}"
+
+    avail = max_width - 1
+    head_budget = (avail + 1) // 2
+    tail_budget = avail - head_budget
+    head = _take_prefix_width(name, head_budget)
+    tail = _take_suffix_width(name, tail_budget) if tail_budget > 0 else ""
+    return f"{head}…{tail}"
+
+
+def _has_ancestor(widget, widget_type) -> bool:
+    """Return True when *widget* or any of its parents is an instance of *widget_type*."""
+    cur = widget
+    while cur is not None:
+        if isinstance(cur, widget_type):
+            return True
+        cur = cur.get_parent()
+    return False
+
+
+def _is_editable_focus(widget) -> bool:
+    """Return True when *widget* (or an ancestor) is an active text-editable widget."""
+    cur = widget
+    while cur is not None:
+        if isinstance(cur, Gtk.Editable):
+            return bool(cur.get_editable())
+        if isinstance(cur, Gtk.TextView):
+            return bool(cur.get_editable())
+        cur = cur.get_parent()
+    return False
+
+
+def _disable_menu_button_focus_on_click(button) -> None:
+    """Keep mouse clicks from trapping keyboard focus on a MenuButton toggle.
+
+    The button remains focusable for Tab navigation, while pointer clicks
+    return focus cleanly without leaving a MenuButton armed for Space.
+    """
+    if button is None:
+        return
+    button.set_focus_on_click(False)
+    child = button.get_first_child()
+    if child is not None:
+        child.set_focus_on_click(False)
+
+
+_KEYPAD_ALIASES = {
+    int(Gdk.KEY_space): int(Gdk.KEY_KP_Space),
+    int(Gdk.KEY_Delete): int(Gdk.KEY_KP_Delete),
+    int(Gdk.KEY_Left): int(Gdk.KEY_KP_Left),
+    int(Gdk.KEY_Right): int(Gdk.KEY_KP_Right),
+}
+
+_CAPTURE_VIDEO_ACTIONS = frozenset({
+    "win.play-pause",
+    "win.seek-nudge-back",
+    "win.seek-nudge-forward",
+    "win.seek-nudge-back-large",
+    "win.seek-nudge-forward-large",
+    "win.frame-step",
+    "win.frame-back-step",
+})
+
+_ARROW_SEEK_ACTIONS = frozenset({
+    "win.seek-nudge-back",
+    "win.seek-nudge-forward",
+    "win.seek-nudge-back-large",
+    "win.seek-nudge-forward-large",
+})
+
+
 def _window_key_table(shortcuts_entries):
     """Build the (keyval, mods) -> action lookup for window-handled keys.
 
     Each entry accel is parsed with GTK's accelerator parser so the table
     speaks the same keyval/modifier language as the key events the window
-    controller reports. Returns {} when there are no window keys.
+    controller reports. Keypad equivalents (KP_Space, KP_Delete, KP_Left,
+    KP_Right) are added alongside their primary keys. Returns {} when there
+    are no window keys.
     """
     table = {}
     for shortcut in shortcuts_entries:
         for accel in shortcut.accels:
             valid, keyval, mods = Gtk.accelerator_parse(accel)
             if valid:
-                table[(int(keyval), int(mods))] = shortcut.action
+                kv = int(keyval)
+                md = int(mods)
+                table[(kv, md)] = shortcut.action
+                kp = _KEYPAD_ALIASES.get(kv)
+                if kp is not None:
+                    table[(kp, md)] = shortcut.action
     return table
 
 
@@ -518,6 +662,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self.maximize()
         self.set_title("Gsub")
         self.connect("close-request", self._on_close_request)
+        self.connect("notify::visible-dialog", self._on_visible_dialog_changed)
 
         # Wire the dynamic child widgets into the templated scaffold.
         self._build_ui()
@@ -631,6 +776,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.styles_button = Gtk.MenuButton(label=_("Styles"), menu_model=style_menu,
                                            tooltip_text=_("ASS/SSA Styles and Script Info"),
                                            margin_start=6, visible=False)
+        _disable_menu_button_focus_on_click(self.styles_button)
+        _disable_menu_button_focus_on_click(self.menu_button)
         editor_header.append(self.styles_button)
 
         quality_button = Gtk.Button(icon_name="document-properties-symbolic")
@@ -652,7 +799,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         batch_file_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         batch_file_box.add_css_class("linked")
         self.batch_add_button = Gtk.Button(icon_name="list-add-symbolic")
-        self.batch_add_button.set_tooltip_text(_("Add subtitle files to the batch"))
+        self.batch_add_button.set_tooltip_text(
+            _("Add subtitle files to the batch (Ctrl+Shift+A)")
+        )
         self.batch_add_button.update_property(
             [Gtk.AccessibleProperty.LABEL], [_("Add Files")])
         self.batch_add_button.set_action_name("win.batch-add-files")
@@ -783,10 +932,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         timing_tools.append(_("Snap End to Next Start"), "win.snap-to-next")
         timing_tools.append(_("Sort by Start Time"), "win.sort-by-time")
         list_tools.append_section(None, timing_tools)
-        tools_button = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=list_tools,
-                                      tooltip_text=_("Subtitle Tools"))
-        tools_button.update_property([Gtk.AccessibleProperty.LABEL], [_("Subtitle Tools")])
-        self.list_header.append(tools_button)
+        self.tools_button = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=list_tools,
+                                           tooltip_text=_("Subtitle Tools"))
+        self.tools_button.update_property([Gtk.AccessibleProperty.LABEL], [_("Subtitle Tools")])
+        _disable_menu_button_focus_on_click(self.tools_button)
+        self.list_header.append(self.tools_button)
         list_container.append(self.list_header)
 
         self.list_stack = Gtk.Stack()
@@ -958,9 +1108,10 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         new_fmt_menu.append(_("New ASS Subtitle"), "win.new-ass")
         new_fmt_menu.append(_("New SSA Subtitle"), "win.new-ssa")
         new_fmt_menu.append(_("New WebVTT Subtitle"), "win.new-vtt")
-        new_fmt_button = Gtk.MenuButton(menu_model=new_fmt_menu)
-        new_fmt_button.set_tooltip_text(_("Choose New Subtitle Format"))
-        new_box.append(new_fmt_button)
+        self.new_fmt_button = Gtk.MenuButton(menu_model=new_fmt_menu)
+        self.new_fmt_button.set_tooltip_text(_("Choose New Subtitle Format"))
+        _disable_menu_button_focus_on_click(self.new_fmt_button)
+        new_box.append(self.new_fmt_button)
         box.append(new_box)
 
         open_button = Gtk.Button(label=_("Open"))
@@ -1176,25 +1327,109 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self.get_application().set_accels_for_action(f"win.{name}", shortcuts)
 
     def _setup_window_key_controller(self):
-        """Dispatch window-handled keys (space, period, comma, Delete).
+        """Dispatch window-handled keys across capture and bubble phases.
 
-        Registering these as application accels would let the accel win
-        over text input and widget keybindings, so a plain "space" accel
-        swallowed Space in the subtitle text editor and entries, and a
-        "Delete" accel deleted the whole subtitle entry instead of a
-        character. A bubble-phase key controller on
-        the window only runs after the focused widget had its chance, so
-        text widgets consume these keys for typing while the rest of the
-        window (subtitle list, timeline, ...) still gets the shortcut.
-        Focusable buttons keep consuming Space to activate themselves, as
-        is standard. The keys and their dialog display accels live in the
-        shortcuts table (window_key entries).
+        Registering plain keys (space, arrows, period, comma, Delete) as
+        application accels would steal text input. Conversely, handling
+        playback transport keys solely in bubble phase lets Buttons,
+        MenuButtons (re-opening menus!), and Gtk.ListView rows swallow Space
+        and Left/Right before the window sees them.
+
+        Playback/seek/scale keys therefore run in CAPTURE phase on the window
+        when in Editor view with a video loaded — strictly yielding to editable
+        widgets, sliders (for arrows/+/-), open popovers/menus, and open
+        Adw.Dialogs. Delete stays in BUBBLE phase (with dialog/popover/editable
+        guards) so text widgets delete characters first.
         """
         self._window_keys = _window_key_table(window_key_entries())
+
+        capture_controller = Gtk.EventControllerKey()
+        capture_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        capture_controller.connect("key-pressed", self._on_window_key_capture)
+        self.add_controller(capture_controller)
+
         key_controller = Gtk.EventControllerKey()
         key_controller.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
         key_controller.connect("key-pressed", self._on_window_key_pressed)
         self.add_controller(key_controller)
+
+    def _has_open_dialog_or_popover(self, focus=None) -> bool:
+        """Return True when a modal Adw.Dialog or any popover/menu is open."""
+        if self.get_visible_dialog() is not None:
+            return True
+        if focus is None:
+            focus = self.get_focus()
+        if focus is not None and _has_ancestor(focus, (Gtk.Popover, Adw.Dialog)):
+            return True
+
+        for attr in ("menu_button", "styles_button", "tools_button", "new_fmt_button"):
+            btn = getattr(self, attr, None)
+            if btn is not None and hasattr(btn, "get_active") and btn.get_active():
+                return True
+
+        for container_attr, pop_attr in (
+            ("subtitle_list", "context_popover"),
+            ("batch_file_list", "context_popover"),
+            ("video_player", "timestamp_popover"),
+        ):
+            container = getattr(self, container_attr, None)
+            pop = getattr(container, pop_attr, None) if container is not None else None
+            if pop is not None and hasattr(pop, "get_visible") and pop.get_visible():
+                return True
+
+        player = getattr(self, "video_player", None)
+        if player is not None:
+            for btn_attr in ("time_button", "cue_controls_button", "options_button"):
+                btn = getattr(player, btn_attr, None)
+                if btn is not None and hasattr(btn, "get_active") and btn.get_active():
+                    return True
+
+        editor = getattr(self, "editor_panel", None)
+        if editor is not None:
+            add_btn = getattr(editor, "add_tag_button", None)
+            if add_btn is not None and hasattr(add_btn, "get_active") and add_btn.get_active():
+                return True
+            for group in getattr(editor, "_tag_groups", ()):
+                g_btn = getattr(group, "add_button", None)
+                if g_btn is not None and hasattr(g_btn, "get_active") and g_btn.get_active():
+                    return True
+
+        return False
+
+    def _on_window_key_capture(self, controller, keyval, keycode, state):
+        """Capture-phase handler for Editor video transport and subtitle-size keys."""
+        if (
+            self.current_view != "editor"
+            or self.content_stack.get_visible_child_name() != "main"
+            or not self.current_video_file
+        ):
+            return False
+
+        focus = self.get_focus()
+        if self._has_open_dialog_or_popover(focus):
+            return False
+        if _is_editable_focus(focus):
+            return False
+
+        action_name = _window_key_lookup(self._window_keys, keyval, state)
+        if action_name in _CAPTURE_VIDEO_ACTIONS:
+            if action_name in _ARROW_SEEK_ACTIONS and _has_ancestor(focus, Gtk.Scale):
+                return False
+            action = self.lookup_action(action_name.split(".", 1)[1])
+            if action is None or not action.get_enabled():
+                return False
+            action.activate(None)
+            return True
+
+        # Subtitle size keys (+ / = / - / 0 and keypad equivalents) work from
+        # anywhere in Editor when a video is loaded (video_area and timeline
+        # are non-focusable, so the player's own controller rarely sees them).
+        if not _has_ancestor(focus, Gtk.Scale):
+            scale_handler = getattr(self.video_player, "handle_subtitle_scale_key", None)
+            if callable(scale_handler) and scale_handler(keyval, state):
+                return True
+
+        return False
 
     def _on_window_key_pressed(self, controller, keyval, keycode, state):
         """Activate the action matching a window-handled key, if any.
@@ -1203,6 +1438,28 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         and its action is enabled; otherwise the event continues to other
         handlers.
         """
+        focus = self.get_focus()
+        if self._has_open_dialog_or_popover(focus):
+            return False
+        if _is_editable_focus(focus):
+            return False
+
+        # Batch view fallback: allow Delete / Ctrl+Shift+Delete even when focus
+        # is outside BatchFileList.list_view (e.g. BatchOperationsPanel/header).
+        if (
+            self.current_view == "batch"
+            and self.content_stack.get_visible_child_name() == "main"
+            and self.batch_file_list.file_count > 0
+            and keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete)
+        ):
+            mods = int(state) & int(Gtk.accelerator_get_default_mod_mask())
+            if mods == int(Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
+                self.batch_file_list._request_clear_all()
+                return True
+            if mods == 0:
+                self.batch_file_list.remove_selected()
+                return True
+
         action_name = _window_key_lookup(self._window_keys, keyval, state)
         if action_name is None:
             return False
@@ -1211,6 +1468,16 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             return False
         action.activate(None)
         return True
+
+    def _on_visible_dialog_changed(self, _window, _pspec):
+        """Disable/restore window actions while an Adw.Dialog is open.
+
+        Adw.Dialog lives inside AdwDialogHost under the ApplicationWindow, so
+        capture-phase application accelerators (like Ctrl+Z) would otherwise
+        activate main-window actions behind the modal dialog.
+        """
+        self._update_document_actions()
+        self._update_undo_redo_buttons()
 
     def _update_title(self):
         """Update window title based on current file."""
@@ -1273,10 +1540,12 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.batch_undo_button.set_sensitive(self.batch_command_manager.can_undo())
         self.batch_redo_button.set_sensitive(self.batch_command_manager.can_redo())
         in_compat = self.content_stack.get_visible_child_name() == "compatibility"
-        if self.current_view == "batch" and not in_compat:
+        has_dialog = self.get_visible_dialog() is not None
+        blocked = in_compat or has_dialog
+        if self.current_view == "batch" and not blocked:
             can_undo = self.batch_command_manager.can_undo()
             can_redo = self.batch_command_manager.can_redo()
-        elif self.current_view == "editor" and not in_compat:
+        elif self.current_view == "editor" and not blocked:
             can_undo = self.command_manager.can_undo()
             can_redo = self.command_manager.can_redo()
         else:
@@ -1314,8 +1583,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Enable/disable ASS-only actions based on current document format."""
         fmt = self.document.format if self.document else None
         is_ass = fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA)
-        in_compat = self.content_stack.get_visible_child_name() == "compatibility"
-        in_editor = self.current_view == "editor" and not in_compat
+        blocked = (
+            self.content_stack.get_visible_child_name() == "compatibility"
+            or self.get_visible_dialog() is not None
+        )
+        in_editor = self.current_view == "editor" and not blocked
         self.styles_button.set_visible(is_ass)
 
         for name in ("ass-info", "ass-styles", "bulk-apply-style", "batch-style-props"):
@@ -1326,12 +1598,19 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
     def _update_document_actions(self):
         """Enable/disable view- and document-dependent actions."""
         in_compat = self.content_stack.get_visible_child_name() == "compatibility"
-        in_editor = self.current_view == "editor" and not in_compat
-        in_batch = self.current_view == "batch" and not in_compat
+        has_dialog = self.get_visible_dialog() is not None
+        blocked = in_compat or has_dialog
+        in_editor = self.current_view == "editor" and not blocked
+        in_batch = self.current_view == "batch" and not blocked
         has_doc = self.document is not None
         editor_doc = in_editor and has_doc
         entry_count = len(self.document.entries) if has_doc else 0
         player_ready = bool(getattr(self, "video_player", None))
+
+        for name in ("home", "batch", "preferences", "show-help-overlay", "about"):
+            action = self._actions.get(name)
+            if action is not None:
+                action.set_enabled(not has_dialog)
 
         for name in ("convert-to-srt", "convert-to-ass", "convert-to-vtt",
                      "add-entry", "find", "quality-check", "export-encoding"):
@@ -1415,21 +1694,24 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         open_action = self._actions.get("open")
         if open_action is not None:
-            open_action.set_enabled(not in_compat)
+            open_action.set_enabled(not blocked)
 
         for name in ("new", "new-srt", "new-ass", "new-ssa", "new-vtt"):
             action = self._actions.get(name)
             if action is not None:
-                action.set_enabled(not in_compat)
+                action.set_enabled(not blocked)
 
         self._update_format_actions()
         self._update_selection_actions()
 
     def _update_selection_actions(self):
         """Enable entry actions that operate on a selected subtitle."""
-        in_compat = self.content_stack.get_visible_child_name() == "compatibility"
-        in_editor = self.current_view == "editor" and not in_compat
-        in_batch = self.current_view == "batch" and not in_compat
+        blocked = (
+            self.content_stack.get_visible_child_name() == "compatibility"
+            or self.get_visible_dialog() is not None
+        )
+        in_editor = self.current_view == "editor" and not blocked
+        in_batch = self.current_view == "batch" and not blocked
         has_doc = self.document is not None
         editor_doc = in_editor and has_doc
         positions = (
@@ -1704,7 +1986,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                     kind = entry.get("kind", "subtitle")
                     if not path:
                         continue
-                    label = os.path.basename(path).replace("_", "__")
+                    label = _format_recent_menu_label(path).replace("_", "__")
                     item = Gio.MenuItem.new(label, None)
                     item.set_action_and_target_value(
                         "win.open-recent",
@@ -3100,12 +3382,10 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         # Resolution prefill when all checked/loaded ASS/SSA docs agree
         width, height = common_resolution(ass_docs)
-        if width is not None and height is not None:
-            self.batch_operations.res_width_row.set_value(width)
-            self.batch_operations.res_height_row.set_value(height)
-        else:
-            self.batch_operations.res_width_row.set_value(1920)
-            self.batch_operations.res_height_row.set_value(1080)
+        target_w, target_h = (
+            (width, height) if width is not None and height is not None else (1920, 1080)
+        )
+        self.batch_operations.set_resolution_defaults(target_w, target_h)
 
     def _on_batch_ops_changed(self, widget):
         """Handle batch operations changes."""
@@ -3282,12 +3562,14 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if not selected:
             return
 
+        self.batch_operations.flush_pending_edits()
+
         if not self.batch_operations.has_any_operation():
             self._show_toast(_("No operations configured"))
             return
 
         offset = (
-            int(self.batch_operations.offset_row.get_value())
+            self.batch_operations.get_time_shift_ms()
             if self.batch_operations.has_time_shift() else 0
         )
         clamped_warnings = []
@@ -3321,7 +3603,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         current_ids = {id(item) for item in self.batch_file_list.get_all_files()}
         items = [item for item in selected_files if id(item) in current_ids]
         operations = self.batch_operations
-        offset = int(operations.offset_row.get_value()) if operations.has_time_shift() else None
+        operations.flush_pending_edits()
+        offset = operations.get_time_shift_ms() if operations.has_time_shift() else None
         resolution = ((int(operations.res_width_row.get_value()),
                        int(operations.res_height_row.get_value()))
                       if operations.has_resolution_change() else None)
@@ -4516,7 +4799,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self.video_player.frame_step(back=True)
 
     def _on_seek_to_selection(self, action, param):
-        """Play from the selected subtitle's start (Ctrl+J)."""
+        """Jump to the selected subtitle's start (Ctrl+J)."""
         if not self.current_video_file:
             return
         position = self.subtitle_list.get_selected_position()

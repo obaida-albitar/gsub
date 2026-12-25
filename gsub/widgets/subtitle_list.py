@@ -681,7 +681,9 @@ class SubtitleListView(Gtk.Box):
 
         edit_section = Gio.Menu()
         edit_section.append("Duplicate", "win.duplicate-entry")
-        edit_section.append("Remove", "win.remove-entry")
+        remove_item = Gio.MenuItem.new("Remove", "win.remove-entry")
+        remove_item.set_attribute_value("accel", GLib.Variant.new_string("Delete"))
+        edit_section.append_item(remove_item)
         edit_section.append("Split at Cursor", "win.split-entry")
         edit_section.append("Merge Selected Subtitles", "win.merge-entries")
         edit_section.append("Rebalance Text", "win.rebalance-text")

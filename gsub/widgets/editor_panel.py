@@ -1227,7 +1227,8 @@ class EditorPanel(Gtk.Box):
         add_button = Gtk.MenuButton(
             icon_name='list-add-symbolic',
             valign=Gtk.Align.CENTER,
-            tooltip_text=_('Add tag'))
+            tooltip_text=_('Add tag'),
+            focus_on_click=False)
         add_button.add_css_class('flat')
         header.pack_start(add_button)
 
@@ -1347,7 +1348,8 @@ class EditorPanel(Gtk.Box):
         add_button = Gtk.MenuButton(
             icon_name='list-add-symbolic',
             valign=Gtk.Align.CENTER,
-            tooltip_text=_('Add tag'))
+            tooltip_text=_('Add tag'),
+            focus_on_click=False)
         add_button.add_css_class('flat')
         header.add_suffix(add_button)
         self.formatting_expander.add_row(header)

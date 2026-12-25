@@ -549,6 +549,7 @@ class BatchStylePropsDialog(Adw.Dialog):
 
     @Gtk.Template.Callback()
     def on_apply(self, _button):
+        self.style_props.flush_pending_edits()
         target_styles = self.style_props.get_target_styles()
         props = self.style_props.get_checked_props()
         if not target_styles or not props:
@@ -1415,6 +1416,45 @@ class TrackSelectionDialog(Adw.Dialog):
         self.close()
 
 
+def _hide_empty_shortcut_labels(root: Gtk.Widget) -> int:
+    """Hide Adw.ShortcutLabel placeholders for gesture-only rows (empty accel).
+
+    AdwShortcutsSection only accepts AdwShortcutsItem children, and an item
+    with no accelerator renders a dimmed "No Shortcut" placeholder via its
+    internal AdwShortcutLabel. Hiding empty ShortcutLabels lets gesture-only
+    rows present their title and readable subtitle cleanly without raw X11
+    keysyms or "No Shortcut" badges.
+    """
+    hidden = 0
+
+    def walk(widget):
+        nonlocal hidden
+        if isinstance(widget, Adw.ShortcutLabel) and not widget.get_accelerator():
+            widget.set_disabled_text("")
+            widget.set_visible(False)
+            hidden += 1
+        child = widget.get_first_child()
+        while child is not None:
+            walk(child)
+            child = child.get_next_sibling()
+
+    walk(root)
+    return hidden
+
+
+def _find_search_entry(root: Gtk.Widget) -> Gtk.SearchEntry | None:
+    """Return the first Gtk.SearchEntry descendant under *root*, or None."""
+    if isinstance(root, Gtk.SearchEntry):
+        return root
+    child = root.get_first_child()
+    while child is not None:
+        found = _find_search_entry(child)
+        if found is not None:
+            return found
+        child = child.get_next_sibling()
+    return None
+
+
 # The shortcut list itself lives in gsub.shortcuts (the single
 # source of truth shared with the accel registration in the main window).
 # Accelerators use GTK accelerator syntax (see gtk_accelerator_parse), which
@@ -1440,12 +1480,9 @@ def build_shortcuts_dialog() -> Adw.ShortcutsDialog:
         section = Adw.ShortcutsSection(title=_(section_title))
         for shortcut in shortcuts:
             # AdwShortcutsItem renders multiple accels separated by spaces
-            # (alternatives). Mouse gestures carry the pointer interaction
-            # in a subtitle row instead: AdwShortcutsSection only accepts
-            # AdwShortcutsItem children (no custom rows), and an empty
-            # accelerator would render a disabled "No Shortcut" placeholder,
-            # so gesture entries keep their parseable wheel/button accel as
-            # the keycap and describe the gesture in the subtitle.
+            # (alternatives). Gesture-only rows omit ``accelerator`` and carry
+            # their human-readable gesture in ``subtitle``; their empty
+            # AdwShortcutLabel placeholder is hidden once mapped.
             kwargs = {"title": _(shortcut.title)}
             if shortcut.accels:
                 kwargs["accelerator"] = " ".join(shortcut.accels)
@@ -1454,4 +1491,20 @@ def build_shortcuts_dialog() -> Adw.ShortcutsDialog:
             section.add(Adw.ShortcutsItem(**kwargs))
         dialog.add(section)
 
+    search_wired = [False]
+
+    def on_map_after(dlg):
+        _hide_empty_shortcut_labels(dlg)
+        if not search_wired[0]:
+            search_entry = _find_search_entry(dlg)
+            if search_entry is not None:
+                search_wired[0] = True
+                search_entry.connect(
+                    "search-changed",
+                    lambda _entry: GLib.idle_add(
+                        lambda: (_hide_empty_shortcut_labels(dlg), False)[1]
+                    ),
+                )
+
+    dialog.connect_after("map", on_map_after)
     return dialog

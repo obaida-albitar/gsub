@@ -11,22 +11,31 @@ tags.
 
 ## Screenshots
 
-**The home screen**:
+**Home screen** — quick **Start Editing** and **Batch Operations** cards with
+your **Recent Files** history:
 ![Home screen](screenshots/1.png)
 
-**The timeline** — precise seeking with an optional audio waveform (off by
-default); subtitle regions are drawn on the timeline and can be dragged to
-retime a line or stretched by their handles to change its duration:
-![Waveform timeline](screenshots/4.png)
+**Editor with live video preview & waveform timeline** — subtitle list on the
+left, your subtitles rendered over the video by libmpv, a zoomable timeline
+with an optional audio waveform and draggable subtitle regions, and the editing
+panel below:
+![Editor with live video preview and waveform timeline](screenshots/2.png)
 
-**Visual override-tag editing** — the list shows clean, readable text while
-override `{…}` tag blocks are exposed in the Formatting expander as proper
-controls (font, size, alignment, alpha, colours, position, move, fade, …):
-![Visual tag editing](screenshots/3.png)
+**Visual ASS override-tag editing** — the list and editor show clean, readable
+text while override `{…}` tag blocks are exposed in the **Formatting** expander
+as structured controls (3×3 alignment grid, position, font, size, alpha,
+colours, move, fade, …) alongside live readability stats:
+![Visual ASS override-tag editing](screenshots/3.png)
 
-**The editor with live video preview** — subtitle list on the left, your
-subtitles rendered over the video by libmpv, and the editing panel below:
-![Editing with video preview](screenshots/2.png)
+**Subtitle Quality Check & proofreading** — persistent proofreading panel
+beside the editor with issue-type filters, live readability warnings, and
+previewable undoable quick-fixes:
+![Subtitle Quality Check with live fix preview](screenshots/4.png)
+
+**Batch operations** — apply time shifts, format conversion, Find & Replace,
+resolution updates, style assignment, and style property edits across multiple
+files with modified-file badges and multi-file undo/redo:
+![Batch operations across multiple subtitle files](screenshots/5.png)
 
 ## Features
 
@@ -192,7 +201,7 @@ Download the latest `gsub-v*.x86_64.flatpak` bundle from the
 it with:
 
 ```bash
-flatpak install --user gsub-v0.9.x86_64.flatpak
+flatpak install --user gsub-v1.0.x86_64.flatpak
 ```
 
 Launch **Gsub** from the app grid, or run `flatpak run io.github.obaidaalbitar.gsub`.

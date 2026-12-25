@@ -14,7 +14,9 @@ Hosts read the selection with :meth:`get_target_styles` and
 ``changed`` signal to update their apply-button sensitivity.
 """
 
+from contextlib import contextmanager
 import copy
+import math
 
 import gi
 gi.require_version('Gtk', '4.0')
@@ -398,7 +400,7 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
         self._styles_by_name: dict[str, ASSStyle] = {}
         self._style_rows: list[Adw.ActionRow] = []
         self._style_checks: dict[str, Gtk.CheckButton] = {}
-        self._loading = False
+        self._loading_depth = 0
         self._single_style_getter = None
 
         self._installed_fonts = sorted(
@@ -445,25 +447,104 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
             check.connect('toggled', self._on_target_changed)
         self.select_buttons_box.set_visible(False)
 
+    # --- Loading guard ------------------------------------------------------
+
+    @contextmanager
+    def _loading_guard(self):
+        self._loading_depth += 1
+        try:
+            yield
+        finally:
+            self._loading_depth = max(0, self._loading_depth - 1)
+
+    @property
+    def _loading(self) -> bool:
+        return self._loading_depth > 0
+
+    @_loading.setter
+    def _loading(self, value: bool) -> None:
+        if value:
+            self._loading_depth += 1
+        else:
+            self._loading_depth = max(0, self._loading_depth - 1)
+
     # --- Wiring -------------------------------------------------------------
 
+    @staticmethod
+    def _parse_spin_text(row: Adw.SpinRow) -> float | None:
+        """Parse a SpinRow's editable text as a finite float, or None."""
+        text = (row.get_text() or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) else None
+
     def _connect_signals(self):
-        self.font_row.connect('notify::selected', self._on_anything_changed)
+        self.font_row.connect(
+            'notify::selected',
+            lambda *_a: self._on_prop_value_changed(self.font_check),
+        )
         self.font_check.connect('toggled', self._on_anything_changed)
-        self.alignment_grid.connect('value-changed', self._on_anything_changed)
+        self.alignment_grid.connect(
+            'value-changed',
+            lambda *_a: self._on_prop_value_changed(self.alignment_check),
+        )
         self.alignment_check.connect('toggled', self._on_anything_changed)
-        for _field, _row_attr, check_attr, _choices in self._CHOICE_SPECS:
-            self._choice_rows[_field].connect_changed(self._on_anything_changed)
-            getattr(self, check_attr).connect('toggled', self._on_anything_changed)
+        for field, _row_attr, check_attr, _choices in self._CHOICE_SPECS:
+            check = getattr(self, check_attr)
+            self._choice_rows[field].connect_changed(
+                lambda *_a, c=check: self._on_prop_value_changed(c)
+            )
+            check.connect('toggled', self._on_anything_changed)
         for _field, row_attr, check_attr, _cast in self._SPIN_SPECS:
-            getattr(self, row_attr).connect('notify::value', self._on_anything_changed)
-            getattr(self, check_attr).connect('toggled', self._on_anything_changed)
+            row = getattr(self, row_attr)
+            check = getattr(self, check_attr)
+            row.connect('notify::value', lambda *_a, c=check: self._on_prop_value_changed(c))
+            row.connect('changed', lambda r, c=check: self._on_spin_text_changed(r, c))
+            check.connect('toggled', self._on_anything_changed)
         for _field, row_attr, check_attr in self._SWITCH_SPECS:
-            getattr(self, row_attr).connect('notify::active', self._on_anything_changed)
-            getattr(self, check_attr).connect('toggled', self._on_anything_changed)
+            check = getattr(self, check_attr)
+            getattr(self, row_attr).connect(
+                'notify::active',
+                lambda *_a, c=check: self._on_prop_value_changed(c),
+            )
+            check.connect('toggled', self._on_anything_changed)
         for _field, btn_attr, check_attr in self._COLOR_SPECS:
-            getattr(self, btn_attr).connect('notify::rgba', self._on_anything_changed)
-            getattr(self, check_attr).connect('toggled', self._on_anything_changed)
+            check = getattr(self, check_attr)
+            getattr(self, btn_attr).connect(
+                'notify::rgba',
+                lambda *_a, c=check: self._on_prop_value_changed(c),
+            )
+            check.connect('toggled', self._on_anything_changed)
+
+    def _on_prop_value_changed(self, check: Gtk.CheckButton, *_args):
+        if self._loading:
+            return
+        if not check.get_active():
+            check.set_active(True)  # triggers check's 'toggled' -> _on_anything_changed
+            return
+        self._on_anything_changed()
+
+    def _on_spin_text_changed(self, row: Adw.SpinRow, check: Gtk.CheckButton):
+        if self._loading:
+            return
+        parsed = self._parse_spin_text(row)
+        if parsed is None:
+            return
+        if abs(parsed - float(row.get_value())) > 1e-9:
+            if not check.get_active():
+                check.set_active(True)
+
+    def _on_style_check_toggled(self, check: Gtk.CheckButton):
+        if self._loading:
+            return
+        if check.get_active() and not self.target_choose_check.get_active():
+            self.target_choose_check.set_active(True)
+            return
+        self._on_anything_changed()
 
     def _on_anything_changed(self, *args):
         if self._loading:
@@ -471,18 +552,28 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
         self._update_preview()
         self.emit('changed')
 
+    def flush_pending_edits(self) -> None:
+        """Commit any valid typed text in SpinRows without toggling checkboxes."""
+        with self._loading_guard():
+            for _field, row_attr, _check_attr, _cast in self._SPIN_SPECS:
+                row = getattr(self, row_attr)
+                if self._parse_spin_text(row) is not None:
+                    row.update()
+
     # --- Target styles ---------------------------------------------------------
 
     @Gtk.Template.Callback()
     def on_select_all(self, _button):
-        for check in self._style_checks.values():
-            check.set_active(True)
+        with self._loading_guard():
+            for check in self._style_checks.values():
+                check.set_active(True)
         self._on_anything_changed()
 
     @Gtk.Template.Callback()
     def on_select_none(self, _button):
-        for check in self._style_checks.values():
-            check.set_active(False)
+        with self._loading_guard():
+            for check in self._style_checks.values():
+                check.set_active(False)
         self._on_anything_changed()
 
     def _on_target_changed(self, check):
@@ -560,47 +651,49 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
         """
         previous_checked = set(self._checked_choose_styles())
 
-        for row in self._style_rows:
-            self.target_choose_expander.remove(row)
-        self._style_rows = []
-        self._style_checks = {}
+        with self._loading_guard():
+            for row in self._style_rows:
+                self.target_choose_expander.remove(row)
+            self._style_rows = []
+            self._style_checks = {}
 
-        self._styles_by_name = {
-            s.name: copy.deepcopy(s) for s in (styles or []) if getattr(s, 'name', None)
-        }
+            self._styles_by_name = {
+                s.name: copy.deepcopy(s) for s in (styles or []) if getattr(s, 'name', None)
+            }
 
-        for name in self._styles_by_name:
-            row = Adw.ActionRow()
-            row.set_use_markup(False)
-            row.set_title(name)
-            check = Gtk.CheckButton()
-            check.set_valign(Gtk.Align.CENTER)
-            check.set_active(name in previous_checked)
-            check.connect('toggled', self._on_anything_changed)
-            row.add_prefix(check)
-            row.set_activatable_widget(check)
-            self.target_choose_expander.add_row(row)
-            self._style_rows.append(row)
-            self._style_checks[name] = check
+            for name in self._styles_by_name:
+                row = Adw.ActionRow()
+                row.set_use_markup(False)
+                row.set_title(name)
+                check = Gtk.CheckButton()
+                check.set_valign(Gtk.Align.CENTER)
+                check.set_active(name in previous_checked)
+                check.connect('toggled', self._on_style_check_toggled)
+                row.add_prefix(check)
+                row.set_activatable_widget(check)
+                self.target_choose_expander.add_row(row)
+                self._style_rows.append(row)
+                self._style_checks[name] = check
 
-        self.no_styles_row.set_visible(not self._styles_by_name)
+            self.no_styles_row.set_visible(not self._styles_by_name)
 
-        # A "one" target is impossible without a source; fall back to "all".
-        if self._mode() == 'one' and self._single_style_getter is None:
-            self._set_mode('all')
+            # A "one" target is impossible without a source; fall back to "all".
+            if self._mode() == 'one' and self._single_style_getter is None:
+                self.target_all_check.set_active(True)
+                self.select_buttons_box.set_visible(False)
 
-        # Keep style fonts in the dropdown even when not installed so the
-        # preview can use them and re-selecting never loses the real value.
-        self._font_families = merge_font_families(
-            self._installed_fonts,
-            (s.fontname for s in self._styles_by_name.values()),
-        )
-        self._font_model = Gtk.StringList.new(self._font_families)
-        self.font_row.set_model(self._font_model)
+            # Keep style fonts in the dropdown even when not installed so the
+            # preview can use them and re-selecting never loses the real value.
+            self._font_families = merge_font_families(
+                self._installed_fonts,
+                (s.fontname for s in self._styles_by_name.values()),
+            )
+            self._font_model = Gtk.StringList.new(self._font_families)
+            self.font_row.set_model(self._font_model)
 
-        base = self._base_style()
-        if base is not None:
-            self._load_values_from_style(base)
+            base = self._base_style()
+            if base is not None:
+                self._load_values_from_style(base)
 
         self._on_anything_changed()
 
@@ -646,8 +739,7 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
 
     def reset(self):
         """Clear every tick, collapse sections, restore the default target."""
-        self._loading = True
-        try:
+        with self._loading_guard():
             for check in self._style_checks.values():
                 check.set_active(False)
             self.font_check.set_active(False)
@@ -662,8 +754,6 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
             base = self._base_style()
             if base is not None:
                 self._load_values_from_style(base)
-        finally:
-            self._loading = False
         self._on_anything_changed()
 
     # --- Internals ------------------------------------------------------------
@@ -679,14 +769,12 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
 
     def _load_values_from_style(self, style: ASSStyle):
         """Set every row's value from ``style`` without ticking anything."""
-        self._loading = True
-        try:
+        with self._loading_guard():
             try:
                 font_idx = self._font_families.index(style.fontname)
             except ValueError:
                 font_idx = 0
             self.font_row.set_selected(font_idx)
-            self.fontsize_row.set_value(int(style.fontsize))
             self.alignment_grid.set_value(int(style.alignment))
             for field, _row_attr, _check_attr, _choices in self._CHOICE_SPECS:
                 self._choice_rows[field].set_value(int(getattr(style, field)))
@@ -699,8 +787,6 @@ class GsubStylePropsEditor(Adw.PreferencesGroup):
                 if rgba is None:
                     rgba = Gdk.RGBA(0, 0, 0, 1)
                 getattr(self, btn_attr).set_rgba(rgba)
-        finally:
-            self._loading = False
 
     def _update_preview(self):
         """Preview = first ticked style with the ticked properties applied."""

@@ -1900,8 +1900,20 @@ class VideoPlayerWidget(Gtk.Box):
     # ------------------------------------------------------------------ #
     # Controls
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _disable_menu_button_focus_on_click(button):
+        """Prevent mouse clicks from trapping focus on a MenuButton toggle."""
+        if button is None:
+            return
+        button.set_focus_on_click(False)
+        child = button.get_first_child()
+        if child is not None:
+            child.set_focus_on_click(False)
+
     def _wire_controls(self):
         self._wire_cue_controls()
+        for menu_btn in (self.time_button, self.cue_controls_button, self.options_button):
+            self._disable_menu_button_focus_on_click(menu_btn)
         from gsub.widgets.timestamp_popover import TimestampPopover
 
         self.timestamp_popover = TimestampPopover(
@@ -2819,19 +2831,41 @@ class VideoPlayerWidget(Gtk.Box):
         key_controller.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_controller)
 
-    def _on_key_pressed(self, controller, keyval, keycode, state):
-        if keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
-            current = self.subtitle_scale_slider.get_value()
-            self.subtitle_scale_slider.set_value(min(current + 0.05, 1.5))
+    def handle_subtitle_scale_key(self, keyval, state) -> bool:
+        """Adjust subtitle scale on +, =, -, 0 (and keypad equivalents).
+
+        Validates accelerator modifiers so Ctrl+0 / Alt+- / Super+0 etc.
+        never trigger subtitle scaling. SHIFT_MASK is allowed for the main
+        keyboard keys (KEY_plus, KEY_equal, KEY_minus, KEY_0) because GDK
+        already shift-translates keysyms (e.g. AZERTY Shift+à -> KEY_0,
+        QWERTZ Shift+0 -> KEY_equal, while US Shift+0 is KEY_parenright).
+        """
+        slider = getattr(self, "subtitle_scale_slider", None)
+        if slider is None:
+            return False
+        mods = int(state) & int(Gtk.accelerator_get_default_mod_mask())
+        shift = int(Gdk.ModifierType.SHIFT_MASK)
+        if (keyval in (Gdk.KEY_plus, Gdk.KEY_equal) and mods in (0, shift)) or (
+            keyval == Gdk.KEY_KP_Add and mods == 0
+        ):
+            current = slider.get_value()
+            slider.set_value(min(current + 0.05, 1.5))
             return True
-        elif keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
-            current = self.subtitle_scale_slider.get_value()
-            self.subtitle_scale_slider.set_value(max(current - 0.05, 0.5))
+        if (keyval == Gdk.KEY_minus and mods in (0, shift)) or (
+            keyval == Gdk.KEY_KP_Subtract and mods == 0
+        ):
+            current = slider.get_value()
+            slider.set_value(max(current - 0.05, 0.5))
             return True
-        elif keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
-            self.subtitle_scale_slider.set_value(1.0)
+        if (keyval == Gdk.KEY_0 and mods in (0, shift)) or (
+            keyval == Gdk.KEY_KP_0 and mods == 0
+        ):
+            slider.set_value(1.0)
             return True
         return False
+
+    def _on_key_pressed(self, controller, keyval, keycode, state):
+        return self.handle_subtitle_scale_key(keyval, state)
 
     @staticmethod
     def _load_subtitle_scale_preference():

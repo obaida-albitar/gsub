@@ -306,6 +306,10 @@ class TagEditorRows(GObject.Object):
 
     def setup_add_button(self, button: Gtk.MenuButton):
         """Turn ``button`` into the add-tag menu opener."""
+        button.set_focus_on_click(False)
+        child = button.get_first_child()
+        if child is not None:
+            child.set_focus_on_click(False)
         actions = Gio.SimpleActionGroup()
         menu = Gio.Menu()
         for name, label, raw in ADDABLE_TAGS:

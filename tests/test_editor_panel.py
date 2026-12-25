@@ -542,6 +542,19 @@ class TestV9EditorPanelFeatures:
         panel.clear()
         assert panel._inline_click_offset is None
 
+    def test_add_tag_menu_buttons_disable_focus_on_click_and_stay_focusable(self):
+        panel = _panel(SubtitleFormat.ASS, ["Default"])
+        panel.set_entry(_entry(text="line1\n{\\b1}line2"), 0)
+
+        buttons = [panel.add_tag_button] + [group.add_button for group in panel._tag_groups]
+        assert len(buttons) == 2
+        for btn in buttons:
+            assert btn.get_focus_on_click() is False
+            child = btn.get_first_child()
+            assert child is not None
+            assert child.get_focus_on_click() is False
+            assert child.get_focusable() is True
+
 
 @pytest.mark.unit
 class TestClosingTagsBody:

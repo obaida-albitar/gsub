@@ -548,3 +548,160 @@ def test_preview_label_vexpand_aligns_vertically():
     finally:
         win.destroy()
         pump_ms(50)
+
+
+# --- Auto-select property on value change -----------------------------------
+
+def test_set_styles_does_not_auto_tick_any_property_including_font():
+    editor = _make_editor(styles=[
+        ASSStyle(name="Default", fontname="Sans", fontsize=20),
+    ])
+    assert editor.font_check.get_active() is False
+    assert editor.get_checked_props() == {}
+    assert editor.has_changes() is False
+
+    # Re-calling set_styles with a different/uninstalled font replaces font_row's
+    # model and selection; must stay inside the loading guard and tick nothing.
+    editor.set_styles([
+        ASSStyle(name="Custom", fontname="NonExistentBatchFont", fontsize=34, bold=True),
+    ])
+    assert editor.font_check.get_active() is False
+    assert editor.get_checked_props() == {}
+    assert editor.has_changes() is False
+
+
+def test_changing_all_22_properties_auto_selects_their_checkboxes():
+    from gsub.widgets.style_props_editor import PROP_LABELS
+
+    editor = _make_editor(styles=[
+        ASSStyle(
+            name="Default",
+            fontname="Sans",
+            fontsize=20,
+            bold=False,
+            italic=False,
+            underline=False,
+            strikeout=False,
+            spacing=0.0,
+            angle=0.0,
+            primary_color="&H00FFFFFF",
+            secondary_color="&H000000FF",
+            outline_color="&H00000000",
+            back_color="&H00000000",
+            alignment=2,
+            border_style=1,
+            outline=2.0,
+            shadow=0.0,
+            scale_x=100.0,
+            scale_y=100.0,
+            margin_l=10,
+            margin_r=10,
+            margin_v=10,
+            encoding=1,
+        ),
+    ])
+    assert editor.get_checked_props() == {}
+
+    # 1. Font ComboRow
+    cur_font = int(editor.font_row.get_selected())
+    new_font = 1 if cur_font == 0 and editor._font_model.get_n_items() > 1 else 0
+    if new_font != cur_font:
+        editor.font_row.set_selected(new_font)
+        assert editor.font_check.get_active() is True
+    else:
+        editor.font_check.set_active(True)
+
+    # 2-11. All 10 SpinRows
+    for _field, row_attr, check_attr, _cast in editor._SPIN_SPECS:
+        row = getattr(editor, row_attr)
+        check = getattr(editor, check_attr)
+        assert check.get_active() is False
+        row.set_value(row.get_value() + 1)
+        assert check.get_active() is True, f"{row_attr} did not auto-check {check_attr}"
+
+    # 12-15. All 4 SwitchRows
+    for _field, row_attr, check_attr in editor._SWITCH_SPECS:
+        row = getattr(editor, row_attr)
+        check = getattr(editor, check_attr)
+        assert check.get_active() is False
+        row.set_active(not row.get_active())
+        assert check.get_active() is True, f"{row_attr} did not auto-check {check_attr}"
+
+    # 16-19. All 4 ColorDialogButtons
+    for idx, (_field, btn_attr, check_attr) in enumerate(editor._COLOR_SPECS):
+        btn = getattr(editor, btn_attr)
+        check = getattr(editor, check_attr)
+        assert check.get_active() is False
+        rgba = Gdk.RGBA(0.2 + 0.1 * idx, 0.5, 0.7, 1.0)
+        btn.set_rgba(rgba)
+        assert check.get_active() is True, f"{btn_attr} did not auto-check {check_attr}"
+
+    # 20. AlignmentGrid
+    assert editor.alignment_check.get_active() is False
+    editor.alignment_grid.set_value(8)
+    assert editor.alignment_check.get_active() is True
+
+    # 21-22. ChoiceRows (border_style, encoding)
+    assert editor.border_style_check.get_active() is False
+    editor._choice_rows["border_style"].set_value(3)
+    assert editor.border_style_check.get_active() is True
+
+    assert editor.encoding_check.get_active() is False
+    editor._choice_rows["encoding"].set_value(178)
+    assert editor.encoding_check.get_active() is True
+
+    checked = editor.get_checked_props()
+    assert len(checked) == 22
+    assert set(checked.keys()) == set(PROP_LABELS.keys())
+
+
+def test_manual_uncheck_stays_unchecked_after_auto_select():
+    editor = _make_editor()
+    editor.fontsize_row.set_value(36)
+    assert editor.fontsize_check.get_active() is True
+    assert editor.get_checked_props()["fontsize"] == 36
+
+    editor.fontsize_check.set_active(False)
+    assert editor.fontsize_check.get_active() is False
+    assert "fontsize" not in editor.get_checked_props()
+
+
+def test_spin_typing_auto_selects_and_flush_pending_edits_commits():
+    editor = _make_editor()
+    assert editor.fontsize_check.get_active() is False
+
+    # Typing into SpinRow auto-checks without clobbering typed text.
+    editor.fontsize_row.set_text("44")
+    assert editor.fontsize_check.get_active() is True
+    assert editor.fontsize_row.get_text() == "44"
+
+    # flush_pending_edits commits typed text so get_checked_props returns 44.
+    editor.flush_pending_edits()
+    assert int(editor.fontsize_row.get_value()) == 44
+    assert editor.get_checked_props()["fontsize"] == 44
+
+    # Empty or incomplete text must not auto-tick an unchecked SpinRow.
+    editor.spacing_row.set_text("")
+    editor.spacing_row.set_text("-")
+    assert editor.spacing_check.get_active() is False
+
+    # Explicitly unchecking after typing must not be resurrected by flush.
+    editor.margin_l_row.set_text("25")
+    assert editor.margin_l_check.get_active() is True
+    editor.margin_l_check.set_active(False)
+    editor.flush_pending_edits()
+    assert editor.margin_l_check.get_active() is False
+    assert "margin_l" not in editor.get_checked_props()
+
+
+def test_ticking_choose_style_auto_selects_choose_target_mode():
+    editor = _make_editor()
+    assert editor.target_all_check.get_active() is True
+
+    editor._style_checks["Title"].set_active(True)
+    assert editor.target_choose_check.get_active() is True
+    assert editor.get_target_styles() == ["Title"]
+
+    editor.reset()
+    assert editor.target_all_check.get_active() is True
+    assert editor.get_checked_props() == {}

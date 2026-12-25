@@ -5,6 +5,30 @@ All notable changes to Gsub are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0] - 2026-12-25
+
+### Added
+- **Batch property auto-selection**: changing any of the 22 style properties (Text, Colours, Layout) or the target style list in Batch Operations now ticks its checkbox automatically, including while typing into spin rows; unticking manually still works.
+- **Editable batch resolution**: Width/Height are always editable and enable **Change Resolution** automatically when edited.
+- **Live typing in batch Time Shift**: typing an offset immediately enables **Apply…**; pending typed values are committed before applying.
+- Shortcut hints in tooltips for skip back/forward (`Shift+Left`/`Shift+Right`), Add Files (`Ctrl+Shift+A`), and Remove file (`Delete`), plus a `Delete` hint on the subtitle list **Remove** menu item.
+
+### Changed
+- Redrew the Batch icon (`gsub-documents-symbolic`) in native GNOME/Adwaita symbolic style to match the other header icons.
+- Space, Left/Right, `,`/`.`, and subtitle size keys are handled in the capture phase when a video is loaded, so they work no matter which control has focus (text inputs, sliders, open menus, and dialogs are respected).
+- Menu buttons no longer grab focus on click, so pressing Space after using a menu no longer reopens it (Tab navigation is unchanged).
+- Accelerators canonicalized to `<Primary>`; `Ctrl+J` renamed to **Jump to Selected Subtitle** to match its behavior.
+- Shortcuts dialog shows timeline mouse gestures as readable text instead of raw keysyms or "No Shortcut" placeholders.
+- Refreshed README and AppStream screenshots (Home, Editor with video and waveform, visual tag editing, Quality Check, Batch Operations).
+
+### Fixed
+- Missing icon shown next to modified files in the batch file list after applying a change.
+- Editor main menu becoming very wide after opening files with long names (recent file labels are now middle-truncated, Unicode/CJK aware).
+- Left/Right seek keys swallowed by the subtitle list; subtitle size keys (`+`/`=`/`-`/`0`) unreachable after clicking the video or timeline, and wrongly triggered with `Ctrl`/`Alt`.
+- Window shortcuts (`Delete`, undo/redo, etc.) firing on the main window behind an open dialog.
+- `Alt+Delete` removing batch files; `Delete`/`Ctrl+Shift+Delete` now work anywhere in the Batch view and support the keypad.
+- Stale `Ctrl+N` hint in `examples/sample.srt`.
+
 ## [0.9] - 2026-12-06
 
 ### Added
