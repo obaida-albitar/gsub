@@ -4059,3 +4059,86 @@ Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,{\\blur(25)}English blur
         assert len([
             i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
         ]) == 2
+
+    def test_new_ass_and_ssa_documents_initialize_default_style_with_rtl_encoding(self, window):
+        for fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+            window._create_new_document(fmt)
+            _pump()
+            assert len(window.document.styles) == 1
+            style = window.document.get_style_by_name("Default")
+            assert style is not None
+            assert style.fontname == window._preferences.default_font
+            assert style.fontsize == window._preferences.default_fontsize
+            assert style.encoding == -1
+
+    def test_adding_inline_tag_on_rtl_word_auto_enables_encoding_minus_one_undoably(
+        self, window, tmp_path
+    ):
+        rtl_ass = """[Script Info]
+Title: RTL Auto Fix Test
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: AltArabic,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,178
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,سطر جديد
+Dialogue: 0,0:00:06.00,0:00:10.00,Default,,0,0,0,,Hello world
+"""
+        _open(window, tmp_path, "rtl_auto.ass", rtl_ass)
+        assert window.document.get_style_by_name("Default").encoding == 1
+        assert window.document.get_style_by_name("AltArabic").encoding == 178
+
+        # Editing an LTR cue with mid-line tags must NOT change Default.encoding.
+        window._on_text_changed(None, 1, r"Hello {\fscx200}world{\fscx100}")
+        assert window.document.get_style_by_name("Default").encoding == 1
+
+        # Adding a mid-line tag to the second Arabic word automatically sets Default.encoding = -1.
+        window.toasts.clear()
+        window._on_text_changed(None, 0, r"سطر {\fscx200}جديد{\fscx100}")
+        assert window.document.entries[0].text == r"سطر {\fscx200}جديد{\fscx100}"
+        assert window.document.get_style_by_name("Default").encoding == -1
+        assert window.document.get_style_by_name("AltArabic").encoding == 178
+        assert any("Encoding = -1" in t for t in window.toasts)
+        assert not any(
+            i.code == "text.rtl_inline_encoding" for i in window.compat_issues
+        )
+
+        # Further tag value edits don't emit duplicate toasts because encoding is already -1.
+        window.toasts.clear()
+        window._on_text_changed(None, 0, r"سطر {\fscx250}جديد{\fscx100}")
+        assert not any("Encoding = -1" in t for t in window.toasts)
+
+        # Undo undoes the second edit, then undoes both the first tag edit and encoding=-1 together.
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == r"سطر {\fscx200}جديد{\fscx100}"
+        assert window.document.get_style_by_name("Default").encoding == -1
+
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == "سطر جديد"
+        assert window.document.get_style_by_name("Default").encoding == 1
+
+        # Redo restores both the tag and encoding=-1.
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == r"سطر {\fscx200}جديد{\fscx100}"
+        assert window.document.get_style_by_name("Default").encoding == -1
+
+        # Switching that tagged RTL cue to AltArabic (encoding=178) also enables encoding=-1 undoably.
+        window._on_style_changed(None, 0, "AltArabic")
+        assert window.document.entries[0].style == "AltArabic"
+        assert window.document.get_style_by_name("AltArabic").encoding == -1
+
+        window._on_undo(None, None)
+        assert window.document.entries[0].style == "Default"
+        assert window.document.get_style_by_name("AltArabic").encoding == 178
+
+        # Multi-style change onto AltArabic also enables encoding=-1 undoably.
+        window._on_multi_style_changed(None, [0, 1], "AltArabic")
+        assert window.document.get_style_by_name("AltArabic").encoding == -1
+        window._on_undo(None, None)
+        assert window.document.get_style_by_name("AltArabic").encoding == 178

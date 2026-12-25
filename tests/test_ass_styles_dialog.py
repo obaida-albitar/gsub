@@ -165,6 +165,18 @@ def test_encoding_minus_one_loads_and_applies_without_clamping():
     assert doc.styles[0].encoding == 1
 
 
+def test_add_style_inherits_rtl_encoding_when_document_uses_minus_one():
+    dlg_rtl = _make_dialog_for_style(ASSStyle(name="Default", encoding=-1))
+    dlg_rtl.on_add_style(None)
+    assert len(dlg_rtl._styles) == 2
+    assert dlg_rtl._styles[1].encoding == -1
+
+    dlg_ltr = _make_dialog_for_style(ASSStyle(name="Default", encoding=1))
+    dlg_ltr.on_add_style(None)
+    assert len(dlg_ltr._styles) == 2
+    assert dlg_ltr._styles[1].encoding == 1
+
+
 def test_duplicate_style_inline_errors_and_high_limits():
     dlg = _make_dialog_for_style(ASSStyle(name="Default", fontsize=500, scale_x=1500.0))
     assert int(dlg.style_fontsize.get_value()) == 500

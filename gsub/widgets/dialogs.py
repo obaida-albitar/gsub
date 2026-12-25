@@ -1048,7 +1048,8 @@ class ASSStylesDialog(Adw.Dialog):
         while name in existing:
             n += 1
             name = f"Style{n}"
-        new_style = ASSStyle(name=name)
+        default_encoding = -1 if any(s.encoding == -1 for s in self._styles) else 1
+        new_style = ASSStyle(name=name, encoding=default_encoding)
         self._styles.append(new_style)
         self._style_model.splice(self._style_model.get_n_items(), 0, [new_style.name])
         self._set_selected_style_index(len(self._styles) - 1)

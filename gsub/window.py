@@ -31,7 +31,7 @@ from gsub.batch_logic import (
     count_clamped_entries,
 )
 from gsub.extractors import EXTENSION_FOR_FORMAT
-from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
+from gsub.models import ASSStyle, SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
 from gsub.parsers import SRTParser, ASSParser, VTTParser, parse_subtitle_document
 from gsub.parsers.encoding import decode_subtitle_text, detect_subtitle_encoding
 from gsub.commands import (
@@ -108,6 +108,7 @@ from gsub.parsers.ass_validator import (
     CompatIssue,
     CompatSeverity,
     clamp_blur,
+    find_styles_needing_rtl_encoding,
     strip_fsp,
     fix_color,
 )
@@ -2407,10 +2408,20 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if target_fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self.document.metadata["PlayResX"] = str(self._preferences.default_play_res_x)
             self.document.metadata["PlayResY"] = str(self._preferences.default_play_res_y)
-            for style in self.document.styles or []:
-                if style.name == "Default":
-                    style.fontname = self._preferences.default_font
-                    style.fontsize = self._preferences.default_fontsize
+            if not self.document.styles:
+                self.document.styles.append(
+                    ASSStyle(
+                        name="Default",
+                        fontname=self._preferences.default_font,
+                        fontsize=self._preferences.default_fontsize,
+                        encoding=-1,
+                    )
+                )
+            else:
+                for style in self.document.styles:
+                    if style.name == "Default":
+                        style.fontname = self._preferences.default_font
+                        style.fontsize = self._preferences.default_fontsize
         self.current_file = None
         self._raw_file_bytes = None
         self.command_manager.clear()
@@ -4012,6 +4023,74 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         GLib.idle_add(focus_text)
 
+    def _build_rtl_encoding_fix_command(
+        self,
+        entries: list[tuple[str, str | None]],
+    ) -> tuple[ReplaceASSHeaderCommand | None, list[str]]:
+        """Build a ReplaceASSHeaderCommand setting Encoding = -1 on any ASS/SSA
+        style whose RTL mid-line override tags would otherwise reverse word order
+        in libass/mpv.
+        """
+        if not self.document or self.document.format not in (
+            SubtitleFormat.ASS,
+            SubtitleFormat.SSA,
+        ):
+            return None, []
+
+        styles = self.document.styles or []
+        styles_to_fix: list[str] = []
+        seen: set[str] = set()
+        for text, style_name in entries:
+            for sname in find_styles_needing_rtl_encoding(
+                text, style_name, styles, include_punctuation=True
+            ):
+                if sname not in seen:
+                    seen.add(sname)
+                    styles_to_fix.append(sname)
+
+        if not styles_to_fix:
+            return None, []
+
+        if styles:
+            new_styles = [copy.deepcopy(s) for s in styles]
+            changed = False
+            for s in new_styles:
+                if s.name in seen and s.encoding != -1:
+                    s.encoding = -1
+                    changed = True
+            if not changed:
+                return None, []
+        else:
+            new_styles = [
+                ASSStyle(
+                    name=sname,
+                    fontname=self._preferences.default_font,
+                    fontsize=self._preferences.default_fontsize,
+                    encoding=-1,
+                )
+                for sname in styles_to_fix
+            ]
+
+        cmd = ReplaceASSHeaderCommand(
+            self.document,
+            metadata=self.document.metadata,
+            aegisub_project_garbage=getattr(
+                self.document, "aegisub_project_garbage", {}
+            ),
+            styles=new_styles,
+        )
+        return cmd, styles_to_fix
+
+    def _show_rtl_encoding_toast(self, style_names: list[str]) -> None:
+        if len(style_names) == 1:
+            self._show_toast(
+                _("Enabled RTL layout (Encoding = -1) for style “%s”") % style_names[0]
+            )
+        elif style_names:
+            self._show_toast(
+                _("Enabled RTL layout (Encoding = -1) for %d styles") % len(style_names)
+            )
+
     def _on_text_changed(self, widget, position, new_text):
         """Handle text change in editor panel with undo coalescing."""
         if not self.document or position < 0:
@@ -4019,11 +4098,28 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         from gsub.commands import EditTextCommand
 
-        cmd = EditTextCommand(self.document, position, new_text)
-        self.command_manager.execute_coalesced(
-            cmd,
-            merge_window_ms=self._preferences.text_undo_coalesce_ms,
-        )
+        text_cmd = EditTextCommand(self.document, position, new_text)
+        rtl_cmd = None
+        rtl_styles: list[str] = []
+        if 0 <= position < len(self.document.entries):
+            rtl_cmd, rtl_styles = self._build_rtl_encoding_fix_command(
+                [(new_text, self.document.entries[position].style)]
+            )
+
+        if rtl_cmd is not None:
+            _reset_coalesce(self.command_manager)
+            self.command_manager.execute(
+                CompositeCommand(
+                    [text_cmd, rtl_cmd],
+                    _("Edit text (enable RTL layout)"),
+                )
+            )
+            self._show_rtl_encoding_toast(rtl_styles)
+        else:
+            self.command_manager.execute_coalesced(
+                text_cmd,
+                merge_window_ms=self._preferences.text_undo_coalesce_ms,
+            )
 
         self.subtitle_list.refresh_entry(position)
         self._update_title()
@@ -4056,8 +4152,23 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         from gsub.commands import EditStyleCommand
 
         _reset_coalesce(self.command_manager)
-        cmd = EditStyleCommand(self.document, position, new_style)
-        self.command_manager.execute(cmd)
+        style_cmd = EditStyleCommand(self.document, position, new_style)
+        rtl_cmd = None
+        rtl_styles: list[str] = []
+        if 0 <= position < len(self.document.entries):
+            rtl_cmd, rtl_styles = self._build_rtl_encoding_fix_command(
+                [(self.document.entries[position].text, new_style)]
+            )
+        if rtl_cmd is not None:
+            self.command_manager.execute(
+                CompositeCommand(
+                    [style_cmd, rtl_cmd],
+                    _("Change style (enable RTL layout)"),
+                )
+            )
+            self._show_rtl_encoding_toast(rtl_styles)
+        else:
+            self.command_manager.execute(style_cmd)
 
         self.subtitle_list.refresh_entry(position)
         self._update_title()
@@ -4115,9 +4226,16 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         cmds = [EditStyleCommand(self.document, p, new_style) for p in valid_positions]
         if not cmds:
             return
+        rtl_cmd, rtl_styles = self._build_rtl_encoding_fix_command(
+            [(self.document.entries[p].text, new_style) for p in valid_positions]
+        )
+        if rtl_cmd is not None:
+            cmds.append(rtl_cmd)
         _reset_coalesce(self.command_manager)
         cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, _("Change style"))
         self.command_manager.execute(cmd)
+        if rtl_styles:
+            self._show_rtl_encoding_toast(rtl_styles)
         for p in valid_positions:
             self.subtitle_list.refresh_entry(p)
         self._update_title()
@@ -4479,18 +4597,30 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         elif kind == "encoding":
             style_name = fix.get("style") or ""
             target_encoding = fix.get("encoding", -1)
-            style = (self.document.get_style_by_name(style_name)
-                     if style_name else None)
-            if style is None:
+            if not style_name:
                 self._show_toast(_("Could not determine the style for this fix."))
                 return
-            if style.encoding == target_encoding:
-                self._show_toast(_("Nothing to fix"))
-                return
-            new_styles = [copy.deepcopy(s) for s in self.document.styles]
-            for s in new_styles:
-                if s.name == style_name:
-                    s.encoding = target_encoding
+            style = self.document.get_style_by_name(style_name)
+            if style is None:
+                if self.document.styles:
+                    self._show_toast(_("Could not determine the style for this fix."))
+                    return
+                new_styles = [
+                    ASSStyle(
+                        name=style_name,
+                        fontname=self._preferences.default_font,
+                        fontsize=self._preferences.default_fontsize,
+                        encoding=target_encoding,
+                    )
+                ]
+            else:
+                if style.encoding == target_encoding:
+                    self._show_toast(_("Nothing to fix"))
+                    return
+                new_styles = [copy.deepcopy(s) for s in self.document.styles]
+                for s in new_styles:
+                    if s.name == style_name:
+                        s.encoding = target_encoding
             cmds.append(ReplaceASSHeaderCommand(
                 self.document,
                 metadata=self.document.metadata,
@@ -4594,10 +4724,21 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 target_encoding = fix.get("encoding", -1)
                 if not style_name:
                     continue
-                for s in new_styles:
-                    if s.name == style_name and s.encoding != target_encoding:
-                        s.encoding = target_encoding
-                        styles_dirty = True
+                if not new_styles:
+                    new_styles.append(
+                        ASSStyle(
+                            name=style_name,
+                            fontname=self._preferences.default_font,
+                            fontsize=self._preferences.default_fontsize,
+                            encoding=target_encoding,
+                        )
+                    )
+                    styles_dirty = True
+                else:
+                    for s in new_styles:
+                        if s.name == style_name and s.encoding != target_encoding:
+                            s.encoding = target_encoding
+                            styles_dirty = True
 
         cmds = []
         if styles_dirty:

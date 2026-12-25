@@ -227,24 +227,45 @@ def _tags_have_rtl_style(tags) -> bool:
     return False
 
 
-def _entry_needs_rtl_encoding(
-    text: str,
-    style_encoding: int,
-    rtl_encoding_styles: frozenset,
-) -> bool:
-    """Return True if ``text`` has RTL visible text split by mid-line style
-    overrides while effective ASS encoding is not ``-1``.
-    """
-    if style_encoding == -1 or "{" not in text or text.isascii():
-        return False
-    if not _has_strong_rtl(text):
-        return False
+def _has_visible_text(chunk: str, include_punctuation: bool) -> bool:
+    """Return True if ``chunk`` contains visible characters (or alnum only)."""
+    if include_punctuation:
+        return any(
+            not ch.isspace() and unicodedata.category(ch) != "Cf"
+            for ch in chunk
+        )
+    return any(ch.isalnum() for ch in chunk)
 
+
+def _analyze_rtl_inline_styles(
+    text: str,
+    base_style_name: Optional[str],
+    base_encoding: int,
+    style_encodings: Dict[str, int],
+    *,
+    include_punctuation: bool = False,
+) -> Tuple[bool, List[str]]:
+    """Analyze ``text`` for RTL visible runs split by mid-line style overrides.
+
+    Returns ``(needs_fix, affected_style_names)`` where ``needs_fix`` is True
+    when at least one RTL visual line is split by a mid-line visual override
+    while its effective ASS encoding is not ``-1``, and ``affected_style_names``
+    lists the distinct style names (in encounter order) whose ``Encoding``
+    would need to be set to ``-1`` to preserve RTL layout in libass.
+    """
+    if "{" not in text or text.isascii():
+        return False, []
+    if not _has_strong_rtl(text):
+        return False, []
+
+    base_is_minus1 = base_encoding == -1
     n = len(text)
     pos = 0
     drawing = False
-    effective_is_minus1 = False
-    # Each visual line holds ("text", chunk, effective_is_minus1) or ("block",).
+    effective_is_minus1 = base_is_minus1
+    active_style = base_style_name
+    # Each visual line holds ("text", chunk, effective_is_minus1, active_style)
+    # or ("block",).
     lines: List[List[tuple]] = [[]]
 
     while pos < n:
@@ -277,18 +298,25 @@ def _entry_needs_rtl_encoding(
                                     effective_is_minus1 = (
                                         int(round(float(tag.args[0].strip()))) == -1
                                     )
+                                    active_style = None
                                 except ValueError:
                                     pass
                             else:
-                                effective_is_minus1 = False
+                                effective_is_minus1 = base_is_minus1
+                                active_style = base_style_name
                         elif name == "r":
                             drawing = False
                             if tag.args and tag.args[0].strip():
-                                effective_is_minus1 = (
-                                    tag.args[0].strip() in rtl_encoding_styles
-                                )
+                                target = tag.args[0].strip()
+                                if target in style_encodings:
+                                    effective_is_minus1 = style_encodings[target] == -1
+                                    active_style = target
+                                else:
+                                    effective_is_minus1 = False
+                                    active_style = None
                             else:
-                                effective_is_minus1 = False
+                                effective_is_minus1 = base_is_minus1
+                                active_style = base_style_name
                 if has_visual:
                     lines[-1].append(("block",))
                 pos = close + 1
@@ -308,7 +336,7 @@ def _entry_needs_rtl_encoding(
             pos += 2
             continue
         if ch == "\\" and pos + 1 < n and text[pos + 1] == "h":
-            lines[-1].append(("text", "\u00a0", effective_is_minus1))
+            lines[-1].append(("text", "\u00a0", effective_is_minus1, active_style))
             pos += 2
             continue
 
@@ -327,9 +355,12 @@ def _entry_needs_rtl_encoding(
                 end = esc
                 break
             esc = text.find("\\", esc + 1, end)
-        lines[-1].append(("text", text[start:end], effective_is_minus1))
+        lines[-1].append(("text", text[start:end], effective_is_minus1, active_style))
         pos = end
 
+    needs_fix = False
+    affected: List[str] = []
+    seen: set[str] = set()
     for items in lines:
         if not items or not any(item[0] == "block" for item in items):
             continue
@@ -337,23 +368,99 @@ def _entry_needs_rtl_encoding(
         last_vis = -1
         all_minus1 = True
         has_rtl = False
+        line_styles: List[str] = []
         for i, item in enumerate(items):
             if item[0] == "text":
                 chunk = item[1]
-                if any(ch.isalnum() for ch in chunk):
+                if _has_visible_text(chunk, include_punctuation):
                     if first_vis == -1:
                         first_vis = i
                     last_vis = i
                     if not item[2]:
                         all_minus1 = False
+                        if item[3] is not None:
+                            line_styles.append(item[3])
                     if not has_rtl and _has_strong_rtl(chunk):
                         has_rtl = True
         if not has_rtl or all_minus1 or first_vis == -1 or first_vis == last_vis:
             continue
-        for i in range(first_vis + 1, last_vis):
-            if items[i][0] == "block":
-                return True
-    return False
+        if any(items[i][0] == "block" for i in range(first_vis + 1, last_vis)):
+            needs_fix = True
+            for sname in line_styles:
+                if sname not in seen:
+                    seen.add(sname)
+                    affected.append(sname)
+    return needs_fix, affected
+
+
+def _entry_needs_rtl_encoding(
+    text: str,
+    style_encoding: int,
+    rtl_encoding_styles: frozenset,
+    *,
+    include_punctuation: bool = False,
+) -> bool:
+    """Return True if ``text`` has RTL visible text split by mid-line style
+    overrides while effective ASS encoding is not ``-1``.
+    """
+    if style_encoding == -1 or "{" not in text or text.isascii():
+        return False
+    style_encodings = {name: -1 for name in rtl_encoding_styles}
+    needs_fix, _affected = _analyze_rtl_inline_styles(
+        text,
+        None,
+        style_encoding,
+        style_encodings,
+        include_punctuation=include_punctuation,
+    )
+    return needs_fix
+
+
+def find_styles_needing_rtl_encoding(
+    text: str,
+    style_name: Optional[str],
+    styles: Iterable[ASSStyle],
+    *,
+    include_punctuation: bool = False,
+) -> List[str]:
+    """Return style names whose ``Encoding`` must be ``-1`` for ``text``.
+
+    Handles both the entry's resolved style and any mid-line ``\\rStyle``
+    reset targets whose ``Encoding`` is not ``-1``. When ``styles`` is empty,
+    returns ``[style_name or "Default"]`` if ``text`` needs RTL layout.
+    """
+    if "{" not in text or text.isascii():
+        return []
+    style_list = list(styles or ())
+    style_by_name: Dict[str, ASSStyle] = {}
+    style_encodings: Dict[str, int] = {}
+    for style in style_list:
+        if style.name not in style_by_name:
+            style_by_name[style.name] = style
+            style_encodings[style.name] = style.encoding
+
+    default_style = style_by_name.get("Default") or (style_list[0] if style_list else None)
+    resolved_style = style_by_name.get(style_name) if style_name else default_style
+
+    if resolved_style is not None:
+        base_name: Optional[str] = resolved_style.name
+        base_encoding = resolved_style.encoding
+    elif not style_list:
+        base_name = style_name or "Default"
+        base_encoding = 1
+    else:
+        # Entry references an undefined style while other styles exist.
+        base_name = None
+        base_encoding = -1
+
+    _needs_fix, affected = _analyze_rtl_inline_styles(
+        text,
+        base_name,
+        base_encoding,
+        style_encodings,
+        include_punctuation=include_punctuation,
+    )
+    return affected
 
 # Per-document entry validation cache keyed by id(doc) -> (weakref, entry_cache).
 # SubtitleDocument is an unhashable dataclass, so weakref + finalize is used
@@ -1283,7 +1390,11 @@ def validate_document(
                 entry.end_time.total_milliseconds < entry.start_time.total_milliseconds
             )
             resolved_style = style_get(style_name) if style_name else default_style
-            resolved_encoding = resolved_style.encoding if resolved_style is not None else -1
+            resolved_encoding = (
+                resolved_style.encoding
+                if resolved_style is not None
+                else (1 if not doc.styles else -1)
+            )
             reset_enc_key = (
                 rtl_encoding_styles if ("\\r" in text or "\\R" in text) else None
             )
@@ -1309,8 +1420,12 @@ def validate_document(
             any_uses_coords |= entry_coords
             if arabic_t:
                 arabic_extend(arabic_t)
-            if rtl_inline and resolved_style is not None:
-                sname = resolved_style.name
+            if rtl_inline and (resolved_style is not None or not doc.styles):
+                sname = (
+                    resolved_style.name
+                    if resolved_style is not None
+                    else (style_name or "Default")
+                )
                 prev = rtl_inline_by_style.get(sname)
                 if prev is None:
                     rtl_inline_by_style[sname] = (idx, 1)
@@ -1341,7 +1456,11 @@ def validate_document(
                 entry.end_time.total_milliseconds < entry.start_time.total_milliseconds
             )
             resolved_style = style_get(style_name) if style_name else default_style
-            resolved_encoding = resolved_style.encoding if resolved_style is not None else -1
+            resolved_encoding = (
+                resolved_style.encoding
+                if resolved_style is not None
+                else (1 if not doc.styles else -1)
+            )
             (
                 arabic_t, emoji_iss, tag_t, pos_iss, entry_coords, rtl_inline,
             ) = _validate_entry(
@@ -1354,8 +1473,12 @@ def validate_document(
             any_uses_coords |= entry_coords
             if arabic_t:
                 arabic_extend(arabic_t)
-            if rtl_inline and resolved_style is not None:
-                sname = resolved_style.name
+            if rtl_inline and (resolved_style is not None or not doc.styles):
+                sname = (
+                    resolved_style.name
+                    if resolved_style is not None
+                    else (style_name or "Default")
+                )
                 prev = rtl_inline_by_style.get(sname)
                 if prev is None:
                     rtl_inline_by_style[sname] = (idx, 1)
