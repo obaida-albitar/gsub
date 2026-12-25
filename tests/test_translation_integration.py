@@ -1,0 +1,705 @@
+"""End-to-end GTK integration tests for subtitle translation in GsubWindow.
+
+Uses a real GsubWindow (with StubPlayer replacing libmpv) under Xvfb and mocks
+only the provider HTTP layer (``provider.translate_batch``) so the full
+TranslationService -> TranslationPanel / BatchTranslateDialog -> GsubWindow ->
+CommandManager -> EditorPanel / SubtitleListView / BatchFileList stack runs
+deterministically without network traffic.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from gsub.models import SubtitleFormat
+from gsub.preferences import AppPreferences, load_preferences
+from gsub.resources import register_resources
+from gsub.translation.models import CueStatus, TranslationSettings
+from gsub.translation.providers import get_provider
+from gsub.translation.secrets import PROVIDER_ENV_VARS, SecretStore
+from gsub.translation.service import TranslationService
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+    register_resources()
+    try:
+        Gtk.init()
+        Adw.init()
+    except Exception:
+        pass
+    _HAS_DISPLAY = Gdk.Display.get_default() is not None
+except Exception:  # pragma: no cover - headless environment without GTK
+    _HAS_DISPLAY = False
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(not _HAS_DISPLAY, reason="no display available for GTK tests"),
+]
+
+from gsub.window import GsubWindow  # noqa: E402
+from tests.test_window import StubPlayer  # noqa: E402
+
+SRT_SAMPLE = """1
+00:00:01,000 --> 00:00:03,000
+Hello world
+
+2
+00:00:04,000 --> 00:00:06,000
+How are you?
+
+3
+00:00:07,000 --> 00:00:09,000
+Good morning
+"""
+
+SRT_EXTERNAL_REF = """1
+00:00:01,000 --> 00:00:03,000
+Reference line one
+
+2
+00:00:04,000 --> 00:00:06,000
+Reference line two
+
+3
+00:00:07,000 --> 00:00:09,000
+Reference line three
+"""
+
+ASS_SAMPLE = """[Script Info]
+Title: Translation Test
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100.0,100.0,0.0,0.0,1,2.0,0.0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\i1}Hello {\\b1}world{\\b0}{\\i0}
+Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,How are you?
+Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,Good morning
+"""
+
+
+def _pump(iterations: int = 12) -> None:
+    ctx = GLib.MainContext.default()
+    for _ in range(iterations):
+        ctx.iteration(False)
+
+
+def _wait_until(predicate, timeout: float = 5.0) -> None:
+    ctx = GLib.MainContext.default()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        while ctx.pending():
+            ctx.iteration(False)
+        if predicate():
+            for _ in range(5):
+                ctx.iteration(False)
+            return
+        time.sleep(0.01)
+    while ctx.pending():
+        ctx.iteration(False)
+    assert predicate(), "Timed out waiting for GTK async condition"
+
+
+def _collect_menu_actions(menu: Gio.MenuModel) -> dict[str, str]:
+    """Recursively return {action_name: label} for all items in a Gio.MenuModel."""
+    found: dict[str, str] = {}
+    for i in range(menu.get_n_items()):
+        act_v = menu.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_ACTION, None)
+        lbl_v = menu.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_LABEL, None)
+        if act_v is not None:
+            found[act_v.get_string()] = lbl_v.get_string() if lbl_v is not None else ""
+        for link in (Gio.MENU_LINK_SECTION, Gio.MENU_LINK_SUBMENU):
+            sub = menu.get_item_link(i, link)
+            if sub is not None:
+                found.update(_collect_menu_actions(sub))
+    return found
+
+
+@pytest.fixture(scope="module")
+def app_window(tmp_path_factory):
+    config_dir = tmp_path_factory.mktemp("translation-integration-config")
+    orig_get_config_dir = GsubWindow._get_config_dir
+    GsubWindow._get_config_dir = lambda _self: str(config_dir)
+    app = Adw.Application(
+        application_id="io.github.obaidaalbitar.gsub.translation-integration-tests"
+    )
+    app.register(None)
+    win = GsubWindow(application=app)
+    win.errors = []
+    win.toasts = []
+    win._show_error = win.errors.append
+    win._show_toast = win.toasts.append
+    try:
+        yield win, config_dir
+    finally:
+        win._stop_recovery_timer()
+        win.destroy()
+        GsubWindow._get_config_dir = orig_get_config_dir
+
+
+@pytest.fixture
+def window(app_window, tmp_path, monkeypatch):
+    win, config_dir = app_window
+
+    for env_var in PROVIDER_ENV_VARS.values():
+        monkeypatch.delenv(env_var, raising=False)
+
+    # Dismiss any leftover dialogs from previous tests.
+    for attr in ("_preferences_dialog", "_batch_translate_dialog"):
+        dlg = getattr(win, attr, None)
+        if dlg is not None:
+            dlg.force_close()
+            setattr(win, attr, None)
+
+    win.editor_panel.flush_pending_changes()
+    win._close_document_dialogs()
+    if win.document is not None:
+        win.document.modified = False
+    for item in win.batch_file_list.get_all_files():
+        item.modified = item.document.modified = False
+    win.batch_file_list.clear()
+    win.command_manager.clear()
+    win.batch_command_manager.clear()
+    win.document = None
+    win.current_file = None
+    win.current_video_file = None
+    win.video_player = StubPlayer()
+
+    # Fresh isolated SecretStore (no keyring) and default preferences per test.
+    secret_dir = tmp_path / "secrets"
+    secret_dir.mkdir()
+    win._secret_store = SecretStore(config_dir=str(secret_dir), enable_keyring=False)
+    win._translation_service = TranslationService(secret_store=win._secret_store)
+    win._apply_preferences(AppPreferences(), sync_player_prefs=False)
+    win._save_config({})
+    win._navigate_to_home()
+    win.errors.clear()
+    win.toasts.clear()
+    _pump()
+    return win
+
+
+def _open_temp_file(win, tmp_path, filename: str, content: str):
+    path = tmp_path / filename
+    path.write_text(content, encoding="utf-8")
+    assert win._open_file_now(Gio.File.new_for_path(str(path)))
+    _pump()
+    assert not win.errors
+    return path
+
+
+def _activate(win, action_name: str) -> None:
+    action = win.lookup_action(action_name)
+    assert action is not None, f"Missing action {action_name}"
+    assert action.get_enabled(), f"Action {action_name} is disabled"
+    action.activate(None)
+    _pump()
+
+
+class TestTranslationActionsAndMenus:
+    def test_actions_shortcut_menus_and_gating(self, window, tmp_path):
+        app = window.get_application()
+        assert "<Control><Alt>t" in app.get_accels_for_action("win.translate")
+
+        # Home view with no document: all translation actions disabled.
+        for name in (
+            "translate",
+            "export-translated",
+            "load-reference-subtitle",
+            "clear-reference",
+        ):
+            action = window.lookup_action(name)
+            assert action is not None, name
+            assert action.get_enabled() is False, name
+
+        # Open a document -> Editor view enables translate/export/load-ref,
+        # while clear-reference stays disabled until a reference session is active.
+        _open_temp_file(window, tmp_path, "sample.srt", SRT_SAMPLE)
+        assert window.lookup_action("translate").get_enabled() is True
+        assert window.lookup_action("export-translated").get_enabled() is True
+        assert window.lookup_action("load-reference-subtitle").get_enabled() is True
+        assert window.lookup_action("clear-reference").get_enabled() is False
+
+        # Subtitle Tools menu & Editor primary menu expose the new entries.
+        tools_actions = _collect_menu_actions(window.tools_button.get_menu_model())
+        assert "win.translate" in tools_actions
+        assert "win.load-reference-subtitle" in tools_actions
+        assert "win.clear-reference" in tools_actions
+
+        editor_actions = _collect_menu_actions(window.menu_button.get_menu_model())
+        assert "win.translate" in editor_actions
+        assert "win.export-translated" in editor_actions
+
+        # Switching to Batch view disables editor-only translation actions.
+        window._navigate_to_batch()
+        for name in (
+            "translate",
+            "export-translated",
+            "load-reference-subtitle",
+            "clear-reference",
+        ):
+            assert window.lookup_action(name).get_enabled() is False, name
+
+        window._navigate_to_editor()
+        assert window.lookup_action("translate").get_enabled() is True
+
+
+class TestEditorTranslationWorkflow:
+    def test_open_panel_switches_review_stack_and_shows_reference_card(
+        self, window, tmp_path
+    ):
+        _open_temp_file(window, tmp_path, "episode.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        assert window.review_stack.get_visible_child_name() == "subtitles"
+        assert window.editor_panel.reference_card.get_visible() is False
+
+        _activate(window, "translate")
+
+        assert window.review_stack.get_visible_child_name() == "translation"
+        panel = window._translation_panel
+        assert panel is not None
+        assert panel.get_parent() is window.translation_container
+        assert window._translation_session.is_active is True
+        assert window.lookup_action("clear-reference").get_enabled() is True
+
+        # EditorPanel shows Original Reference card for selected cue #0.
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.editor_panel.reference_title.get_text() == "Original Reference"
+        assert window.editor_panel.get_reference_text() == "Hello world"
+        assert window.editor_panel.reference_text_label.get_text() == "Hello world"
+        assert window.editor_panel.ref_translate_btn.get_sensitive() is True
+        assert window.editor_panel.ref_revert_btn.get_sensitive() is False
+
+        # Closing TranslationPanel returns to subtitle list while keeping reference card.
+        panel.close()
+        _pump()
+        assert window.review_stack.get_visible_child_name() == "subtitles"
+        assert window._translation_session.is_active is True
+        assert window.editor_panel.reference_card.get_visible() is True
+
+        # Selecting cue #1 updates reference card to cue #1's original text.
+        window.subtitle_list.select_entry(1)
+        _pump()
+        assert window.editor_panel.get_reference_text() == "How are you?"
+        assert window.editor_panel.reference_card.get_visible() is True
+
+        # Re-activating win.translate reuses the same panel instance.
+        _activate(window, "translate")
+        assert window._translation_panel is panel
+        assert window.review_stack.get_visible_child_name() == "translation"
+
+    def test_ass_translate_rtl_encoding_undo_redo_manual_edit_and_revert(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "anime.ass", ASS_SAMPLE)
+        assert window.document.format == SubtitleFormat.ASS
+        assert window.document.styles[0].encoding == 1
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+
+        # Target Arabic (RTL) using google_free (no API key needed) with mocked HTTP layer.
+        updated_settings = TranslationSettings(
+            provider="google_free",
+            source_language="en",
+            target_language="ar",
+            apply_rtl_polish=True,
+        )
+        panel.set_settings(updated_settings)
+        window._on_translation_settings_changed(updated_settings)
+
+        arabic_map = {
+            0: "مرحبا <t0/>بالعالم",
+            1: "كيف حالك؟",
+            2: "صباح الخير",
+        }
+        provider = get_provider("google_free")
+        monkeypatch.setattr(
+            provider,
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: {
+                c.index: arabic_map[c.index] for c in cues
+            },
+        )
+
+        window.toasts.clear()
+        window.video_player.calls.clear()
+        assert panel.start_translation() is True
+        _wait_until(lambda: not panel.is_running)
+
+        # 1. All cues updated (ASS override tags restored!) + style Encoding=-1.
+        assert window.document.entries[0].text == r"{\i1}مرحبا {\b1}بالعالم{\b0}{\i0}"
+        assert window.document.entries[1].text == "كيف حالك؟"
+        assert window.document.entries[2].text == "صباح الخير"
+        assert window.document.styles[0].encoding == -1
+        assert window.document.modified is True
+        assert any(call[0] == "queue_subtitle_redraw" for call in window.video_player.calls)
+        assert any("Translated 3 subtitles" in t and "Encoding = -1" in t for t in window.toasts)
+
+        # 2. EditorPanel reference card reflects Translated status & allows revert.
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.editor_panel.reference_status_pill.get_visible() is True
+        assert window.editor_panel.reference_status_pill.get_text() == "Translated"
+        assert window.editor_panel.reference_status_pill.has_css_class("translated")
+        assert window.editor_panel.ref_revert_btn.get_sensitive() is True
+        assert window.editor_panel.get_reference_text() == r"{\i1}Hello {\b1}world{\b0}{\i0}"
+
+        # 3. Single Ctrl+Z undo restores ALL cues AND ASS style Encoding=1!
+        _activate(window, "undo")
+        assert window.document.entries[0].text == r"{\i1}Hello {\b1}world{\b0}{\i0}"
+        assert window.document.entries[1].text == "How are you?"
+        assert window.document.entries[2].text == "Good morning"
+        assert window.document.styles[0].encoding == 1
+        assert window.editor_panel.reference_status_pill.get_visible() is False
+        assert window.editor_panel.ref_revert_btn.get_sensitive() is False
+
+        # 4. Single Ctrl+Shift+Z redo re-applies ALL cues AND ASS style Encoding=-1!
+        _activate(window, "redo")
+        assert window.document.entries[0].text == r"{\i1}مرحبا {\b1}بالعالم{\b0}{\i0}"
+        assert window.document.entries[1].text == "كيف حالك؟"
+        assert window.document.entries[2].text == "صباح الخير"
+        assert window.document.styles[0].encoding == -1
+        assert window.editor_panel.reference_status_pill.get_visible() is True
+        assert window.editor_panel.reference_status_pill.get_text() == "Translated"
+        assert window.editor_panel.reference_status_pill.has_css_class("translated")
+
+        # 5. Manual edit flips status pill from Translated -> Edited.
+        window._on_text_changed(window.editor_panel, 0, r"{\i1}أهلا بالعالم{\i0}")
+        _pump()
+        assert window.document.entries[0].text == r"{\i1}أهلا بالعالم{\i0}"
+        assert (
+            window._translation_session.get_status(window.document.entries[0])
+            == CueStatus.EDITED
+        )
+        assert window.editor_panel.reference_status_pill.get_text() == "Edited"
+        assert window.editor_panel.reference_status_pill.has_css_class("edited")
+
+        # 6. Revert via EditorPanel reference card button restores original (undoable).
+        window.editor_panel.ref_revert_btn.emit("clicked")
+        _pump()
+        assert window.document.entries[0].text == r"{\i1}Hello {\b1}world{\b0}{\i0}"
+        assert (
+            window._translation_session.get_status(window.document.entries[0])
+            == CueStatus.UNTRANSLATED
+        )
+        assert window.editor_panel.reference_status_pill.get_visible() is False
+        assert window.editor_panel.ref_revert_btn.get_sensitive() is False
+
+        # Undoing the revert restores the manually edited text and Edited status.
+        _activate(window, "undo")
+        assert window.document.entries[0].text == r"{\i1}أهلا بالعالم{\i0}"
+        assert (
+            window._translation_session.get_status(window.document.entries[0])
+            == CueStatus.EDITED
+        )
+        assert window.editor_panel.reference_status_pill.get_text() == "Edited"
+
+    def test_editor_reference_card_translate_single_cue_button(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "single.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(1)
+        _pump()
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+        panel.close()
+        _pump()
+        assert window.review_stack.get_visible_child_name() == "subtitles"
+
+        provider = get_provider("google_free")
+        called_indices: list[int] = []
+
+        def fake_translate_batch(cues, settings, api_key, cancel_event=None):
+            called_indices.extend(c.index for c in cues)
+            return {c.index: f"[FR] {c.text}" for c in cues}
+
+        monkeypatch.setattr(provider, "translate_batch", fake_translate_batch)
+
+        window.editor_panel.ref_translate_btn.emit("clicked")
+        _wait_until(lambda: not panel.is_running)
+
+        assert called_indices == [1]
+        assert window.document.entries[0].text == "Hello world"
+        assert window.document.entries[1].text == "[FR] How are you?"
+        assert window.document.entries[2].text == "Good morning"
+        assert window.editor_panel.reference_status_pill.get_text() == "Translated"
+
+    def test_load_external_reference_and_clear_reference(self, window, tmp_path):
+        _open_temp_file(window, tmp_path, "translated.srt", SRT_SAMPLE)
+        ref_path = tmp_path / "english_source.srt"
+        ref_path.write_text(SRT_EXTERNAL_REF, encoding="utf-8")
+
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        assert window._load_reference_file(Gio.File.new_for_path(str(ref_path))) is True
+        _pump()
+
+        assert window._translation_session.is_active is True
+        assert window._translation_session.reference_path == str(ref_path)
+        assert window.lookup_action("clear-reference").get_enabled() is True
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert (
+            window.editor_panel.reference_title.get_text()
+            == "Reference (english_source.srt)"
+        )
+        assert window.editor_panel.get_reference_text() == "Reference line one"
+        assert window.editor_panel.ref_revert_btn.get_sensitive() is True
+
+        # Clearing reference hides the reference card and disables clear-reference.
+        _activate(window, "clear-reference")
+        assert window._translation_session.is_active is False
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.editor_panel.get_reference_text() is None
+        assert window.lookup_action("clear-reference").get_enabled() is False
+
+    def test_export_translated_copy_preserves_document_file_path(
+        self, window, tmp_path, monkeypatch
+    ):
+        orig_path = _open_temp_file(window, tmp_path, "movie.en.srt", SRT_SAMPLE)
+        window._apply_translations(
+            {0: "مرحبا بالعالم", 1: "كيف حالك؟", 2: "صباح الخير"},
+            [],
+            "Translate 3 subtitles to Arabic",
+        )
+        window._on_translation_settings_changed(
+            TranslationSettings(provider="google_free", target_language="ar")
+        )
+
+        # Verify _on_export_translated initializes Gtk.FileDialog with suggested filename.
+        captured_initial_names: list[str] = []
+
+        class FakeFileDialog:
+            def set_title(self, _title):
+                pass
+
+            def set_filters(self, _filters):
+                pass
+
+            def set_default_filter(self, _flt):
+                pass
+
+            def set_initial_name(self, name):
+                captured_initial_names.append(name)
+
+            def set_initial_folder(self, _folder):
+                pass
+
+            def save(self, _parent, _cancellable, _cb):
+                pass
+
+        monkeypatch.setattr(Gtk, "FileDialog", FakeFileDialog)
+        _activate(window, "export-translated")
+        assert captured_initial_names == ["movie.ar.srt"]
+
+        # Perform actual atomic export to a temp path.
+        export_path = tmp_path / "movie.ar.srt"
+        window.toasts.clear()
+        assert window._export_translated_to_path(str(export_path)) is True
+
+        # Exported file exists with UTF-8 translated text, while document path is unchanged.
+        assert export_path.is_file()
+        exported_text = export_path.read_text(encoding="utf-8")
+        assert "مرحبا بالعالم" in exported_text
+        assert "صباح الخير" in exported_text
+        assert window.document.file_path == str(orig_path)
+        assert window.current_file == str(orig_path)
+        assert any("movie.ar.srt" in t for t in window.toasts)
+
+    def test_open_preferences_on_translation_page_refreshes_api_key_notice(
+        self, window, tmp_path
+    ):
+        _open_temp_file(window, tmp_path, "prefs.srt", SRT_SAMPLE)
+        _activate(window, "translate")
+        panel = window._translation_panel
+
+        # Switch to OpenAI (requires key) with no key configured.
+        openai_settings = TranslationSettings(
+            provider="openai_compat",
+            openai_preset="openai",
+        )
+        panel.set_settings(openai_settings)
+        window._on_translation_settings_changed(openai_settings)
+        assert panel.api_key_notice.get_visible() is True
+
+        # Clicking Configure Key opens PreferencesDialog directly on "translation" page.
+        panel.configure_key_button.emit("clicked")
+        _pump()
+        prefs_dlg = window._preferences_dialog
+        assert prefs_dlg is not None
+        assert prefs_dlg.get_visible_page_name() == "translation"
+
+        # Configure API key inside PreferencesDialog and close -> notice disappears.
+        prefs_dlg.api_key_row.set_text("sk-test-integration-key-12345")
+        _pump()
+        prefs_dlg.force_close()
+        _pump()
+
+        assert window._preferences_dialog is None
+        assert panel.api_key_notice.get_visible() is False
+
+    def test_document_switch_cancels_active_translation_and_resets_session(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "cancel.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        _pump()
+        _activate(window, "translate")
+        panel = window._translation_panel
+
+        started = threading.Event()
+        unblock = threading.Event()
+
+        def blocking_translate(cues, settings, api_key, cancel_event=None):
+            started.set()
+            while not unblock.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                time.sleep(0.01)
+            return {}
+
+        monkeypatch.setattr(
+            get_provider("google_free"), "translate_batch", blocking_translate
+        )
+
+        assert panel.start_translation() is True
+        assert started.wait(timeout=2.0)
+        assert panel.is_running is True
+
+        # Switching to a new document cancels active run, closes panel, clears reference.
+        window._create_new_document()
+        unblock.set()
+        _pump()
+
+        assert window._translation_panel is None
+        assert window._translation_session.is_active is False
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.review_stack.get_visible_child_name() == "subtitles"
+
+
+class TestBatchTranslationIntegration:
+    def test_batch_translate_no_selection_shows_toast(self, window):
+        window._navigate_to_batch()
+        window.toasts.clear()
+
+        window.batch_operations.emit("translate-requested")
+        _pump()
+
+        assert window._batch_translate_dialog is None
+        assert any("Select at least one file to translate" in t for t in window.toasts)
+
+    def test_batch_translate_preferences_refresh_and_multi_file_undo_redo(
+        self, window, tmp_path, monkeypatch
+    ):
+        f1 = tmp_path / "ep01.srt"
+        f2 = tmp_path / "ep02.srt"
+        f1.write_text(SRT_SAMPLE, encoding="utf-8")
+        f2.write_text(
+            "1\n00:00:01,000 --> 00:00:02,500\nSee you soon\n",
+            encoding="utf-8",
+        )
+
+        window.open_batch_files([Gio.File.new_for_path(str(f1)), Gio.File.new_for_path(str(f2))])
+        _pump()
+        items = window.batch_file_list.get_selected_files()
+        assert len(items) == 2
+        orig_texts_0 = [e.text for e in items[0].document.entries]
+        orig_texts_1 = [e.text for e in items[1].document.entries]
+
+        # Trigger batch translate dialog via BatchOperationsPanel signal.
+        window.batch_operations.emit("translate-requested")
+        _pump()
+        dialog = window._batch_translate_dialog
+        assert dialog is not None
+
+        # Switching to OpenAI without a key shows warning; configuring via Preferences hides it.
+        dialog.set_selected_provider("openai_compat")
+        _pump()
+        assert dialog.api_key_warning_row.get_visible() is True
+        assert dialog.translate_button.get_sensitive() is False
+
+        dialog.configure_key_button.emit("clicked")
+        _pump()
+        prefs_dlg = window._preferences_dialog
+        assert prefs_dlg is not None
+        assert prefs_dlg.get_visible_page_name() == "translation"
+        prefs_dlg.api_key_row.set_text("sk-batch-key-99999")
+        _pump()
+        prefs_dlg.force_close()
+        _pump()
+
+        assert dialog.api_key_warning_row.get_visible() is False
+        assert dialog.translate_button.get_sensitive() is True
+
+        # Switch to google_free + target Spanish and execute batch translation.
+        dialog.set_selected_provider("google_free")
+        dialog.set_target_language("es")
+        _pump()
+
+        monkeypatch.setattr(
+            get_provider("google_free"),
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: {
+                c.index: f"[ES] {c.text}" for c in cues
+            },
+        )
+
+        window.toasts.clear()
+        assert dialog.start_translation() is True
+        _wait_until(lambda: not dialog.is_running())
+
+        # Close dialog so window actions (Ctrl+Z / Ctrl+Shift+Z) are active.
+        dialog.force_close()
+        _pump()
+        assert window._batch_translate_dialog is None
+
+        # Both batch files updated, marked modified, and persisted settings saved.
+        assert [e.text for e in items[0].document.entries] == [
+            f"[ES] {t}" for t in orig_texts_0
+        ]
+        assert [e.text for e in items[1].document.entries] == [
+            f"[ES] {t}" for t in orig_texts_1
+        ]
+        assert all(item.modified and item.document.modified for item in items)
+        assert window.batch_save_btn.get_sensitive() is True
+        assert window.batch_command_manager.can_undo() is True
+        assert any("Translated 2 file(s)" in t for t in window.toasts)
+
+        saved_prefs = load_preferences(window._get_config_dir())
+        assert saved_prefs.translation_settings.target_language == "es"
+
+        # Single batch undo restores BOTH files and clears modified flags.
+        _activate(window, "undo")
+        assert [e.text for e in items[0].document.entries] == orig_texts_0
+        assert [e.text for e in items[1].document.entries] == orig_texts_1
+        assert all(not item.modified and not item.document.modified for item in items)
+        assert window.batch_save_btn.get_sensitive() is False
+
+        # Single batch redo re-applies translations to BOTH files and marks modified.
+        _activate(window, "redo")
+        assert [e.text for e in items[0].document.entries] == [
+            f"[ES] {t}" for t in orig_texts_0
+        ]
+        assert [e.text for e in items[1].document.entries] == [
+            f"[ES] {t}" for t in orig_texts_1
+        ]
+        assert all(item.modified and item.document.modified for item in items)
+        assert window.batch_save_btn.get_sensitive() is True
