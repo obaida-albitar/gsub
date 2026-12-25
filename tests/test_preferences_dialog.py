@@ -138,11 +138,12 @@ def test_preferences_dialog_page_titles_are_concise_and_have_no_raw_amp_entity(t
 
     blp_path = Path(__file__).parent.parent / "data" / "blueprints" / "preferences-dialog.blp"
     blp_text = blp_path.read_text(encoding="utf-8")
-    assert "content-width: 680;" in blp_text
+    assert "content-width: 760;" in blp_text
     assert 'title: _("General");' in blp_text
     assert 'title: _("Editor");' in blp_text
     assert 'title: _("Playback");' in blp_text
     assert 'title: _("Quality");' in blp_text
+    assert 'title: _("Translation");' in blp_text
     assert "Editor & ASS" not in blp_text
     assert "Video & Timeline" not in blp_text
 
@@ -163,7 +164,7 @@ def test_preferences_dialog_page_titles_are_concise_and_have_no_raw_amp_entity(t
             for prop in obj.findall("property")
             if prop.attrib.get("name") == "title"
         ]
-        assert page_titles == ["General", "Editor", "Playback", "Quality"]
+        assert page_titles == ["General", "Editor", "Playback", "Quality", "Translation"]
         assert ">Appearance<" in ui_text
         assert ">Spell Checking<" in ui_text
         assert ">Reset to Defaults<" in ui_text
@@ -192,7 +193,7 @@ def test_preferences_dialog_tabs_fit_without_ellipsizing(tmp_path):
         pump()
         dlg.present(win)
         pump()
-        assert dlg.get_content_width() == 680
+        assert dlg.get_content_width() == 760
 
         vs_wide = next(
             w
@@ -201,9 +202,9 @@ def test_preferences_dialog_tabs_fit_without_ellipsizing(tmp_path):
             and w.get_policy() == Adw.ViewSwitcherPolicy.WIDE
         )
         _min_w, nat_w, _, _ = vs_wide.measure(Gtk.Orientation.HORIZONTAL, -1)
-        # Wide switcher natural width must fit cleanly inside 680px header bar
+        # Wide switcher natural width must fit cleanly inside 760px header bar
         # with comfortable headroom for translations.
-        assert nat_w <= 560
+        assert nat_w <= 640
 
         if vs_wide.get_mapped():
             labels = [
@@ -216,6 +217,7 @@ def test_preferences_dialog_tabs_fit_without_ellipsizing(tmp_path):
                 "Editor",
                 "Playback",
                 "Quality",
+                "Translation",
             ]
             assert all(not lbl.get_layout().is_ellipsized() for lbl in labels)
     finally:

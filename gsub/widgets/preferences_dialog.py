@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import threading
 from typing import Callable, Optional
 
 import gi
@@ -9,7 +11,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GObject, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, GObject, Gtk  # noqa: E402
 
 from gsub import spellcheck  # noqa: E402
 from gsub.preferences import (  # noqa: E402
@@ -19,8 +21,36 @@ from gsub.preferences import (  # noqa: E402
 )
 from gsub.quality import QualitySettings  # noqa: E402
 from gsub.resources import N_, get_translator, template_resource_path  # noqa: E402
+from gsub.translation.models import (  # noqa: E402
+    LANGUAGES,
+    OPENAI_COMPAT_PRESET_ORDER,
+    OPENAI_COMPAT_PRESETS,
+    PROVIDER_ORDER,
+    SOURCE_LANGUAGES,
+    TranslationSettings,
+)
+from gsub.translation.providers import get_provider  # noqa: E402
+from gsub.translation.secrets import SecretStore  # noqa: E402
 
 _ = get_translator()
+
+PREFERENCES_PAGE_NAMES: tuple[str, ...] = (
+    "general",
+    "editor",
+    "playback",
+    "quality",
+    "translation",
+)
+
+DEEPL_FORMALITY_CHOICES: tuple[tuple[str, str], ...] = (
+    ("default", N_("Default")),
+    ("more", N_("More Formal")),
+    ("less", N_("Less Formal")),
+    ("prefer_more", N_("Prefer More Formal")),
+    ("prefer_less", N_("Prefer Less Formal")),
+)
+
+_DEFAULT_TEST_SUBTITLE = N_("Verify provider reachability and credentials")
 
 COLOR_SCHEME_CHOICES: tuple[tuple[str, str], ...] = (
     ("system", N_("Follow System")),
@@ -54,7 +84,7 @@ ENCODING_CHOICES: tuple[tuple[str, str], ...] = (
 
 @Gtk.Template(resource_path=template_resource_path("preferences-dialog"))
 class PreferencesDialog(Adw.PreferencesDialog):
-    """Unified Preferences dialog for General, Editor, Playback, and Quality."""
+    """Unified Preferences dialog for General, Editor, Playback, Quality, and Translation."""
 
     __gtype_name__ = "GsubPreferencesDialog"
 
@@ -102,24 +132,63 @@ class PreferencesDialog(Adw.PreferencesDialog):
     check_overlaps_row = Gtk.Template.Child()
     quality_error_label = Gtk.Template.Child()
 
+    # Translation
+    translation_page = Gtk.Template.Child()
+    translation_provider_group = Gtk.Template.Child()
+    translation_provider_row = Gtk.Template.Child()
+    openai_preset_row = Gtk.Template.Child()
+    openai_base_url_row = Gtk.Template.Child()
+    openai_model_row = Gtk.Template.Child()
+    gemini_model_row = Gtk.Template.Child()
+    deepl_free_api_row = Gtk.Template.Child()
+    deepl_formality_row = Gtk.Template.Child()
+    libretranslate_url_row = Gtk.Template.Child()
+    translation_credentials_group = Gtk.Template.Child()
+    api_key_row = Gtk.Template.Child()
+    api_key_clear_button = Gtk.Template.Child()
+    test_connection_row = Gtk.Template.Child()
+    test_connection_spinner = Gtk.Template.Child()
+    test_connection_icon = Gtk.Template.Child()
+    test_connection_button = Gtk.Template.Child()
+    translation_defaults_group = Gtk.Template.Child()
+    default_source_lang_row = Gtk.Template.Child()
+    default_target_lang_row = Gtk.Template.Child()
+    batch_size_row = Gtk.Template.Child()
+    timeout_seconds_row = Gtk.Template.Child()
+    skip_comments_row = Gtk.Template.Child()
+    rtl_polish_row = Gtk.Template.Child()
+
     def __init__(
         self,
         parent_window=None,
         preferences: Optional[AppPreferences] = None,
         config_dir: Optional[str] = None,
         on_change: Optional[Callable[[AppPreferences], None]] = None,
+        secret_store: Optional[SecretStore] = None,
+        initial_page: Optional[str] = None,
     ):
         super().__init__()
         self.parent_window = parent_window
         self._config_dir = config_dir
         self._on_change = on_change
+        self.secret_store = (
+            secret_store
+            if secret_store is not None
+            else SecretStore(config_dir=self._config_dir)
+        )
         self._loading = False
+        self._loading_api_key = False
+        self._loaded_key_source: str = "none"
+        self._testing_connection = False
+        self._test_request_id = 0
         self._reset_dialog = None
         self._encoding_choices: list[tuple[str, str]] = list(ENCODING_CHOICES)
         self._spellcheck_language_choices: list[tuple[str, str]] = [
             ("auto", N_("Automatic"))
         ]
         self._spellcheck_has_dictionaries: bool = False
+        self._source_lang_choices: list[tuple[str, str]] = list(SOURCE_LANGUAGES)
+        self._target_lang_choices: list[tuple[str, str]] = list(LANGUAGES)
 
         self.preferences = (
             preferences
@@ -135,8 +204,23 @@ class PreferencesDialog(Adw.PreferencesDialog):
         )
         self._rebuild_encoding_model(self.preferences.default_encoding)
 
+        self.translation_provider_row.set_model(
+            Gtk.StringList.new([get_provider(pid).display_name for pid in PROVIDER_ORDER])
+        )
+        self.openai_preset_row.set_model(
+            Gtk.StringList.new(
+                [OPENAI_COMPAT_PRESETS[pid].display_name for pid in OPENAI_COMPAT_PRESET_ORDER]
+            )
+        )
+        self.deepl_formality_row.set_model(
+            Gtk.StringList.new([_(label) for _code, label in DEEPL_FORMALITY_CHOICES])
+        )
+
         self.set_preferences(self.preferences)
         self._connect_signals()
+
+        if initial_page and initial_page in PREFERENCES_PAGE_NAMES:
+            self.set_visible_page_name(initial_page)
 
     def _rebuild_encoding_model(self, current_encoding: str) -> None:
         choices = list(ENCODING_CHOICES)
@@ -185,6 +269,125 @@ class PreferencesDialog(Adw.PreferencesDialog):
             self._spellcheck_has_dictionaries
             and bool(self.spellcheck_enabled_row.get_active())
         )
+
+    def _rebuild_source_lang_model(self, current_lang: str) -> None:
+        choices = list(SOURCE_LANGUAGES)
+        known = {code.lower() for code, _label in choices}
+        cleaned = (current_lang or "auto").strip() or "auto"
+        if cleaned.lower() not in known:
+            choices.append((cleaned, cleaned))
+        self._source_lang_choices = choices
+        self.default_source_lang_row.set_model(
+            Gtk.StringList.new([
+                _(label) if code == "auto" else label for code, label in choices
+            ])
+        )
+
+    def _rebuild_target_lang_model(self, current_lang: str) -> None:
+        choices = list(LANGUAGES)
+        known = {code.lower() for code, _label in choices}
+        cleaned = (current_lang or "en").strip() or "en"
+        if cleaned.lower() not in known:
+            choices.append((cleaned, cleaned))
+        self._target_lang_choices = choices
+        self.default_target_lang_row.set_model(
+            Gtk.StringList.new([label for _code, label in choices])
+        )
+
+    def _selected_provider_id(self) -> str:
+        idx = int(self.translation_provider_row.get_selected())
+        return PROVIDER_ORDER[idx] if 0 <= idx < len(PROVIDER_ORDER) else "google_free"
+
+    def _selected_openai_preset_id(self) -> str:
+        idx = int(self.openai_preset_row.get_selected())
+        return (
+            OPENAI_COMPAT_PRESET_ORDER[idx]
+            if 0 <= idx < len(OPENAI_COMPAT_PRESET_ORDER)
+            else "openai"
+        )
+
+    def _update_translation_provider_ui(self, provider_id: str) -> None:
+        provider = get_provider(provider_id)
+        self.translation_provider_row.set_subtitle(provider.description)
+
+        is_openai = provider_id == "openai_compat"
+        self.openai_preset_row.set_visible(is_openai)
+        self.openai_base_url_row.set_visible(is_openai)
+        self.openai_model_row.set_visible(is_openai)
+
+        self.gemini_model_row.set_visible(provider_id == "gemini")
+
+        is_deepl = provider_id == "deepl"
+        self.deepl_free_api_row.set_visible(is_deepl)
+        self.deepl_formality_row.set_visible(is_deepl)
+
+        self.libretranslate_url_row.set_visible(provider_id == "libretranslate")
+        self.api_key_row.set_visible(provider_id != "google_free")
+
+    def _compute_api_key_status_text(
+        self,
+        provider_id: str,
+        settings: Optional[TranslationSettings] = None,
+    ) -> str:
+        if provider_id == "google_free":
+            return _("No API key required for Google Translate (Free).")
+
+        env_name = self.secret_store.env_var_name(provider_id)
+        if env_name and os.environ.get(env_name, "").strip():
+            return _("Overridden by environment variable {var}").format(var=env_name)
+
+        if self._loaded_key_source == "keyring":
+            return _("Stored securely in GNOME Keyring")
+        if self._loaded_key_source == "file":
+            return _("Stored in local config file (0600 permissions)")
+
+        active_settings = (
+            settings if settings is not None else self._build_translation_settings()
+        )
+        provider = get_provider(provider_id)
+        if not provider.requires_api_key(active_settings):
+            return _("Optional for local servers")
+        return _("No API key saved")
+
+    def _update_api_key_status(
+        self,
+        provider_id: str,
+        settings: Optional[TranslationSettings] = None,
+    ) -> None:
+        status_text = self._compute_api_key_status_text(provider_id, settings=settings)
+        self.translation_credentials_group.set_description(
+            GLib.markup_escape_text(status_text)
+        )
+
+    def _load_api_key_for_provider(
+        self,
+        provider_id: str,
+        settings: Optional[TranslationSettings] = None,
+    ) -> None:
+        self._loading_api_key = True
+        try:
+            if provider_id == "google_free":
+                self._loaded_key_source = "none"
+                self.api_key_row.set_text("")
+                self.api_key_clear_button.set_sensitive(False)
+            else:
+                stored_key, stored_source = self.secret_store.get_stored_key(provider_id)
+                self._loaded_key_source = stored_source
+                self.api_key_row.set_text(stored_key)
+                self.api_key_clear_button.set_sensitive(bool(stored_key))
+        finally:
+            self._loading_api_key = False
+        self._update_api_key_status(provider_id, settings=settings)
+
+    def _reset_test_connection_ui(self) -> None:
+        self._test_request_id += 1
+        self._testing_connection = False
+        self.test_connection_spinner.set_visible(False)
+        self.test_connection_icon.set_visible(False)
+        self.test_connection_icon.remove_css_class("success")
+        self.test_connection_icon.remove_css_class("error")
+        self.test_connection_button.set_sensitive(True)
+        self.test_connection_row.set_subtitle(_(_DEFAULT_TEST_SUBTITLE))
 
     def set_preferences(self, prefs: AppPreferences) -> None:
         """Populate every widget from ``prefs`` without firing change callbacks."""
@@ -255,6 +458,53 @@ class PreferencesDialog(Adw.PreferencesDialog):
             self.min_gap_row.set_value(qs.min_gap_ms)
             self.check_overlaps_row.set_active(qs.check_overlaps)
             self.quality_error_label.set_visible(False)
+
+            ts = prefs.translation_settings
+            prov_idx = (
+                PROVIDER_ORDER.index(ts.provider) if ts.provider in PROVIDER_ORDER else 0
+            )
+            self.translation_provider_row.set_selected(prov_idx)
+
+            preset_idx = (
+                OPENAI_COMPAT_PRESET_ORDER.index(ts.openai_preset)
+                if ts.openai_preset in OPENAI_COMPAT_PRESET_ORDER
+                else 0
+            )
+            self.openai_preset_row.set_selected(preset_idx)
+            self.openai_base_url_row.set_text(ts.openai_base_url)
+            self.openai_model_row.set_text(ts.openai_model)
+            self.gemini_model_row.set_text(ts.gemini_model)
+            self.deepl_free_api_row.set_active(ts.deepl_use_free_api)
+
+            formality_codes = [code for code, _label in DEEPL_FORMALITY_CHOICES]
+            formality_idx = (
+                formality_codes.index(ts.deepl_formality)
+                if ts.deepl_formality in formality_codes
+                else 0
+            )
+            self.deepl_formality_row.set_selected(formality_idx)
+            self.libretranslate_url_row.set_text(ts.libretranslate_url)
+
+            self._rebuild_source_lang_model(ts.source_language)
+            src_codes = [code.lower() for code, _label in self._source_lang_choices]
+            src_norm = (ts.source_language or "auto").strip().lower()
+            src_idx = src_codes.index(src_norm) if src_norm in src_codes else 0
+            self.default_source_lang_row.set_selected(src_idx)
+
+            self._rebuild_target_lang_model(ts.target_language)
+            tgt_codes = [code.lower() for code, _label in self._target_lang_choices]
+            tgt_norm = (ts.target_language or "en").strip().lower()
+            tgt_idx = tgt_codes.index(tgt_norm) if tgt_norm in tgt_codes else 0
+            self.default_target_lang_row.set_selected(tgt_idx)
+
+            self.batch_size_row.set_value(ts.batch_size)
+            self.timeout_seconds_row.set_value(ts.timeout_seconds)
+            self.skip_comments_row.set_active(ts.skip_comments)
+            self.rtl_polish_row.set_active(ts.apply_rtl_polish)
+
+            self._update_translation_provider_ui(ts.provider)
+            self._load_api_key_for_provider(ts.provider, settings=ts)
+            self._reset_test_connection_ui()
         finally:
             self._loading = False
 
@@ -296,6 +546,74 @@ class PreferencesDialog(Adw.PreferencesDialog):
         ):
             spin.connect("notify::value", self._on_changed)
         self.check_overlaps_row.connect("notify::active", self._on_changed)
+
+        self.connect("closed", self._on_dialog_closed)
+        self.translation_provider_row.connect(
+            "notify::selected", self._on_translation_provider_changed
+        )
+        self.openai_preset_row.connect(
+            "notify::selected", self._on_openai_preset_changed
+        )
+        self.openai_base_url_row.connect("notify::text", self._on_changed)
+        self.openai_model_row.connect("notify::text", self._on_changed)
+        self.gemini_model_row.connect("notify::text", self._on_changed)
+        self.deepl_free_api_row.connect("notify::active", self._on_changed)
+        self.deepl_formality_row.connect("notify::selected", self._on_changed)
+        self.libretranslate_url_row.connect("notify::text", self._on_changed)
+        self.api_key_row.connect("notify::text", self._on_api_key_changed)
+        self.api_key_clear_button.connect("clicked", self._on_clear_api_key_clicked)
+        self.test_connection_button.connect("clicked", self._on_test_connection_clicked)
+        self.default_source_lang_row.connect("notify::selected", self._on_changed)
+        self.default_target_lang_row.connect("notify::selected", self._on_changed)
+        self.batch_size_row.connect("notify::value", self._on_changed)
+        self.timeout_seconds_row.connect("notify::value", self._on_changed)
+        self.skip_comments_row.connect("notify::active", self._on_changed)
+        self.rtl_polish_row.connect("notify::active", self._on_changed)
+
+    def _build_translation_settings(self) -> TranslationSettings:
+        provider_id = self._selected_provider_id()
+        preset_id = self._selected_openai_preset_id()
+
+        formality_idx = int(self.deepl_formality_row.get_selected())
+        formality = (
+            DEEPL_FORMALITY_CHOICES[formality_idx][0]
+            if 0 <= formality_idx < len(DEEPL_FORMALITY_CHOICES)
+            else "default"
+        )
+
+        src_idx = int(self.default_source_lang_row.get_selected())
+        src_lang = (
+            self._source_lang_choices[src_idx][0]
+            if 0 <= src_idx < len(self._source_lang_choices)
+            else "auto"
+        )
+
+        tgt_idx = int(self.default_target_lang_row.get_selected())
+        tgt_lang = (
+            self._target_lang_choices[tgt_idx][0]
+            if 0 <= tgt_idx < len(self._target_lang_choices)
+            else "en"
+        )
+
+        existing = self.preferences.translation_settings
+        return TranslationSettings(
+            provider=provider_id,
+            source_language=src_lang,
+            target_language=tgt_lang,
+            openai_preset=preset_id,
+            openai_base_url=self.openai_base_url_row.get_text(),
+            openai_model=self.openai_model_row.get_text(),
+            gemini_model=self.gemini_model_row.get_text(),
+            deepl_use_free_api=bool(self.deepl_free_api_row.get_active()),
+            deepl_formality=formality,
+            libretranslate_url=self.libretranslate_url_row.get_text(),
+            batch_size=int(self.batch_size_row.get_value()),
+            timeout_seconds=int(self.timeout_seconds_row.get_value()),
+            skip_comments=bool(self.skip_comments_row.get_active()),
+            apply_rtl_polish=bool(self.rtl_polish_row.get_active()),
+            custom_instructions=existing.custom_instructions,
+            glossary=existing.glossary,
+        )
 
     def get_preferences(self) -> AppPreferences:
         """Read current UI control values into a validated :class:`AppPreferences`."""
@@ -359,7 +677,125 @@ class PreferencesDialog(Adw.PreferencesDialog):
             subtitle_scale=float(self.subtitle_scale_row.get_value()),
             player_muted=self.preferences.player_muted,
             quality_settings=quality,
+            translation_settings=self._build_translation_settings(),
         )
+
+    def _on_translation_provider_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        provider_id = self._selected_provider_id()
+        self._update_translation_provider_ui(provider_id)
+        self._load_api_key_for_provider(provider_id)
+        self._reset_test_connection_ui()
+        self._on_changed()
+
+    def _on_openai_preset_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        preset_id = self._selected_openai_preset_id()
+        preset = OPENAI_COMPAT_PRESETS.get(preset_id)
+        if preset is not None and preset_id != "custom":
+            self._loading = True
+            try:
+                self.openai_base_url_row.set_text(preset.base_url)
+                self.openai_model_row.set_text(preset.default_model)
+            finally:
+                self._loading = False
+        self._reset_test_connection_ui()
+        self._on_changed()
+
+    def _on_api_key_changed(self, *_args) -> None:
+        if self._loading or self._loading_api_key:
+            return
+        provider_id = self._selected_provider_id()
+        if provider_id == "google_free":
+            return
+        text = self.api_key_row.get_text()
+        result = self.secret_store.set_api_key(provider_id, text)
+        self._loaded_key_source = "none" if result == "cleared" else result
+        self.api_key_clear_button.set_sensitive(bool(text.strip()))
+        self._update_api_key_status(provider_id)
+        self._reset_test_connection_ui()
+        if callable(self._on_change):
+            self._on_change(self.preferences)
+        self.emit("preferences-changed", self.preferences)
+
+    def _on_clear_api_key_clicked(self, *_args) -> None:
+        provider_id = self._selected_provider_id()
+        if provider_id == "google_free":
+            return
+        self.secret_store.delete_api_key(provider_id)
+        self._loading_api_key = True
+        try:
+            self.api_key_row.set_text("")
+        finally:
+            self._loading_api_key = False
+        self._loaded_key_source = "none"
+        self.api_key_clear_button.set_sensitive(False)
+        self._update_api_key_status(provider_id)
+        self._reset_test_connection_ui()
+        if callable(self._on_change):
+            self._on_change(self.preferences)
+        self.emit("preferences-changed", self.preferences)
+
+    def _on_dialog_closed(self, *_args) -> None:
+        self._test_request_id += 1
+        self._testing_connection = False
+
+    def _on_test_connection_clicked(self, *_args) -> None:
+        if self._testing_connection:
+            return
+        self._test_request_id += 1
+        request_id = self._test_request_id
+        self._testing_connection = True
+        self.test_connection_button.set_sensitive(False)
+        self.test_connection_icon.set_visible(False)
+        self.test_connection_icon.remove_css_class("success")
+        self.test_connection_icon.remove_css_class("error")
+        self.test_connection_spinner.set_visible(True)
+        self.test_connection_row.set_subtitle(_("Testing connection…"))
+
+        settings = self._build_translation_settings()
+        provider = get_provider(settings.provider)
+        resolved_key = ""
+        if settings.provider != "google_free":
+            resolved_key, _source = self.secret_store.get_api_key(settings.provider)
+
+        def _worker() -> None:
+            try:
+                ok, message = provider.test_connection(settings, resolved_key)
+            except Exception as exc:
+                ok = False
+                message = str(exc) or _("Connection test failed.")
+            GLib.idle_add(self._finish_connection_test, request_id, ok, message)
+
+        thread = threading.Thread(
+            target=_worker,
+            name="gsub-translation-test-connection",
+            daemon=True,
+        )
+        thread.start()
+
+    def _finish_connection_test(self, request_id: int, ok: bool, message: str) -> bool:
+        if request_id != self._test_request_id:
+            return GLib.SOURCE_REMOVE
+        self._testing_connection = False
+        self.test_connection_spinner.set_visible(False)
+        self.test_connection_button.set_sensitive(True)
+        clean_msg = (message or "").strip() or (
+            _("Connection succeeded.") if ok else _("Connection failed.")
+        )
+        self.test_connection_row.set_subtitle(clean_msg)
+        if ok:
+            self.test_connection_icon.set_from_icon_name("emblem-ok-symbolic")
+            self.test_connection_icon.remove_css_class("error")
+            self.test_connection_icon.add_css_class("success")
+        else:
+            self.test_connection_icon.set_from_icon_name("dialog-error-symbolic")
+            self.test_connection_icon.remove_css_class("success")
+            self.test_connection_icon.add_css_class("error")
+        self.test_connection_icon.set_visible(True)
+        return GLib.SOURCE_REMOVE
 
     def _on_changed(self, *_args) -> None:
         if self._loading:
@@ -377,6 +813,10 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
         self.quality_error_label.set_visible(False)
         self.preferences = prefs
+        self._update_api_key_status(
+            prefs.translation_settings.provider,
+            settings=prefs.translation_settings,
+        )
         save_preferences(prefs, config_dir=self._config_dir)
         if callable(self._on_change):
             self._on_change(prefs)

@@ -10,6 +10,9 @@ command: gsub
 # --filesystem permissions are needed.
 finish-args:
   - --share=ipc
+  # Enables subtitle translation providers (both cloud APIs and local servers
+  # such as Ollama or LibreTranslate).
+  - --share=network
   - --socket=fallback-x11
   - --socket=wayland
   - --device=dri
