@@ -127,3 +127,54 @@ row.expander:checked row.expander:not(:checked) > box > list > row.header image.
   padding: 2px 8px;
   font-size: 0.85em;
 }
+
+/* Read-only Original Reference card displayed above the editable TextView
+   during translation sessions. Recessed surface + compact action header. */
+.reference-text-card {
+  background-color: color-mix(in srgb, var(--card-bg-color) 55%, var(--window-bg-color));
+}
+
+.reference-header {
+  padding: 5px 10px 5px 12px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.reference-header button {
+  min-height: 26px;
+  min-width: 26px;
+  padding: 2px 4px;
+}
+
+.reference-text-body {
+  padding: 10px 14px 12px 14px;
+  line-height: 1.4;
+}
+
+/* Compact translation status pills (Light & Dark native via libadwaita tokens). */
+.translation-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  background-color: color-mix(in srgb, var(--window-fg-color) 10%, transparent);
+  color: color-mix(in srgb, var(--window-fg-color) 80%, transparent);
+}
+
+.translation-pill.translated {
+  background-color: color-mix(in srgb, var(--success-bg-color) 18%, transparent);
+  color: var(--success-color);
+}
+
+.translation-pill.edited {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+  color: var(--accent-color);
+}
+
+.translation-pill.failed {
+  background-color: color-mix(in srgb, var(--error-bg-color) 18%, transparent);
+  color: var(--error-color);
+}
+
+.translation-pill.skipped {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 18%, transparent);
+  color: var(--warning-color);
+}

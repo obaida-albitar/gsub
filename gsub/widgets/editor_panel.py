@@ -20,6 +20,7 @@ from gsub.parsers.ass_tags import (  # noqa: E402
     BLOCK_PATTERN,
     parse_override_block,
     split_override_blocks,
+    strip_override_blocks,
 )
 from gsub.quality import QualitySettings, text_metrics
 from gsub.resources import get_translator, template_resource_path
@@ -69,6 +70,8 @@ _LINE_LEVEL_TAGS = frozenset({
     'clip',
     'iclip',
 })
+
+_REFERENCE_STATUS_CLASSES = ("translated", "edited", "failed", "skipped")
 
 
 def _closing_tags_body(body: str) -> str:
@@ -227,11 +230,20 @@ class EditorPanel(Gtk.Box):
         "multi-style-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, str)),
         "multi-metadata-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, object, object, object)),
         "multi-position-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, object, object, object)),
+        "translate-cue-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "revert-cue-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
     # Template children.
     style_row = Gtk.Template.Child()
     text_expander = Gtk.Template.Child()
+    reference_card = Gtk.Template.Child()
+    reference_title = Gtk.Template.Child()
+    reference_status_pill = Gtk.Template.Child()
+    ref_copy_btn = Gtk.Template.Child()
+    ref_translate_btn = Gtk.Template.Child()
+    ref_revert_btn = Gtk.Template.Child()
+    reference_text_label = Gtk.Template.Child()
     text_toolbar = Gtk.Template.Child()
     text_toolbar_sep = Gtk.Template.Child()
     srt_format_bar = Gtk.Template.Child()
@@ -316,6 +328,14 @@ class EditorPanel(Gtk.Box):
 
         # Editor paragraph direction mode ("auto" | "ltr" | "rtl").
         self._text_direction_mode = "auto"
+
+        # Original Reference card state (shown during translation sessions).
+        self._reference_raw_text: Optional[str] = None
+        self._reference_display_text: str = ""
+        self._reference_status_css: Optional[str] = None
+        self._reference_busy: bool = False
+        self._reference_can_translate: bool = False
+        self._reference_can_revert: bool = False
 
         # Style dropdown model (ASS/SSA only; the row is hidden by default in
         # the template).
@@ -578,6 +598,9 @@ class EditorPanel(Gtk.Box):
             self._apply_text_direction()
             if self._spellcheck_enabled:
                 self.run_spellcheck_now()
+        if self._reference_raw_text is not None:
+            self._apply_reference_display()
+            self._sync_reference_action_sensitivity()
 
     def set_entry(self, entry: SubtitleEntry, position: int):
         """Set the current entry to edit."""
@@ -685,6 +708,7 @@ class EditorPanel(Gtk.Box):
             self._clear_spellcheck_highlights()
             self._clear_direction_tags()
             self._rebuild_inline_menu()
+            self.clear_reference()
 
             self.text_view.set_sensitive(False)
             self.text_expander.set_sensitive(False)
@@ -786,6 +810,7 @@ class EditorPanel(Gtk.Box):
             self._clear_direction_tags()
             self._rebuild_inline_menu()
             self.clear_match_highlight()
+            self.clear_reference()
 
             for spin in [
                 self.start_hour,
@@ -864,6 +889,163 @@ class EditorPanel(Gtk.Box):
     def focus_text(self):
         """Focus the text editor."""
         self.text_view.grab_focus()
+
+    # --- Original Reference card (translation sessions) ------------------------
+
+    def _format_reference_display_text(self, raw_text: str) -> str:
+        """Compute clean read-only display text matching EditorPanel conventions."""
+        if not raw_text:
+            return ""
+        if self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+            clean = strip_override_blocks(raw_text)
+            return (
+                clean.replace(r"\N", "\n")
+                .replace(r"\n", "\n")
+                .replace(r"\h", "\u00a0")
+            )
+        return raw_text
+
+    def _reference_copy_text(self) -> str:
+        """Return clean display text when non-blank, else raw original fallback."""
+        if self._reference_display_text and self._reference_display_text.strip():
+            return self._reference_display_text
+        return self._reference_raw_text or ""
+
+    def _apply_reference_display(self) -> None:
+        """Populate reference_text_label text, dim placeholder, and BiDi direction."""
+        if self._reference_raw_text is None:
+            return
+        display = self._format_reference_display_text(self._reference_raw_text)
+        self._reference_display_text = display
+        if display.strip():
+            self.reference_text_label.set_text(display)
+            self.reference_text_label.remove_css_class("dim-label")
+            fmt = self._format or SubtitleFormat.SRT
+            direction = detect_text_direction(self._reference_raw_text, fmt)
+            if direction == "rtl":
+                self.reference_text_label.set_direction(Gtk.TextDirection.RTL)
+            elif direction == "ltr":
+                self.reference_text_label.set_direction(Gtk.TextDirection.LTR)
+            else:
+                self.reference_text_label.set_direction(Gtk.TextDirection.NONE)
+        else:
+            self.reference_text_label.set_text(_("(Empty)"))
+            self.reference_text_label.add_css_class("dim-label")
+            self.reference_text_label.set_direction(Gtk.TextDirection.NONE)
+
+    def _sync_reference_action_sensitivity(self) -> None:
+        """Update reference card button sensitivity from active state and busy flag."""
+        has_ref = self._reference_raw_text is not None
+        busy = self._reference_busy
+        self.ref_copy_btn.set_sensitive(has_ref and bool(self._reference_copy_text()))
+        self.ref_translate_btn.set_sensitive(
+            has_ref and not busy and self._reference_can_translate
+        )
+        self.ref_revert_btn.set_sensitive(
+            has_ref and not busy and self._reference_can_revert
+        )
+
+    def set_reference_text(
+        self,
+        original_text: Optional[str],
+        *,
+        title: Optional[str] = None,
+        status: Optional[str] = None,
+        status_css: Optional[str] = None,
+        error_message: Optional[str] = None,
+        can_translate: bool = True,
+        can_revert: bool = True,
+    ) -> None:
+        """Show or hide the read-only Original Reference card above the editor."""
+        if self._reference_status_css:
+            self.reference_status_pill.remove_css_class(self._reference_status_css)
+            self._reference_status_css = None
+        for cls in _REFERENCE_STATUS_CLASSES:
+            self.reference_status_pill.remove_css_class(cls)
+
+        if original_text is None:
+            self._reference_raw_text = None
+            self._reference_display_text = ""
+            self._reference_can_translate = False
+            self._reference_can_revert = False
+            self.reference_card.set_visible(False)
+            self.reference_title.set_text(_("Original Reference"))
+            self.reference_text_label.set_text("")
+            self.reference_text_label.remove_css_class("dim-label")
+            self.reference_text_label.set_direction(Gtk.TextDirection.NONE)
+            self.reference_status_pill.set_text("")
+            self.reference_status_pill.set_tooltip_text("")
+            self.reference_status_pill.set_visible(False)
+            self._sync_reference_action_sensitivity()
+            return
+
+        self._reference_raw_text = original_text
+        self._reference_can_translate = bool(can_translate)
+        self._reference_can_revert = bool(can_revert)
+
+        self.reference_title.set_text(title if title else _("Original Reference"))
+        self._apply_reference_display()
+
+        if status:
+            self.reference_status_pill.set_text(status)
+            if status_css:
+                self.reference_status_pill.add_css_class(status_css)
+                self._reference_status_css = status_css
+            self.reference_status_pill.set_tooltip_text(error_message or "")
+            self.reference_status_pill.set_visible(True)
+        else:
+            self.reference_status_pill.set_text("")
+            self.reference_status_pill.set_tooltip_text(error_message or "")
+            self.reference_status_pill.set_visible(False)
+
+        self._sync_reference_action_sensitivity()
+        self.reference_card.set_visible(True)
+
+    def clear_reference(self) -> None:
+        """Hide the Original Reference card and clear stored reference state."""
+        self.set_reference_text(None)
+
+    def get_reference_text(self) -> Optional[str]:
+        """Return the stored raw original reference text, or ``None`` if hidden."""
+        return self._reference_raw_text
+
+    def set_reference_busy(self, busy: bool) -> None:
+        """Disable translate/revert reference actions while a translation job runs."""
+        self._reference_busy = bool(busy)
+        self._sync_reference_action_sensitivity()
+
+    @Gtk.Template.Callback()
+    def on_ref_copy(self, _button):
+        """Copy clean display reference text (or raw fallback) safely to clipboard."""
+        text = self._reference_copy_text()
+        if not text:
+            return
+        try:
+            display = self.get_display()
+            if display is None:
+                display = Gdk.Display.get_default()
+            if display is None:
+                return
+            clipboard = self.get_clipboard()
+            if clipboard is None:
+                return
+            clipboard.set(text)
+        except Exception:
+            return
+
+    @Gtk.Template.Callback()
+    def on_ref_translate(self, _button):
+        """Request translation for the currently selected subtitle cue."""
+        if self._reference_busy or not self._reference_can_translate:
+            return
+        self.emit("translate-cue-requested")
+
+    @Gtk.Template.Callback()
+    def on_ref_revert(self, _button):
+        """Request reverting the currently selected subtitle cue to its original."""
+        if self._reference_busy or not self._reference_can_revert:
+            return
+        self.emit("revert-cue-requested")
 
     def _on_style_selected(self, *args):
         if self._updating:
