@@ -40,5 +40,6 @@
     <!-- App-specific symbolic icons (registered as an icon theme resource
          path by gsub.resources.install_icons) -->
     <file alias="icons/scalable/actions/gsub-documents-symbolic.svg">icons/scalable/actions/gsub-documents-symbolic.svg</file>
+    <file alias="icons/scalable/actions/gsub-translate-symbolic.svg">icons/scalable/actions/gsub-translate-symbolic.svg</file>
   </gresource>
 </gresources>

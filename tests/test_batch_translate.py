@@ -133,6 +133,22 @@ def test_batch_operations_panel_emits_translate_requested():
     assert panel.translate_group.get_visible() is True
     assert panel.translate_row.get_sensitive() is True
 
+    # Translate row uses the custom symbolic icon instead of the locale flag.
+    icons: list[str] = []
+    stack = [panel.translate_row]
+    while stack:
+        widget = stack.pop()
+        if isinstance(widget, Gtk.Image):
+            name = widget.get_icon_name()
+            if name:
+                icons.append(name)
+        child = widget.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+    assert "gsub-translate-symbolic" in icons
+    assert "preferences-desktop-locale-symbolic" not in icons
+
     panel.translate_row.emit("activated")
     assert emitted == [True]
 

@@ -104,7 +104,7 @@ template $GsubEditorPanel : Gtk.Box {
                     }
 
                     Button ref_translate_btn {
-                      icon-name: "preferences-desktop-locale-symbolic";
+                      icon-name: "gsub-translate-symbolic";
                       tooltip-text: _("Translate This Subtitle");
                       valign: center;
                       focus-on-click: false;
@@ -119,6 +119,15 @@ template $GsubEditorPanel : Gtk.Box {
                       focus-on-click: false;
                       styles ["flat"]
                       clicked => $on_ref_revert();
+                    }
+
+                    Button ref_close_btn {
+                      icon-name: "window-close-symbolic";
+                      tooltip-text: _("Hide Original Reference");
+                      valign: center;
+                      focus-on-click: false;
+                      styles ["flat"]
+                      clicked => $on_ref_close();
                     }
                   }
 

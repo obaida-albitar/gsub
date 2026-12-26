@@ -152,6 +152,8 @@ def test_preferences_dialog_blueprint_defines_named_pages(tmp_path):
     blp_text = blp_path.read_text(encoding="utf-8")
     for name in ("general", "editor", "playback", "quality", "translation"):
         assert f'name: "{name}";' in blp_text
+    assert 'icon-name: "gsub-translate-symbolic";' in blp_text
+    assert "preferences-desktop-locale-symbolic" not in blp_text
 
     if shutil.which("blueprint-compiler"):
         import xml.etree.ElementTree as ET
@@ -170,6 +172,17 @@ def test_preferences_dialog_blueprint_defines_named_pages(tmp_path):
             if prop.attrib.get("name") == "name"
         ]
         assert page_names == ["general", "editor", "playback", "quality", "translation"]
+        translation_page = next(
+            obj
+            for obj in root.iter("object")
+            if obj.attrib.get("id") == "translation_page"
+        )
+        icon_props = [
+            prop.text
+            for prop in translation_page.findall("property")
+            if prop.attrib.get("name") == "icon-name"
+        ]
+        assert icon_props == ["gsub-translate-symbolic"]
 
 
 # --- GTK widget tests --------------------------------------------------- #

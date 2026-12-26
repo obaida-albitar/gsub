@@ -232,6 +232,7 @@ class EditorPanel(Gtk.Box):
         "multi-position-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, object, object, object)),
         "translate-cue-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "revert-cue-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "close-reference-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
     # Template children.
@@ -243,6 +244,7 @@ class EditorPanel(Gtk.Box):
     ref_copy_btn = Gtk.Template.Child()
     ref_translate_btn = Gtk.Template.Child()
     ref_revert_btn = Gtk.Template.Child()
+    ref_close_btn = Gtk.Template.Child()
     reference_text_label = Gtk.Template.Child()
     text_toolbar = Gtk.Template.Child()
     text_toolbar_sep = Gtk.Template.Child()
@@ -1046,6 +1048,11 @@ class EditorPanel(Gtk.Box):
         if self._reference_busy or not self._reference_can_revert:
             return
         self.emit("revert-cue-requested")
+
+    @Gtk.Template.Callback()
+    def on_ref_close(self, _button):
+        """Request hiding the Original Reference card."""
+        self.emit("close-reference-requested")
 
     def _on_style_selected(self, *args):
         if self._updating:

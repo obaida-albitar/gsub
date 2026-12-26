@@ -66,9 +66,17 @@ class TestReferenceCardLifecycle:
         assert panel.reference_text_label.get_selectable() is True
         assert panel.reference_text_label.get_wrap() is True
         assert panel.reference_text_label.has_css_class("reference-text-body")
-        for btn in (panel.ref_copy_btn, panel.ref_translate_btn, panel.ref_revert_btn):
+        for btn in (
+            panel.ref_copy_btn,
+            panel.ref_translate_btn,
+            panel.ref_revert_btn,
+            panel.ref_close_btn,
+        ):
             assert btn.get_focus_on_click() is False
             assert btn.has_css_class("flat")
+        assert panel.ref_translate_btn.get_icon_name() == "gsub-translate-symbolic"
+        assert panel.ref_close_btn.get_icon_name() == "window-close-symbolic"
+        assert panel.ref_close_btn.get_tooltip_text() == "Hide Original Reference"
 
     def test_show_update_and_clear_reference(self):
         panel = _panel()
@@ -357,6 +365,62 @@ class TestReferenceSignalsAndBusy:
         panel.ref_revert_btn.emit("clicked")
         assert len(translate_calls) == 1
         assert revert_calls == []
+
+    def test_close_button_always_enabled_and_emits_signal(self):
+        panel = _panel()
+        panel.set_entry(_entry(text="Translated"), 0)
+
+        close_calls = []
+        panel.connect("close-reference-requested", lambda _w: close_calls.append(True))
+
+        panel.set_reference_text("Original", can_translate=True, can_revert=True)
+        assert panel.ref_close_btn.get_sensitive() is True
+        panel.ref_close_btn.emit("clicked")
+        assert len(close_calls) == 1
+
+        # Close button stays enabled even when translate and revert are disabled.
+        panel.set_reference_text("Original", can_translate=False, can_revert=False)
+        assert panel.ref_translate_btn.get_sensitive() is False
+        assert panel.ref_revert_btn.get_sensitive() is False
+        assert panel.ref_close_btn.get_sensitive() is True
+        panel.ref_close_btn.emit("clicked")
+        assert len(close_calls) == 2
+
+        # Close button stays enabled even while a translation run is busy.
+        panel.set_reference_busy(True)
+        assert panel.ref_close_btn.get_sensitive() is True
+        panel.ref_close_btn.emit("clicked")
+        assert len(close_calls) == 3
+
+    def test_translate_symbolic_icon_is_bundled_and_resolvable(self):
+        import xml.etree.ElementTree as ET
+
+        from gi.repository import Gio
+        from gsub.resources import RESOURCE_BASE_PATH, install_icons
+
+        install_icons()
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        assert theme.has_icon("gsub-translate-symbolic")
+        paintable = theme.lookup_icon(
+            "gsub-translate-symbolic",
+            None,
+            16,
+            1,
+            Gtk.TextDirection.LTR,
+            Gtk.IconLookupFlags.NONE,
+        )
+        assert paintable is not None
+        gfile = paintable.get_file()
+        assert gfile is not None
+        assert "gsub-translate-symbolic.svg" in (gfile.get_uri() or "")
+
+        raw = Gio.resources_lookup_data(
+            f"{RESOURCE_BASE_PATH}/icons/scalable/actions/gsub-translate-symbolic.svg",
+            Gio.ResourceLookupFlags.NONE,
+        ).get_data()
+        root = ET.fromstring(raw.decode("utf-8"))
+        assert root.attrib.get("viewBox") == "0 0 16 16"
+        assert "#2e3436" in raw.decode("utf-8")
 
 
 @pytest.mark.integration
