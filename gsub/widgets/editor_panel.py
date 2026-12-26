@@ -245,6 +245,7 @@ class EditorPanel(Gtk.Box):
     ref_translate_btn = Gtk.Template.Child()
     ref_revert_btn = Gtk.Template.Child()
     ref_close_btn = Gtk.Template.Child()
+    reference_scroll = Gtk.Template.Child()
     reference_text_label = Gtk.Template.Child()
     text_toolbar = Gtk.Template.Child()
     text_toolbar_sep = Gtk.Template.Child()
@@ -947,6 +948,12 @@ class EditorPanel(Gtk.Box):
             has_ref and not busy and self._reference_can_revert
         )
 
+    def _reset_reference_scroll(self) -> None:
+        """Reset vertical scroll position of the reference card to the top."""
+        vadj = self.reference_scroll.get_vadjustment()
+        if vadj is not None:
+            vadj.set_value(0.0)
+
     def set_reference_text(
         self,
         original_text: Optional[str],
@@ -959,6 +966,7 @@ class EditorPanel(Gtk.Box):
         can_revert: bool = True,
     ) -> None:
         """Show or hide the read-only Original Reference card above the editor."""
+        prev_raw_text = self._reference_raw_text
         if self._reference_status_css:
             self.reference_status_pill.remove_css_class(self._reference_status_css)
             self._reference_status_css = None
@@ -975,6 +983,7 @@ class EditorPanel(Gtk.Box):
             self.reference_text_label.set_text("")
             self.reference_text_label.remove_css_class("dim-label")
             self.reference_text_label.set_direction(Gtk.TextDirection.NONE)
+            self._reset_reference_scroll()
             self.reference_status_pill.set_text("")
             self.reference_status_pill.set_tooltip_text("")
             self.reference_status_pill.set_visible(False)
@@ -987,6 +996,8 @@ class EditorPanel(Gtk.Box):
 
         self.reference_title.set_text(title if title else _("Original Reference"))
         self._apply_reference_display()
+        if original_text != prev_raw_text:
+            self._reset_reference_scroll()
 
         if status:
             self.reference_status_pill.set_text(status)

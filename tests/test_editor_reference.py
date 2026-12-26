@@ -8,14 +8,19 @@ validity.
 
 from pathlib import Path
 from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 
 import pytest
 
 from gsub.models import SubtitleEntry, SubtitleFormat, TimeCode
-from gsub.resources import register_resources
+from gsub.resources import (
+    RESOURCE_BASE_PATH,
+    install_style_provider,
+    register_resources,
+)
 
 try:
-    from gi.repository import Adw, Gdk, Gtk
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
     register_resources()
     try:
@@ -52,6 +57,13 @@ def _panel(fmt=SubtitleFormat.SRT, styles=None):
     return panel
 
 
+def _wait_gtk_ms(ms: int = 150) -> None:
+    """Run the GLib main loop briefly so GTK4 layout/activation timeouts fire."""
+    loop = GLib.MainLoop()
+    GLib.timeout_add(ms, loop.quit)
+    loop.run()
+
+
 @pytest.mark.integration
 @_NEEDS_DISPLAY
 class TestReferenceCardLifecycle:
@@ -63,9 +75,22 @@ class TestReferenceCardLifecycle:
         assert panel.get_reference_text() is None
         assert panel.reference_card.has_css_class("card")
         assert panel.reference_card.has_css_class("reference-text-card")
+        assert isinstance(panel.reference_scroll, Gtk.ScrolledWindow)
+        assert panel.reference_scroll.get_policy() == (
+            Gtk.PolicyType.NEVER,
+            Gtk.PolicyType.AUTOMATIC,
+        )
+        assert panel.reference_scroll.get_propagate_natural_height() is True
+        assert panel.reference_scroll.get_max_content_height() == 150
+        assert panel.reference_text_label.is_ancestor(panel.reference_scroll)
         assert panel.reference_text_label.get_selectable() is True
         assert panel.reference_text_label.get_wrap() is True
+        assert panel.reference_text_label.get_xalign() == 0.0
+        assert panel.reference_text_label.get_yalign() == 0.0
         assert panel.reference_text_label.has_css_class("reference-text-body")
+        outer_viewport = panel.get_first_child().get_child()
+        assert isinstance(outer_viewport, Gtk.Viewport)
+        assert outer_viewport.get_vscroll_policy() == Gtk.ScrollablePolicy.NATURAL
         for btn in (
             panel.ref_copy_btn,
             panel.ref_translate_btn,
@@ -77,6 +102,38 @@ class TestReferenceCardLifecycle:
         assert panel.ref_translate_btn.get_icon_name() == "gsub-translate-symbolic"
         assert panel.ref_close_btn.get_icon_name() == "window-close-symbolic"
         assert panel.ref_close_btn.get_tooltip_text() == "Hide Original Reference"
+
+    def test_reference_action_buttons_have_accessibility_labels(self):
+        panel = _panel()
+
+        expected = {
+            "ref_copy_btn": "Copy Original Text",
+            "ref_translate_btn": "Translate This Subtitle",
+            "ref_revert_btn": "Revert to Original",
+            "ref_close_btn": "Hide Original Reference",
+        }
+
+        for widget_id, expected_label in expected.items():
+            btn = getattr(panel, widget_id)
+            assert btn.get_tooltip_text() == expected_label
+            assert Gtk.test_accessible_has_property(
+                btn, Gtk.AccessibleProperty.LABEL
+            ) is True
+
+        # Verify the compiled editor-panel.ui template in GResource declares
+        # matching translatable accessibility labels for each icon-only button.
+        raw_ui = Gio.resources_lookup_data(
+            f"{RESOURCE_BASE_PATH}/editor-panel.ui",
+            Gio.ResourceLookupFlags.NONE,
+        ).get_data()
+        root = ET.fromstring(raw_ui.decode("utf-8"))
+        for widget_id, expected_label in expected.items():
+            obj = root.find(f".//object[@id='{widget_id}']")
+            assert obj is not None, f"Missing {widget_id} in compiled editor-panel.ui"
+            acc_label = obj.find("./accessibility/property[@name='label']")
+            assert acc_label is not None, f"Missing accessibility label on {widget_id}"
+            assert acc_label.text == expected_label
+            assert acc_label.attrib.get("translatable") == "yes"
 
     def test_show_update_and_clear_reference(self):
         panel = _panel()
@@ -392,6 +449,54 @@ class TestReferenceSignalsAndBusy:
         panel.ref_close_btn.emit("clicked")
         assert len(close_calls) == 3
 
+    def test_close_button_real_gtk4_activation_and_hit_test(self):
+        from gsub.widgets.editor_panel import EditorPanel
+
+        install_style_provider()
+        window = Gtk.Window(default_width=520, default_height=700)
+        panel = EditorPanel()
+        window.set_child(panel)
+        panel.set_document_context(SubtitleFormat.SRT, ["Default"])
+        panel.set_entry(_entry(text="Translated"), 0)
+        panel.set_reference_text("Original")
+
+        close_calls = []
+        panel.connect("close-reference-requested", lambda _w: close_calls.append(True))
+
+        try:
+            window.present()
+            _wait_gtk_ms(150)
+
+            assert panel.reference_card.get_mapped() is True
+            assert panel.ref_close_btn.get_mapped() is True
+            assert panel.ref_close_btn.get_width() > 0
+            assert panel.ref_close_btn.get_height() > 0
+
+            # Real GTK4 widget hit-test at the close button's center confirms it
+            # is not obscured by any overlapping widget.
+            from gi.repository import Graphene
+
+            center = Graphene.Point()
+            center.x = panel.ref_close_btn.get_width() / 2.0
+            center.y = panel.ref_close_btn.get_height() / 2.0
+            ok, win_pt = panel.ref_close_btn.compute_point(window, center)
+            assert ok is True
+            hit = window.pick(win_pt.x, win_pt.y, Gtk.PickFlags.DEFAULT)
+            assert hit is not None
+            assert hit is panel.ref_close_btn or hit.is_ancestor(panel.ref_close_btn)
+
+            # Real GTK4 button activate() triggers the async press animation
+            # (~250ms) and emits clicked -> on_ref_close -> close-reference-requested.
+            assert panel.ref_close_btn.activate() is True
+            _wait_gtk_ms(350)
+            assert len(close_calls) == 1
+
+            # Direct clicked signal also fires reliably.
+            panel.ref_close_btn.emit("clicked")
+            assert len(close_calls) == 2
+        finally:
+            window.close()
+
     def test_translate_symbolic_icon_is_bundled_and_resolvable(self):
         import xml.etree.ElementTree as ET
 
@@ -421,6 +526,137 @@ class TestReferenceSignalsAndBusy:
         root = ET.fromstring(raw.decode("utf-8"))
         assert root.attrib.get("viewBox") == "0 0 16 16"
         assert "#2e3436" in raw.decode("utf-8")
+
+
+@pytest.mark.integration
+@_NEEDS_DISPLAY
+class TestReferenceHeightClamping:
+    def test_measure_clamps_long_multiline_and_keeps_short_compact(self):
+        install_style_provider()
+        panel = _panel(SubtitleFormat.SRT)
+        panel.set_entry(_entry(text="Target"), 0)
+
+        # Short 1-line text stays compact (propagates natural height, does NOT
+        # force 150px empty space).
+        panel.set_reference_text("Hello world")
+        card_min_1, card_nat_1, _, _ = panel.reference_card.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        scroll_min_1, scroll_nat_1, _, _ = panel.reference_scroll.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        assert scroll_nat_1 < 100
+        assert card_nat_1 < 140
+        assert card_min_1 <= card_nat_1
+        assert scroll_min_1 <= scroll_nat_1
+
+        # 2-line text grows naturally while staying compact under the 150px cap.
+        panel.set_reference_text("First line\nSecond line")
+        _card_min_2, card_nat_2, _, _ = panel.reference_card.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        _scroll_min_2, scroll_nat_2, _, _ = panel.reference_scroll.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        assert scroll_nat_1 < scroll_nat_2 < 150
+        assert card_nat_1 < card_nat_2 < 170
+
+        # Long 20-line text has tall underlying label content (>300px) but the
+        # ScrolledWindow clamps to max-content-height=150 so reference_card stays
+        # well under 220px (instead of ~580px).
+        long_text = "\n".join(f"Line {i}" for i in range(20))
+        panel.set_reference_text(long_text)
+        _lbl_min, lbl_nat, _, _ = panel.reference_text_label.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        _scroll_min_20, scroll_nat_20, _, _ = panel.reference_scroll.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        _card_min_20, card_nat_20, _, _ = panel.reference_card.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        assert lbl_nat > 300
+        assert scroll_nat_20 == 150
+        assert card_nat_20 < 220
+        assert card_nat_20 > card_nat_2
+
+        # Long single-paragraph wrapped text is also clamped identically.
+        panel.set_reference_text(" ".join(["Subtitle"] * 120))
+        _w_lbl_min, w_lbl_nat, _, _ = panel.reference_text_label.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        _w_scroll_min, w_scroll_nat, _, _ = panel.reference_scroll.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        _w_card_min, w_card_nat, _, _ = panel.reference_card.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        assert w_lbl_nat > 300
+        assert w_scroll_nat == 150
+        assert w_card_nat < 220
+
+        # RTL multiline text keeps RTL direction and respects the same height cap.
+        rtl_long = "\n".join(f"السطر رقم {i}" for i in range(20))
+        panel.set_reference_text(rtl_long)
+        assert panel.reference_text_label.get_direction() == Gtk.TextDirection.RTL
+        _rtl_s_min, rtl_s_nat, _, _ = panel.reference_scroll.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        _rtl_c_min, rtl_c_nat, _, _ = panel.reference_card.measure(
+            Gtk.Orientation.VERTICAL, 400
+        )
+        assert rtl_s_nat == 150
+        assert rtl_c_nat < 220
+
+    def test_live_layout_allocates_natural_height_and_resets_scroll_on_cue_change(self):
+        from gsub.widgets.editor_panel import EditorPanel
+
+        install_style_provider()
+        window = Gtk.Window(default_width=520, default_height=700)
+        panel = EditorPanel()
+        window.set_child(panel)
+        panel.set_document_context(SubtitleFormat.SRT, ["Default"])
+        panel.set_entry(_entry(text="Target"), 0)
+
+        try:
+            window.present()
+            _wait_gtk_ms(150)
+
+            # 2-line text allocates its full natural height without forcing scroll.
+            panel.set_reference_text("Line 1\nLine 2")
+            _wait_gtk_ms(120)
+            _s_min_2, s_nat_2, _, _ = panel.reference_scroll.measure(
+                Gtk.Orientation.VERTICAL, panel.reference_scroll.get_width() or 400
+            )
+            assert panel.reference_scroll.get_height() == s_nat_2
+            vadj = panel.reference_scroll.get_vadjustment()
+            assert vadj.get_upper() <= vadj.get_page_size() + 1.0
+
+            # 20-line text allocates the full 150px cap (not squashed to scrollbar
+            # minimum) and becomes scrollable while keeping reference_card compact.
+            long_a = "\n".join(f"Line {i}" for i in range(20))
+            panel.set_reference_text(long_a)
+            _wait_gtk_ms(120)
+            assert panel.reference_scroll.get_height() == 150
+            assert panel.reference_card.get_height() < 220
+            assert vadj.get_upper() > vadj.get_page_size()
+
+            # Status-only update on the same cue preserves scroll offset;
+            # switching to a different cue or clearing resets scroll to top.
+            vadj.set_value(80.0)
+            assert vadj.get_value() == pytest.approx(80.0)
+
+            panel.set_reference_text(long_a, status="Edited", status_css="edited")
+            assert vadj.get_value() == pytest.approx(80.0)
+
+            panel.set_reference_text("\n".join(f"Other {i}" for i in range(20)))
+            assert vadj.get_value() == pytest.approx(0.0)
+
+            vadj.set_value(60.0)
+            panel.clear_reference()
+            assert vadj.get_value() == pytest.approx(0.0)
+        finally:
+            window.close()
 
 
 @pytest.mark.integration

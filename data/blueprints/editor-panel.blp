@@ -11,7 +11,10 @@ template $GsubEditorPanel : Gtk.Box {
     hscrollbar-policy: never;
     vscrollbar-policy: automatic;
 
-    child: Adw.Clamp clamp {
+    child: Viewport {
+      vscroll-policy: natural;
+
+      child: Adw.Clamp clamp {
       maximum-size: 600;
       tightening-threshold: 400;
 
@@ -100,6 +103,7 @@ template $GsubEditorPanel : Gtk.Box {
                       valign: center;
                       focus-on-click: false;
                       styles ["flat"]
+                      accessibility { label: _("Copy Original Text"); }
                       clicked => $on_ref_copy();
                     }
 
@@ -109,6 +113,7 @@ template $GsubEditorPanel : Gtk.Box {
                       valign: center;
                       focus-on-click: false;
                       styles ["flat"]
+                      accessibility { label: _("Translate This Subtitle"); }
                       clicked => $on_ref_translate();
                     }
 
@@ -118,6 +123,7 @@ template $GsubEditorPanel : Gtk.Box {
                       valign: center;
                       focus-on-click: false;
                       styles ["flat"]
+                      accessibility { label: _("Revert to Original"); }
                       clicked => $on_ref_revert();
                     }
 
@@ -127,16 +133,25 @@ template $GsubEditorPanel : Gtk.Box {
                       valign: center;
                       focus-on-click: false;
                       styles ["flat"]
+                      accessibility { label: _("Hide Original Reference"); }
                       clicked => $on_ref_close();
                     }
                   }
 
-                  Label reference_text_label {
-                    selectable: true;
-                    wrap: true;
-                    wrap-mode: word_char;
-                    xalign: 0;
-                    styles ["reference-text-body"]
+                  ScrolledWindow reference_scroll {
+                    hscrollbar-policy: never;
+                    vscrollbar-policy: automatic;
+                    propagate-natural-height: true;
+                    max-content-height: 150;
+
+                    child: Label reference_text_label {
+                      selectable: true;
+                      wrap: true;
+                      wrap-mode: word_char;
+                      xalign: 0;
+                      yalign: 0;
+                      styles ["reference-text-body"]
+                    };
                   }
                 }
 
@@ -563,6 +578,7 @@ template $GsubEditorPanel : Gtk.Box {
           }
         }
       }
+      };
     };
   }
 }
