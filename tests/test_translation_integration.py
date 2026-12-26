@@ -434,6 +434,158 @@ class TestEditorTranslationWorkflow:
         assert window._translation_session.is_active is True
         assert window.editor_panel.reference_card.get_visible() is True
 
+    def test_undo_all_hides_reference_and_redo_reshows_unless_dismissed(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "undo_ref.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+        monkeypatch.setattr(
+            get_provider("google_free"),
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: {
+                c.index: f"[ES] {c.text}" for c in cues
+            },
+        )
+
+        assert panel.translate_single_cue(0) is True
+        _wait_until(lambda: not panel.is_running)
+
+        panel.close()
+        _pump()
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+        # Undoing the only translated cue hides reference_card and disables toggle-reference.
+        _activate(window, "undo")
+        assert window.document.entries[0].text == "Hello world"
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is False
+
+        # Redoing restores the translation and re-shows reference_card.
+        _activate(window, "redo")
+        assert window.document.entries[0].text == "[ES] Hello world"
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+        # If the user dismissed the card with × before Undo, Redo respects the dismissal.
+        window.editor_panel.ref_close_btn.emit("clicked")
+        _pump()
+        assert window.editor_panel.reference_card.get_visible() is False
+
+        _activate(window, "undo")
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is False
+
+        _activate(window, "redo")
+        assert window.document.entries[0].text == "[ES] Hello world"
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+    def test_revert_single_cue_changed_and_identical_text_hides_reference(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "revert_ref.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+        monkeypatch.setattr(
+            get_provider("google_free"),
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: {
+                c.index: f"[FR] {c.text}" for c in cues
+            },
+        )
+
+        # Case 1: Changed-text translation -> revert hides card & disables toggle-reference.
+        assert panel.translate_single_cue(0) is True
+        _wait_until(lambda: not panel.is_running)
+        panel.close()
+        _pump()
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+        window.editor_panel.ref_revert_btn.emit("clicked")
+        _pump()
+        assert window.document.entries[0].text == "Hello world"
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is False
+
+        # Undoing the revert brings the translated text and card back.
+        _activate(window, "undo")
+        assert window.document.entries[0].text == "[FR] Hello world"
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+        # Clean up via undo so document is back to original.
+        _activate(window, "undo")
+        assert window.editor_panel.reference_card.get_visible() is False
+
+        # Case 2: Identical-text translation -> revert hides card & updates toggle-reference.
+        monkeypatch.setattr(
+            get_provider("google_free"),
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: {
+                c.index: c.text for c in cues
+            },
+        )
+        assert panel.translate_single_cue(0) is True
+        _wait_until(lambda: not panel.is_running)
+        assert (
+            window._translation_session.get_status(window.document.entries[0])
+            == CueStatus.TRANSLATED
+        )
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+        window._revert_translated_cue(0)
+        _pump()
+        assert (
+            window._translation_session.get_status(window.document.entries[0])
+            == CueStatus.UNTRANSLATED
+        )
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is False
+
+    def test_manual_edit_back_to_original_hides_reference_when_only_changed_cue(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "manual_back.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+        monkeypatch.setattr(
+            get_provider("google_free"),
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: {
+                c.index: f"[ES] {c.text}" for c in cues
+            },
+        )
+
+        assert panel.translate_single_cue(0) is True
+        _wait_until(lambda: not panel.is_running)
+        panel.close()
+        _pump()
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+        # Manually editing the sole translated cue back to its original hides reference_card.
+        window._on_text_changed(window.editor_panel, 0, "Hello world")
+        _pump()
+        assert (
+            window._translation_session.get_status(window.document.entries[0])
+            == CueStatus.UNTRANSLATED
+        )
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is False
+
     def test_ass_translate_rtl_encoding_undo_redo_manual_edit_and_revert(
         self, window, tmp_path, monkeypatch
     ):

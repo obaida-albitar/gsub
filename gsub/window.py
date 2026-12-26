@@ -680,6 +680,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._translation_busy = False
         self._reference_visible: bool = False
         self._reference_dismissed_by_user: bool = False
+        self._reference_hidden_while_empty: bool = False
         self._navigating_from_translation_panel: bool = False
         self._translated_text_by_entry: dict[int, str] = {}
         self.last_directory = config.get("last_directory")
@@ -1682,6 +1683,10 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         the compatibility issues, so the panel never shows stale results."""
         self._mark_recovery_dirty()
         self._update_undo_redo_buttons()
+        if self._reference_visible and not self._has_meaningful_reference():
+            self._reference_visible = False
+            self._reference_hidden_while_empty = True
+            self._sync_editor_reference_card()
         self._update_document_actions()
         if self._is_heavy_document():
             self._schedule_compat_refresh(delay_ms=400)
@@ -1756,7 +1761,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         toggle_ref_action = self._actions.get("toggle-reference")
         if toggle_ref_action is not None:
             toggle_ref_action.set_enabled(
-                editor_doc and self._has_meaningful_reference()
+                editor_doc
+                and (self._has_meaningful_reference() or self._reference_visible)
             )
 
         clear_ref_action = self._actions.get("clear-reference")
@@ -3035,6 +3041,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._cancel_compat_refresh()
         self._reference_visible = False
         self._reference_dismissed_by_user = False
+        self._reference_hidden_while_empty = False
         self._navigating_from_translation_panel = False
         if self._translation_panel is not None:
             self._translation_panel.set_document(None, None)
@@ -3126,10 +3133,17 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 return True
         return False
 
+    def _hide_reference_if_unmeaningful(self) -> None:
+        """Auto-hide the reference card when no meaningful reference data remains."""
+        if self._reference_visible and not self._has_meaningful_reference():
+            self._reference_visible = False
+            self._reference_hidden_while_empty = True
+
     def _on_translation_session_changed(self):
         """Sync reference card and actions when the translation session changes."""
         if not self._reference_dismissed_by_user and self._has_meaningful_reference():
             self._reference_visible = True
+            self._reference_hidden_while_empty = False
         self._sync_editor_reference_card()
         self._update_document_actions()
 
@@ -3157,6 +3171,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._translated_text_by_entry.clear()
             self._reference_visible = False
             self._reference_dismissed_by_user = False
+            self._reference_hidden_while_empty = False
             self._sync_editor_reference_card()
             self._update_document_actions()
 
@@ -3164,15 +3179,17 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Hide EditorPanel's Original Reference card while keeping session originals."""
         self._reference_visible = False
         self._reference_dismissed_by_user = True
+        self._reference_hidden_while_empty = False
         self._sync_editor_reference_card()
         self._update_document_actions()
 
     def _on_toggle_reference(self, _action, _param):
         """Toggle visibility of EditorPanel's Original Reference card."""
-        if not self._has_meaningful_reference():
+        if not (self._has_meaningful_reference() or self._reference_visible):
             return
         self._reference_visible = not self._reference_visible
         self._reference_dismissed_by_user = not self._reference_visible
+        self._reference_hidden_while_empty = False
         self._sync_editor_reference_card()
         self._update_document_actions()
 
@@ -3342,6 +3359,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 self._translated_text_by_entry[id(entry)] = entry.text
 
         self._reference_dismissed_by_user = False
+        self._reference_hidden_while_empty = False
         if self._translation_session.is_active:
             self._reference_visible = True
 
@@ -3400,6 +3418,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 return False
             self.command_manager.execute(cmd)
             self._translation_session.mark_reverted(entry)
+            self._hide_reference_if_unmeaningful()
             self.subtitle_list.refresh_entry(index)
             self._update_editor_after_change()
             self._update_title()
@@ -3413,7 +3432,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         if self._translation_session.get_status(entry) != CueStatus.UNTRANSLATED:
             self._translation_session.mark_reverted(entry)
+            self._hide_reference_if_unmeaningful()
             self._sync_editor_reference_card()
+            self._update_document_actions()
             if self._translation_panel is not None:
                 self._translation_panel.refresh()
         return False
@@ -3489,6 +3510,16 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 self._translation_session.mark_translated(entry)
             else:
                 self._translation_session.mark_edited(entry)
+
+        if self._has_meaningful_reference():
+            if (
+                self._reference_hidden_while_empty
+                and not self._reference_dismissed_by_user
+            ):
+                self._reference_visible = True
+                self._reference_hidden_while_empty = False
+        else:
+            self._hide_reference_if_unmeaningful()
 
     def _on_export_translated(self, _action, _param):
         """Open a Save dialog to export a translated copy without changing file_path."""
@@ -3731,6 +3762,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 self.document, ref_doc, file_path
             )
             self._reference_dismissed_by_user = False
+            self._reference_hidden_while_empty = False
             self._reference_visible = True
             self._sync_editor_reference_card()
             if self._translation_panel is not None:
@@ -3751,6 +3783,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._translated_text_by_entry.clear()
         self._reference_visible = False
         self._reference_dismissed_by_user = False
+        self._reference_hidden_while_empty = False
         if hasattr(self.editor_panel, "clear_reference"):
             self.editor_panel.clear_reference()
         if self._translation_panel is not None:
@@ -5086,6 +5119,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if orig is not None:
                 if new_text == orig:
                     self._translation_session.mark_reverted(entry)
+                    self._hide_reference_if_unmeaningful()
                 else:
                     self._translation_session.mark_edited(entry)
                 self._sync_editor_reference_card()
