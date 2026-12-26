@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -134,6 +135,7 @@ def panel_factory(clean_secret_store):
 
         recorder = {
             "selected": [],
+            "selection_changed": [],
             "applied": [],
             "reverted": [],
             "settings": [],
@@ -170,6 +172,10 @@ def panel_factory(clean_secret_store):
             secret_store=secret_store or clean_secret_store,
             service=service,
             on_select=callbacks.get("on_select", recorder["selected"].append),
+            on_selection_changed=callbacks.get(
+                "on_selection_changed",
+                lambda indices: recorder["selection_changed"].append(list(indices)),
+            ),
             on_apply_translations=callbacks.get("on_apply_translations", default_apply),
             on_revert_cue=callbacks.get("on_revert_cue", recorder["reverted"].append),
             on_settings_changed=callbacks.get("on_settings_changed", recorder["settings"].append),
@@ -298,8 +304,19 @@ class TestTranslationPanelControls:
         assert panel.formality_row.get_visible() is False
         assert panel.clear_reference_button.get_sensitive() is False
         assert panel.summary_label.get_text() == "3 untranslated"
-        assert len(_list_children(panel.cue_list_box)) == 3
+        assert panel.selection_bar.get_visible() is True
+        assert panel.selection_count_label.get_text() == "Select lines to translate"
+        assert panel.select_all_button.get_sensitive() is True
+        assert panel.select_none_button.get_sensitive() is False
+        assert panel.get_selected_indices() == []
+        cue_rows = _list_children(panel.cue_list_box)
+        assert len(cue_rows) == 3
+        assert all(
+            row.translate_button.get_icon_name() == "gsub-translate-symbolic"
+            for row in cue_rows
+        )
         assert recorder["settings"] == []
+        assert recorder["selection_changed"] == []
 
         # Preferences button triggers callback
         panel.preferences_button.emit("clicked")
@@ -1062,3 +1079,347 @@ class TestTranslationPanelReviewAndLifecycle:
         assert doc.entries[2].text == "T:Third"
         assert session.get_status(e1) == CueStatus.TRANSLATED
         assert session.get_status(e2) == CueStatus.TRANSLATED
+
+
+@pytest.mark.integration
+@_NEEDS_DISPLAY
+class TestTranslationPanelMultiSelection:
+    @staticmethod
+    def _simulate_shift_toggle(panel: TranslationPanel, row) -> None:
+        """Drive the row checkbox's Capture GestureClick handlers with SHIFT_MASK."""
+        fake_gesture = SimpleNamespace(
+            get_current_event_state=lambda: Gdk.ModifierType.SHIFT_MASK
+        )
+        panel._on_row_check_pressed(fake_gesture, 1, 5.0, 5.0, row.cue_index)
+        panel._on_row_check_released(
+            fake_gesture, 1, 5.0, 5.0, row.cue_index, row.check_button
+        )
+        row.check_button.set_active(not row.check_button.get_active())
+
+    def test_checkbox_toggling_auto_scope_translate_button_and_targeted_run(
+        self, panel_factory
+    ):
+        doc = _doc(
+            _cue("Line zero", 1000, 2000),
+            _cue("Line one", 3000, 4000),
+            _cue("Line two", 5000, 6000),
+            _cue("Line three", 7000, 8000),
+        )
+        seen_indices: list[list[int]] = []
+
+        class RecordingService:
+            def translate_document(self, document, settings, *, indices=None, **_kwargs):
+                seen_indices.append(list(indices))
+                return TranslationRunResult(
+                    translations={
+                        i: f"TR:{document.entries[i].text}" for i in (indices or [])
+                    }
+                )
+
+        panel, recorder = panel_factory(document=doc, service=RecordingService())
+        cue_rows = _list_children(panel.cue_list_box)
+
+        # Per-cue translate buttons use the custom symbolic translation icon
+        assert all(
+            row.translate_button.get_icon_name() == "gsub-translate-symbolic"
+            for row in cue_rows
+        )
+        assert panel.selected_scope == "all"
+        assert panel.translate_button.get_label() == "Translate"
+
+        # Toggle first row -> auto-switches scope to "selected", updates label & callback
+        cue_rows[0].check_button.set_active(True)
+        assert panel.get_selected_indices() == [0]
+        assert recorder["selection_changed"] == [[0]]
+        assert panel.selected_scope == "selected"
+        assert panel.selection_count_label.get_text() == "1 selected"
+        assert panel.select_none_button.get_sensitive() is True
+        assert panel.translate_button.get_label() == "Translate 1 Selected"
+        assert panel.translate_button.get_sensitive() is True
+
+        # Toggle a second row -> keeps existing check and updates count/button
+        cue_rows[2].check_button.set_active(True)
+        assert panel.get_selected_indices() == [0, 2]
+        assert recorder["selection_changed"] == [[0], [0, 2]]
+        assert panel.selection_count_label.get_text() == "2 selected"
+        assert panel.translate_button.get_label() == "Translate 2 Selected"
+        assert cue_rows[0].check_button.get_active() is True
+        assert cue_rows[1].check_button.get_active() is False
+        assert cue_rows[2].check_button.get_active() is True
+
+        # Translating translates ONLY the checked rows [0, 2]
+        assert panel.start_translation() is True
+        _wait_until(lambda: not panel.is_running)
+        assert seen_indices == [[0, 2]]
+        assert doc.entries[0].text == "TR:Line zero"
+        assert doc.entries[1].text == "Line one"
+        assert doc.entries[2].text == "TR:Line two"
+        assert doc.entries[3].text == "Line three"
+        # After finishing, Translate button restores "Translate 2 Selected"
+        assert panel.translate_button.get_label() == "Translate 2 Selected"
+        assert panel.translate_button.get_sensitive() is True
+
+        # Unchecking all rows disables Translate Selected with helpful tooltip
+        cue_rows = _list_children(panel.cue_list_box)
+        cue_rows[0].check_button.set_active(False)
+        cue_rows[2].check_button.set_active(False)
+        assert panel.get_selected_indices() == []
+        assert panel.selection_count_label.get_text() == "Select lines to translate"
+        assert panel.select_none_button.get_sensitive() is False
+        assert panel.translate_button.get_label() == "Translate Selected"
+        assert panel.translate_button.get_sensitive() is False
+        assert (
+            panel.translate_button.get_tooltip_text()
+            == "Select one or more subtitles below to translate"
+        )
+
+        # Switching scope back to "all" re-enables Translate with default label
+        panel.scope_dropdown.set_selected(0)
+        assert panel.selected_scope == "all"
+        assert panel.translate_button.get_label() == "Translate"
+        assert panel.translate_button.get_sensitive() is True
+
+    def test_shift_click_range_selection_and_filtered_range(self, panel_factory):
+        doc = _doc(
+            _cue("Zero"),
+            _cue("One"),
+            _cue("Two"),
+            _cue("Three"),
+            _cue("Four"),
+            _cue("Five"),
+        )
+        session = TranslationSession()
+        session.snapshot_document(doc)
+        session.mark_failed(doc.entries[1], "Err 1")
+        session.mark_failed(doc.entries[3], "Err 3")
+        session.mark_failed(doc.entries[5], "Err 5")
+
+        panel, recorder = panel_factory(document=doc, session=session)
+        cue_rows = _list_children(panel.cue_list_box)
+
+        # Verify Capture GestureClick controller is attached to row checkboxes
+        assert isinstance(cue_rows[0].check_click_gesture, Gtk.GestureClick)
+        assert (
+            cue_rows[0].check_click_gesture.get_propagation_phase()
+            == Gtk.PropagationPhase.CAPTURE
+        )
+
+        # Check row 1, then Shift+Click row 4 -> selects [1, 2, 3, 4]
+        cue_rows[1].check_button.set_active(True)
+        recorder["selection_changed"].clear()
+        self._simulate_shift_toggle(panel, cue_rows[4])
+
+        assert panel.get_selected_indices() == [1, 2, 3, 4]
+        assert recorder["selection_changed"] == [[1, 2, 3, 4]]
+        assert [r.check_button.get_active() for r in cue_rows] == [
+            False,
+            True,
+            True,
+            True,
+            True,
+            False,
+        ]
+        assert panel.translate_button.get_label() == "Translate 4 Selected"
+
+        # Shift+Click row 2 (currently checked -> toggles to unchecked) unchecks 2..4
+        recorder["selection_changed"].clear()
+        self._simulate_shift_toggle(panel, cue_rows[2])
+        assert panel.get_selected_indices() == [1]
+        assert recorder["selection_changed"] == [[1]]
+        assert [r.check_button.get_active() for r in cue_rows] == [
+            False,
+            True,
+            False,
+            False,
+            False,
+            False,
+        ]
+
+        # Under Failed filter ([1, 3, 5]), Shift+Click checks ONLY visible filtered cues
+        panel.select_none_button.emit("clicked")
+        panel.filter_dropdown.set_selected(4)  # CueStatus.FAILED
+        failed_rows = _list_children(panel.cue_list_box)
+        assert [r.cue_index for r in failed_rows] == [1, 3, 5]
+
+        failed_rows[0].check_button.set_active(True)  # index 1
+        recorder["selection_changed"].clear()
+        self._simulate_shift_toggle(panel, failed_rows[2])  # index 5
+        assert panel.get_selected_indices() == [1, 3, 5]
+        assert recorder["selection_changed"] == [[1, 3, 5]]
+        assert all(r.check_button.get_active() for r in failed_rows)
+
+    def test_select_all_and_none_respect_filter_and_pagination(self, panel_factory):
+        total = 212
+        entries = [_cue(f"Cue {i}", i * 1000, i * 1000 + 800) for i in range(total)]
+        doc = _doc(*entries)
+        session = TranslationSession()
+        session.snapshot_document(doc)
+        session.mark_failed(doc.entries[3], "Timeout")
+        session.mark_failed(doc.entries[205], "Timeout")
+
+        panel, recorder = panel_factory(document=doc, session=session)
+
+        # Clicking "All" on All filter checks EVERY matching cue, including beyond RENDER_LIMIT
+        panel.select_all_button.emit("clicked")
+        assert panel.get_selected_indices() == list(range(total))
+        assert panel.selected_scope == "selected"
+        assert panel.selection_count_label.get_text() == f"{total} selected"
+        assert panel.translate_button.get_label() == f"Translate {total} Selected"
+        assert recorder["selection_changed"][-1] == list(range(total))
+
+        initial_children = _list_children(panel.cue_list_box)
+        assert all(
+            r.check_button.get_active()
+            for r in initial_children[: TranslationPanel.RENDER_LIMIT]
+        )
+
+        # Expanding "Show more" renders remaining rows already checked
+        initial_children[-1].emit("activated")
+        expanded_rows = _list_children(panel.cue_list_box)
+        assert len(expanded_rows) == total
+        assert all(r.check_button.get_active() for r in expanded_rows[200:])
+
+        # Clicking "None" clears all 212 indices and updates UI
+        panel.select_none_button.emit("clicked")
+        assert panel.get_selected_indices() == []
+        assert recorder["selection_changed"][-1] == []
+        assert panel.selection_count_label.get_text() == "Select lines to translate"
+        assert panel.select_none_button.get_sensitive() is False
+        assert panel.translate_button.get_sensitive() is False
+        assert all(not r.check_button.get_active() for r in expanded_rows)
+
+        # Switch back to All scope, filter to Failed ([3, 205]), click All
+        panel.scope_dropdown.set_selected(0)
+        panel.filter_dropdown.set_selected(4)  # Failed
+        panel.select_all_button.emit("clicked")
+        assert panel.get_selected_indices() == [3, 205]
+        assert panel.selected_scope == "selected"
+        assert panel.selection_count_label.get_text() == "2 selected"
+        assert panel.translate_button.get_label() == "Translate 2 Selected"
+
+        # Filter with zero matches disables All, keeps None enabled while selection non-empty
+        panel.filter_dropdown.set_selected(3)  # Edited (none)
+        assert panel.select_all_button.get_sensitive() is False
+        assert panel.select_none_button.get_sensitive() is True
+
+    def test_row_body_activation_navigates_without_wiping_checkboxes(
+        self, panel_factory
+    ):
+        doc = _doc(_cue("First"), _cue("Second"), _cue("Third"))
+        panel, recorder = panel_factory(document=doc)
+        cue_rows = _list_children(panel.cue_list_box)
+
+        cue_rows[0].check_button.set_active(True)
+        cue_rows[2].check_button.set_active(True)
+        recorder["selection_changed"].clear()
+
+        # Activating row 1 body navigates editor via on_select without clearing checks
+        panel.cue_list_box.emit("row-activated", cue_rows[1])
+        assert recorder["selected"] == [1]
+        assert cue_rows[1].has_css_class("accent")
+        assert panel.get_selected_indices() == [0, 2]
+        assert cue_rows[0].check_button.get_active() is True
+        assert cue_rows[1].check_button.get_active() is False
+        assert cue_rows[2].check_button.get_active() is True
+        assert recorder["selection_changed"] == []
+
+    def test_set_selected_indices_auto_select_scope_and_no_feedback_loop(
+        self, panel_factory
+    ):
+        doc = _doc(
+            _cue("Zero"),
+            _cue("One"),
+            _cue("Two"),
+            _cue("Three"),
+            _cue("Four"),
+        )
+        panel, recorder = panel_factory(document=doc)
+        cue_rows = _list_children(panel.cue_list_box)
+
+        # Single selection with auto_select_scope=True does NOT switch scope
+        panel.set_selected_indices([1], auto_select_scope=True)
+        assert panel.get_selected_indices() == [1]
+        assert panel.selected_scope == "all"
+        assert recorder["selection_changed"] == []
+        assert [r.check_button.get_active() for r in cue_rows] == [
+            False,
+            True,
+            False,
+            False,
+            False,
+        ]
+
+        # Multi-selection with auto_select_scope=True switches scope without firing callback
+        panel.set_selected_indices([4, 0, 2, -3, 99], auto_select_scope=True)
+        assert panel.get_selected_indices() == [0, 2, 4]
+        assert panel.selected_scope == "selected"
+        assert recorder["selection_changed"] == []
+        assert [r.check_button.get_active() for r in cue_rows] == [
+            True,
+            False,
+            True,
+            False,
+            True,
+        ]
+        assert panel.selection_count_label.get_text() == "3 selected"
+        assert panel.select_none_button.get_sensitive() is True
+        assert panel.translate_button.get_label() == "Translate 3 Selected"
+        assert panel.translate_button.get_sensitive() is True
+
+    def test_selection_controls_disabled_while_running_and_hidden_when_empty(
+        self, panel_factory, clean_secret_store
+    ):
+        doc = _doc(_cue("Alpha"), _cue("Beta"))
+        started = threading.Event()
+        release = threading.Event()
+
+        class BlockingService:
+            def translate_document(self, document, settings, *, indices=None, **_kwargs):
+                started.set()
+                release.wait(timeout=3.0)
+                return TranslationRunResult(
+                    translations={i: f"TR:{document.entries[i].text}" for i in indices}
+                )
+
+        panel, _recorder = panel_factory(document=doc, service=BlockingService())
+        cue_rows = _list_children(panel.cue_list_box)
+        cue_rows[0].check_button.set_active(True)
+
+        assert panel.start_translation() is True
+        assert started.wait(timeout=2.0)
+
+        # Busy state disables per-row checkboxes and All/None buttons
+        assert panel.select_all_button.get_sensitive() is False
+        assert panel.select_none_button.get_sensitive() is False
+        assert all(not r.check_button.get_sensitive() for r in cue_rows)
+
+        release.set()
+        _wait_until(lambda: not panel.is_running)
+
+        refreshed_rows = _list_children(panel.cue_list_box)
+        assert panel.select_all_button.get_sensitive() is True
+        assert panel.select_none_button.get_sensitive() is True
+        assert all(r.check_button.get_sensitive() for r in refreshed_rows)
+
+        # Empty document hides selection bar
+        panel.set_document(_doc(), TranslationSession())
+        assert panel.selection_bar.get_visible() is False
+        assert panel.get_selected_indices() == []
+
+        # Backwards compatibility: panel works cleanly without on_selection_changed
+        win = Gtk.Window()
+        try:
+            minimal = TranslationPanel(
+                win,
+                _doc(_cue("Solo")),
+                TranslationSession(),
+                TranslationSettings(),
+                secret_store=clean_secret_store,
+            )
+            win.set_child(minimal)
+            solo_rows = _list_children(minimal.cue_list_box)
+            solo_rows[0].check_button.set_active(True)
+            assert minimal.get_selected_indices() == [0]
+            assert minimal.selected_scope == "selected"
+        finally:
+            win.destroy()
