@@ -467,6 +467,16 @@ class SaveWorkflowMixin:
         self.editor_panel.flush_pending_changes()
         previous_document, previous_file = self.document, self.current_file
         previous_raw_bytes = getattr(self, "_raw_file_bytes", None)
+        previous_translation_session = getattr(self, "_translation_session", None)
+        previous_translated_texts = {
+            k: set(v) if isinstance(v, set) else v
+            for k, v in getattr(self, "_translated_text_by_entry", {}).items()
+        }
+        previous_reference_flags = (
+            getattr(self, "_reference_visible", False),
+            getattr(self, "_reference_dismissed_by_user", False),
+            getattr(self, "_reference_hidden_while_empty", False),
+        )
         previous_batch = self.batch_file_list.get_all_files()
         previous_baselines = dict(self._batch_saved_content)
         previous_batch_format = self.batch_format
@@ -478,6 +488,10 @@ class SaveWorkflowMixin:
         try:
             if session.editor is not None:
                 self.editor_panel.flush_pending_changes()
+                # Detach a fresh session before closing dialogs so a rollback
+                # below can restore previous_translation_session intact.
+                if previous_translation_session is not None:
+                    self._translation_session = type(previous_translation_session)()
                 self._close_document_dialogs()
                 self.document = session.editor
                 self.document.modified = True
@@ -533,6 +547,15 @@ class SaveWorkflowMixin:
             # so even a second widget failure cannot discard current work.
             self.document, self.current_file = previous_document, previous_file
             self._raw_file_bytes = previous_raw_bytes
+            if previous_translation_session is not None:
+                self._translation_session = previous_translation_session
+            if hasattr(self, "_translated_text_by_entry"):
+                self._translated_text_by_entry = previous_translated_texts
+            (
+                self._reference_visible,
+                self._reference_dismissed_by_user,
+                self._reference_hidden_while_empty,
+            ) = previous_reference_flags
             self.batch_file_list._files = previous_batch
             self.batch_file_list._list_store.splice(
                 0, self.batch_file_list._list_store.get_n_items(), previous_batch)
@@ -548,6 +571,8 @@ class SaveWorkflowMixin:
                         [style.name for style in previous_document.styles])
                     for index, position in enumerate(previous_selection):
                         self.subtitle_list.select_entry(position, clear_others=index == 0)
+                if hasattr(self, "_sync_editor_reference_card"):
+                    self._sync_editor_reference_card()
                 self.list_stack.set_visible_child_name(
                     "list" if previous_document is not None else "empty")
                 self.batch_file_list.update_ui()

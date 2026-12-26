@@ -682,7 +682,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._reference_dismissed_by_user: bool = False
         self._reference_hidden_while_empty: bool = False
         self._navigating_from_translation_panel: bool = False
-        self._translated_text_by_entry: dict[int, str] = {}
+        self._translated_text_by_entry: dict[object, set[str]] = {}
         self.last_directory = config.get("last_directory")
         self._list_pane_position = config.get("list_pane_position", 440)
 
@@ -1006,7 +1006,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         translation_tools = Gio.Menu()
         translation_tools.append(_("Translate Subtitles…"), "win.translate")
         translation_tools.append(_("Load Reference Subtitle…"), "win.load-reference-subtitle")
-        translation_tools.append(_("Show / Hide Original Reference"), "win.toggle-reference")
+        translation_tools.append(_("Show Original Reference"), "win.toggle-reference")
         translation_tools.append(_("Clear Reference"), "win.clear-reference")
         list_tools.append_section(None, translation_tools)
         self.tools_button = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=list_tools,
@@ -1272,6 +1272,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         edit_section.append(_("Find and Replace…"), "win.replace")
         edit_section.append(_("Quality Check…"), "win.quality-check")
         edit_section.append(_("Translate Subtitles…"), "win.translate")
+        edit_section.append(_("Show Original Reference"), "win.toggle-reference")
         menu.append_section(None, edit_section)
 
         navigation = Gio.Menu()
@@ -1343,7 +1344,19 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._create_action("translate", self._on_translate)
         self._create_action("translate-selected", self._on_translate_selected)
         self._create_action("load-reference-subtitle", self._on_load_reference_subtitle)
-        self._create_action("toggle-reference", self._on_toggle_reference)
+        toggle_ref_action = Gio.SimpleAction.new_stateful(
+            "toggle-reference",
+            None,
+            GLib.Variant.new_boolean(False),
+        )
+        toggle_ref_action.connect("change-state", self._on_toggle_reference_change_state)
+        self.add_action(toggle_ref_action)
+        self._actions["toggle-reference"] = toggle_ref_action
+        toggle_ref_shortcuts = accels_for_action("win.toggle-reference")
+        if toggle_ref_shortcuts:
+            self.get_application().set_accels_for_action(
+                "win.toggle-reference", toggle_ref_shortcuts
+            )
         self._create_action("clear-reference", self._on_clear_reference)
         self._create_action("preferences", self._on_preferences)
 
@@ -1687,6 +1700,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._reference_visible = False
             self._reference_hidden_while_empty = True
             self._sync_editor_reference_card()
+        self._maybe_cleanup_untouched_translation_session()
         self._update_document_actions()
         if self._is_heavy_document():
             self._schedule_compat_refresh(delay_ms=400)
@@ -1758,17 +1772,12 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if action is not None:
                 action.set_enabled(editor_editable)
 
-        toggle_ref_action = self._actions.get("toggle-reference")
-        if toggle_ref_action is not None:
-            toggle_ref_action.set_enabled(
-                editor_doc
-                and (self._has_meaningful_reference() or self._reference_visible)
-            )
+        self._sync_toggle_reference_action()
 
         clear_ref_action = self._actions.get("clear-reference")
         if clear_ref_action is not None:
             clear_ref_action.set_enabled(
-                editor_editable and self._translation_session.is_active
+                editor_editable and self._has_meaningful_reference()
             )
 
         for name in ("reopen-encoding",):
@@ -1912,6 +1921,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         action = self._actions.get("go-to-time")
         if action is not None:
             action.set_enabled((in_editor or in_batch) and bool(self.current_video_file))
+
+        self._sync_toggle_reference_action()
 
     # Window state lives in ~/.config/gsub/config.json. Releases before the
     # package rename stored it under ~/.config/subtitle-editor/; that legacy
@@ -2919,14 +2930,16 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.editor_panel.flush_pending_changes()
         _reset_coalesce(self.command_manager)
         before_texts = (
-            {id(e): e.text for e in self.document.entries}
+            {self._entry_session_key(e): e.text for e in self.document.entries}
             if self.document is not None and self._translation_session.is_active
             else None
         )
         # Capture the description before undoing; afterwards it names the next one.
         desc = self.command_manager.get_undo_description()
         if self.command_manager.undo():
-            self._reconcile_translation_session_after_history(before_texts)
+            self._reconcile_translation_session_after_history(
+                before_texts, from_history=True
+            )
             self.subtitle_list.refresh(preserve_selection=True)
             self._update_editor_after_change()
             self._update_title()
@@ -2946,13 +2959,15 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.editor_panel.flush_pending_changes()
         _reset_coalesce(self.command_manager)
         before_texts = (
-            {id(e): e.text for e in self.document.entries}
+            {self._entry_session_key(e): e.text for e in self.document.entries}
             if self.document is not None and self._translation_session.is_active
             else None
         )
         desc = self.command_manager.get_redo_description()
         if self.command_manager.redo():
-            self._reconcile_translation_session_after_history(before_texts)
+            self._reconcile_translation_session_after_history(
+                before_texts, from_history=True
+            )
             self.subtitle_list.refresh(preserve_selection=True)
             self._update_editor_after_change()
             self._update_title()
@@ -3119,19 +3134,116 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         )
         save_preferences(self._preferences, config_dir)
 
+    def _entry_session_key(self, entry):
+        """Return the stable tracking key for ``entry`` in the active session."""
+        return getattr(self._translation_session, "entry_key", id)(entry)
+
+    def _cue_has_meaningful_reference(self, entry, index: int) -> bool:
+        """Return True when ``entry`` has a meaningful original reference to display."""
+        if not self._translation_session.is_active or entry is None:
+            return False
+        orig = self._translation_session.get_original_text(entry, index)
+        if orig is None:
+            return False
+        if self._translation_session.reference_path is not None:
+            return True
+        if self._translation_session.get_status(entry) != CueStatus.UNTRANSLATED:
+            return True
+        ekey = self._entry_session_key(entry)
+        return ekey in self._translated_text_by_entry and entry.text != orig
+
     def _has_meaningful_reference(self) -> bool:
         """Return True when the translation session holds meaningful reference data."""
         if self.document is None or not self._translation_session.is_active:
             return False
-        if self._translation_session.reference_path is not None:
-            return True
         for idx, entry in enumerate(self.document.entries):
-            if self._translation_session.get_status(entry) != CueStatus.UNTRANSLATED:
-                return True
-            orig = self._translation_session.get_original_text(entry, idx)
-            if orig is not None and entry.text != orig:
+            if self._cue_has_meaningful_reference(entry, idx):
                 return True
         return False
+
+    def _selected_cue_has_meaningful_reference(self) -> bool:
+        """Return True when exactly one cue is selected and has a meaningful reference."""
+        if self.document is None or not self._translation_session.is_active:
+            return False
+        positions = self.subtitle_list.get_selected_positions()
+        if len(positions) != 1:
+            return False
+        index = positions[0]
+        if not (0 <= index < len(self.document.entries)):
+            return False
+        return self._cue_has_meaningful_reference(self.document.entries[index], index)
+
+    def _sync_toggle_reference_action(self) -> None:
+        """Keep stateful win.toggle-reference sensitivity and boolean state in sync."""
+        toggle_ref_action = getattr(self, "_actions", {}).get("toggle-reference")
+        if toggle_ref_action is None:
+            return
+        in_compat = self.content_stack.get_visible_child_name() == "compatibility"
+        has_dialog = self.get_visible_dialog() is not None
+        editor_doc = (
+            self.current_view == "editor"
+            and not in_compat
+            and not has_dialog
+            and self.document is not None
+        )
+        can_toggle = editor_doc and self._selected_cue_has_meaningful_reference()
+        card_visible = (
+            self.editor_panel.reference_card.get_visible()
+            if hasattr(self.editor_panel, "reference_card")
+            else self._reference_visible
+        )
+        shown = bool(can_toggle and self._reference_visible and card_visible)
+        toggle_ref_action.set_enabled(can_toggle)
+        current_state = toggle_ref_action.get_state()
+        if current_state is None or current_state.get_boolean() != shown:
+            toggle_ref_action.set_state(GLib.Variant.new_boolean(shown))
+
+    @classmethod
+    def _command_contains_translation(cls, command) -> bool:
+        if isinstance(command, TranslateEntriesCommand):
+            return True
+        children = getattr(command, "_commands", None)
+        if children:
+            return any(cls._command_contains_translation(child) for child in children)
+        return False
+
+    def _has_translation_commands_in_history(self) -> bool:
+        """Return True if undo or redo history still contains a translation command."""
+        mgr = getattr(self, "command_manager", None)
+        if mgr is None:
+            return False
+        return any(
+            self._command_contains_translation(cmd)
+            for stack in (
+                getattr(mgr, "_undo_stack", ()),
+                getattr(mgr, "_redo_stack", ()),
+            )
+            for cmd in stack
+        )
+
+    def _maybe_cleanup_untouched_translation_session(self) -> None:
+        """Drop an empty/untouched translation session when TranslationPanel is closed."""
+        if self._is_translating():
+            return
+        if self.review_stack.get_visible_child_name() == "translation":
+            return
+        if self._has_meaningful_reference():
+            return
+        if self._has_translation_commands_in_history():
+            # Keep snapshotted originals parked silently so Redo / Undo-Revert
+            # can restore the Original Reference card and originals cleanly.
+            if self._reference_visible:
+                self._reference_visible = False
+                self._sync_editor_reference_card()
+            return
+        if self._translation_session.is_active or self._translated_text_by_entry:
+            self._translation_session.clear()
+            self._translated_text_by_entry.clear()
+            self._reference_visible = False
+            self._reference_dismissed_by_user = False
+            self._reference_hidden_while_empty = False
+            self._sync_editor_reference_card()
+            self._update_document_actions()
 
     def _hide_reference_if_unmeaningful(self) -> None:
         """Auto-hide the reference card when no meaningful reference data remains."""
@@ -3146,6 +3258,32 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._reference_hidden_while_empty = False
         self._sync_editor_reference_card()
         self._update_document_actions()
+
+    def _on_translation_run_finished(self, result):
+        """Sync reference visibility/history after a TranslationPanel run completes."""
+        if self.document is not None and result is not None and result.translations:
+            entry_count = len(self.document.entries)
+            for idx, translated_text in result.translations.items():
+                if 0 <= idx < entry_count:
+                    ekey = self._entry_session_key(self.document.entries[idx])
+                    self._translated_text_by_entry.setdefault(ekey, set()).add(
+                        translated_text
+                    )
+
+        has_outcomes = bool(
+            result is not None
+            and (result.translations or result.errors or result.skipped)
+        )
+        if has_outcomes and self._translation_session.is_active:
+            self._reference_dismissed_by_user = False
+            self._reference_hidden_while_empty = False
+            if self._has_meaningful_reference():
+                self._reference_visible = True
+            self._sync_editor_reference_card()
+            self._update_document_actions()
+            return
+
+        self._maybe_cleanup_untouched_translation_session()
 
     def _on_translation_busy_changed(self, busy: bool):
         """Sync editor reference card and window actions while translating."""
@@ -3166,14 +3304,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
     def _on_translation_panel_closed(self):
         """Return to the subtitle list and drop untouched translation sessions."""
         self._show_subtitle_list()
-        if not self._is_translating() and not self._has_meaningful_reference():
-            self._translation_session.clear()
-            self._translated_text_by_entry.clear()
-            self._reference_visible = False
-            self._reference_dismissed_by_user = False
-            self._reference_hidden_while_empty = False
-            self._sync_editor_reference_card()
-            self._update_document_actions()
+        self._maybe_cleanup_untouched_translation_session()
+        self._update_document_actions()
 
     def _on_editor_close_reference(self, _panel):
         """Hide EditorPanel's Original Reference card while keeping session originals."""
@@ -3183,15 +3315,29 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._sync_editor_reference_card()
         self._update_document_actions()
 
-    def _on_toggle_reference(self, _action, _param):
-        """Toggle visibility of EditorPanel's Original Reference card."""
-        if not (self._has_meaningful_reference() or self._reference_visible):
+    def _on_toggle_reference_change_state(self, action, value):
+        """Handle stateful win.toggle-reference state changes."""
+        if not self._selected_cue_has_meaningful_reference():
+            self._sync_toggle_reference_action()
             return
-        self._reference_visible = not self._reference_visible
-        self._reference_dismissed_by_user = not self._reference_visible
+        desired = bool(value.get_boolean())
+        self._reference_visible = desired
+        self._reference_dismissed_by_user = not desired
         self._reference_hidden_while_empty = False
+        action.set_state(GLib.Variant.new_boolean(desired))
         self._sync_editor_reference_card()
         self._update_document_actions()
+
+    def _on_toggle_reference(self, _action, _param):
+        """Toggle visibility of EditorPanel's Original Reference card."""
+        toggle_ref_action = self._actions.get("toggle-reference")
+        if toggle_ref_action is None or not toggle_ref_action.get_enabled():
+            return
+        current = toggle_ref_action.get_state()
+        desired = not (current.get_boolean() if current is not None else self._reference_visible)
+        self._on_toggle_reference_change_state(
+            toggle_ref_action, GLib.Variant.new_boolean(desired)
+        )
 
     def _ensure_translation_panel(
         self, show: bool = True, *, force_selected_scope: bool = False
@@ -3243,6 +3389,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 on_clear_reference=lambda: self._on_clear_reference(None, None),
                 on_before_action=self.editor_panel.flush_pending_changes,
                 on_session_changed=self._on_translation_session_changed,
+                on_run_finished=self._on_translation_run_finished,
                 on_busy_changed=self._on_translation_busy_changed,
                 on_close=self._on_translation_panel_closed,
             )
@@ -3290,6 +3437,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             return
         if self._has_meaningful_reference() and not self._reference_dismissed_by_user:
             self._reference_visible = True
+            self._reference_hidden_while_empty = False
         self._ensure_translation_panel(show=True)
 
     def _on_translate_selected(self, _action, _param):
@@ -3298,6 +3446,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             return
         if self._has_meaningful_reference() and not self._reference_dismissed_by_user:
             self._reference_visible = True
+            self._reference_hidden_while_empty = False
         self._ensure_translation_panel(show=True, force_selected_scope=True)
 
     def _on_editor_translate_cue(self, _panel):
@@ -3356,7 +3505,10 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         for idx in cmd.changed_indices:
             if 0 <= idx < entry_count:
                 entry = self.document.entries[idx]
-                self._translated_text_by_entry[id(entry)] = entry.text
+                ekey = self._entry_session_key(entry)
+                self._translated_text_by_entry.setdefault(ekey, set()).add(entry.text)
+                if self._translation_session.is_active:
+                    self._translation_session.mark_translated(entry)
 
         self._reference_dismissed_by_user = False
         self._reference_hidden_while_empty = False
@@ -3432,16 +3584,21 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
         if self._translation_session.get_status(entry) != CueStatus.UNTRANSLATED:
             self._translation_session.mark_reverted(entry)
+            ekey = self._entry_session_key(entry)
+            self._translated_text_by_entry.pop(ekey, None)
             self._hide_reference_if_unmeaningful()
             self._sync_editor_reference_card()
+            self._maybe_cleanup_untouched_translation_session()
             self._update_document_actions()
             if self._translation_panel is not None:
                 self._translation_panel.refresh()
+            return True
         return False
 
     def _sync_editor_reference_card(self) -> None:
         """Update EditorPanel's read-only Original Reference card for the selected cue."""
         if not hasattr(self.editor_panel, "set_reference_text"):
+            self._sync_toggle_reference_action()
             return
         if (
             not self._reference_visible
@@ -3449,22 +3606,31 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             or self.document is None
         ):
             self.editor_panel.clear_reference()
+            self._sync_toggle_reference_action()
             return
 
         positions = self.subtitle_list.get_selected_positions()
         if len(positions) != 1:
             self.editor_panel.clear_reference()
+            self._sync_toggle_reference_action()
             return
 
         index = positions[0]
         if not (0 <= index < len(self.document.entries)):
             self.editor_panel.clear_reference()
+            self._sync_toggle_reference_action()
             return
 
         entry = self.document.entries[index]
+        if not self._cue_has_meaningful_reference(entry, index):
+            self.editor_panel.clear_reference()
+            self._sync_toggle_reference_action()
+            return
+
         orig = self._translation_session.get_original_text(entry, index)
         if orig is None:
             self.editor_panel.clear_reference()
+            self._sync_toggle_reference_action()
             return
 
         status = self._translation_session.get_status(entry)
@@ -3476,7 +3642,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if ref_path
             else _("Original Reference")
         )
-        can_revert = entry.text != orig
+        can_revert = (entry.text != orig) or (
+            status in (CueStatus.TRANSLATED, CueStatus.EDITED)
+        )
         self.editor_panel.set_reference_text(
             orig,
             title=title,
@@ -3486,40 +3654,77 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             can_translate=True,
             can_revert=can_revert,
         )
+        self._sync_toggle_reference_action()
 
     def _reconcile_translation_session_after_history(
-        self, before_texts: dict[int, str] | None
+        self,
+        before_texts: dict[object, str] | None,
+        *,
+        from_history: bool = True,
     ) -> None:
-        """Keep per-cue translation status aligned with entry text after undo/redo."""
+        """Keep per-cue translation status aligned with entry text after edits/undo/redo."""
         if (
             before_texts is None
             or not self._translation_session.is_active
             or self.document is None
         ):
             return
+
+        has_external_ref = self._translation_session.reference_path is not None
+        any_text_changed = False
+        current_keys: set[object] = set()
+
         for idx, entry in enumerate(self.document.entries):
-            eid = id(entry)
-            if before_texts.get(eid) == entry.text:
+            ekey = self._entry_session_key(entry)
+            current_keys.add(ekey)
+            if before_texts.get(ekey) == entry.text:
                 continue
+            any_text_changed = True
             orig = self._translation_session.get_original_text(entry, idx)
             if orig is None:
                 continue
+            status = self._translation_session.get_status(entry)
+            translated_versions = self._translated_text_by_entry.get(ekey)
+            if from_history:
+                is_tracked = (
+                    has_external_ref
+                    or bool(translated_versions)
+                    or status != CueStatus.UNTRANSLATED
+                )
+            else:
+                is_tracked = has_external_ref or status != CueStatus.UNTRANSLATED
+            if not is_tracked:
+                continue
             if entry.text == orig:
                 self._translation_session.mark_reverted(entry)
-            elif self._translated_text_by_entry.get(eid) == entry.text:
+            elif translated_versions and entry.text in translated_versions:
                 self._translation_session.mark_translated(entry)
             else:
                 self._translation_session.mark_edited(entry)
 
+        entries_removed = bool(set(before_texts.keys()) - current_keys)
+        if not any_text_changed and not entries_removed:
+            return
+
         if self._has_meaningful_reference():
             if (
-                self._reference_hidden_while_empty
+                from_history
+                and self._reference_hidden_while_empty
                 and not self._reference_dismissed_by_user
             ):
                 self._reference_visible = True
                 self._reference_hidden_while_empty = False
         else:
             self._hide_reference_if_unmeaningful()
+            if (
+                not from_history
+                and not has_external_ref
+                and not self._has_translation_commands_in_history()
+            ):
+                # Keep untouched panel snapshot aligned with pre-translation edits.
+                self._translation_session.snapshot_document(
+                    self.document, preserve_existing=False
+                )
 
     def _on_export_translated(self, _action, _param):
         """Open a Save dialog to export a translated copy without changing file_path."""
@@ -3757,10 +3962,18 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 self._show_error(_("Unsupported reference subtitle format"))
                 return False
 
-            self._translated_text_by_entry.clear()
-            self._translation_session.load_external_reference(
+            if not ref_doc.entries or not self.document.entries:
+                self._show_toast(_("Reference subtitle has no matching entries"))
+                return False
+
+            matched = self._translation_session.load_external_reference(
                 self.document, ref_doc, file_path
             )
+            if matched == 0:
+                self._show_toast(_("Reference subtitle has no matching entries"))
+                return False
+
+            self._translated_text_by_entry.clear()
             self._reference_dismissed_by_user = False
             self._reference_hidden_while_empty = False
             self._reference_visible = True
@@ -3972,7 +4185,15 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if command is None or not getattr(command, "changed", True):
             return False
         _reset_coalesce(self.command_manager)
+        before_texts = (
+            {self._entry_session_key(e): e.text for e in self.document.entries}
+            if self.document is not None and self._translation_session.is_active
+            else None
+        )
         self.command_manager.execute(command)
+        self._reconcile_translation_session_after_history(
+            before_texts, from_history=False
+        )
         self.subtitle_list.refresh(preserve_selection=True)
         if selected_position is not None:
             self.subtitle_list.select_entry(selected_position)
@@ -5117,12 +5338,27 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             entry = self.document.entries[position]
             orig = self._translation_session.get_original_text(entry, position)
             if orig is not None:
-                if new_text == orig:
-                    self._translation_session.mark_reverted(entry)
-                    self._hide_reference_if_unmeaningful()
-                else:
-                    self._translation_session.mark_edited(entry)
-                self._sync_editor_reference_card()
+                ekey = self._entry_session_key(entry)
+                status = self._translation_session.get_status(entry)
+                has_external_ref = self._translation_session.reference_path is not None
+                translated_versions = self._translated_text_by_entry.get(ekey)
+                if has_external_ref or status != CueStatus.UNTRANSLATED:
+                    if new_text == orig:
+                        self._translation_session.mark_reverted(entry)
+                        self._hide_reference_if_unmeaningful()
+                    elif translated_versions and new_text in translated_versions:
+                        self._translation_session.mark_translated(entry)
+                    else:
+                        self._translation_session.mark_edited(entry)
+                    self._sync_editor_reference_card()
+                elif (
+                    not self._has_meaningful_reference()
+                    and not self._has_translation_commands_in_history()
+                ):
+                    # Keep untouched panel snapshot aligned with pre-translation edits.
+                    self._translation_session.snapshot_document(
+                        self.document, preserve_existing=False
+                    )
 
         self.subtitle_list.refresh_entry(position)
         self._update_title()
@@ -5645,7 +5881,15 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         _reset_coalesce(self.command_manager)
         command = cmds[0] if len(cmds) == 1 else CompositeCommand(
             cmds, _("Fix compatibility issue"))
+        before_texts = (
+            {self._entry_session_key(e): e.text for e in self.document.entries}
+            if self.document is not None and self._translation_session.is_active
+            else None
+        )
         self.command_manager.execute(command)
+        self._reconcile_translation_session_after_history(
+            before_texts, from_history=False
+        )
         self.document.modified = True
         self.subtitle_list.refresh(preserve_selection=True)
         self._update_editor_after_change()
@@ -5762,7 +6006,15 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         _reset_coalesce(self.command_manager)
         command = cmds[0] if len(cmds) == 1 else CompositeCommand(
             cmds, _("Fix all compatibility issues"))
+        before_texts = (
+            {self._entry_session_key(e): e.text for e in self.document.entries}
+            if self.document is not None and self._translation_session.is_active
+            else None
+        )
         self.command_manager.execute(command)
+        self._reconcile_translation_session_after_history(
+            before_texts, from_history=False
+        )
         self.document.modified = True
         self.subtitle_list.refresh(preserve_selection=True)
         self._update_editor_after_change()

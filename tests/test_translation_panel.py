@@ -972,6 +972,11 @@ class TestTranslationPanelReviewAndLifecycle:
         session1.snapshot_document(doc1)
 
         panel, recorder = panel_factory(document=doc1, session=session1)
+        # Untouched snapshot keeps Clear Ref disabled until meaningful data exists.
+        assert panel.clear_reference_button.get_sensitive() is False
+
+        session1.mark_translated(doc1.entries[0])
+        panel.refresh()
         assert panel.clear_reference_button.get_sensitive() is True
 
         panel.load_reference_button.emit("clicked")
@@ -981,6 +986,13 @@ class TestTranslationPanelReviewAndLifecycle:
         assert recorder["exported"] == 1
         assert recorder["clear_ref"] == 1
         assert recorder["before_action"] == 3
+
+        # External reference file also enables Clear Ref even before translating.
+        ref_doc = _doc(_cue("External ref 1"))
+        session_ext = TranslationSession()
+        session_ext.load_external_reference(doc1, ref_doc, "/tmp/ref.srt")
+        panel.set_document(doc1, session_ext)
+        assert panel.clear_reference_button.get_sensitive() is True
 
         # Switch to a fresh document & inactive session
         doc2 = _doc(_cue("Doc 2 A"), _cue("Doc 2 B"))
@@ -1421,5 +1433,95 @@ class TestTranslationPanelMultiSelection:
             solo_rows[0].check_button.set_active(True)
             assert minimal.get_selected_indices() == [0]
             assert minimal.selected_scope == "selected"
+        finally:
+            win.destroy()
+
+    def test_toggle_reference_button_wiring_and_standalone_callback(
+        self, panel_factory, clean_secret_store
+    ):
+        panel, _recorder = panel_factory()
+        btn = panel.toggle_reference_button
+        assert btn.get_icon_name() == "view-reveal-symbolic"
+        assert btn.get_focus_on_click() is False
+        assert btn.has_css_class("flat")
+        assert btn.get_action_name() == "win.toggle-reference"
+        assert "Original Reference" in (btn.get_tooltip_text() or "")
+
+        # Standalone callback mode syncs without feedback loops and emits user toggles.
+        toggled_values: list[bool] = []
+        win = Gtk.Window()
+        try:
+            standalone = TranslationPanel(
+                win,
+                _doc(_cue("One")),
+                TranslationSession(),
+                TranslationSettings(),
+                secret_store=clean_secret_store,
+                on_toggle_reference=toggled_values.append,
+            )
+            win.set_child(standalone)
+            sbtn = standalone.toggle_reference_button
+            assert sbtn.get_action_name() is None
+            standalone.set_reference_toggle_state(True, sensitive=True)
+            assert sbtn.get_active() is True
+            assert sbtn.get_sensitive() is True
+            assert toggled_values == []
+
+            sbtn.set_active(False)
+            assert toggled_values == [False]
+            sbtn.set_active(True)
+            assert toggled_values == [False, True]
+        finally:
+            win.destroy()
+
+    def test_worker_finished_flushes_before_marking_and_calls_on_run_finished(
+        self, clean_secret_store
+    ):
+        doc = _doc(_cue("Hello"))
+        session = TranslationSession()
+        events: list[str] = []
+        finished_results: list[TranslationRunResult] = []
+
+        class InstantService:
+            def translate_document(self, document, settings, *, indices=None, **_kwargs):
+                return TranslationRunResult(translations={0: "[ES] Hello"})
+
+        def on_before():
+            events.append(f"flush:{session.get_status(doc.entries[0]).value}")
+
+        def on_apply(translations, rtl_styles, description):
+            events.append(f"apply:{session.get_status(doc.entries[0]).value}")
+            doc.entries[0].text = translations[0]
+
+        win = Gtk.Window()
+        try:
+            panel = TranslationPanel(
+                win,
+                doc,
+                session,
+                TranslationSettings(),
+                secret_store=clean_secret_store,
+                service=InstantService(),
+                on_before_action=on_before,
+                on_apply_translations=on_apply,
+                on_run_finished=lambda res: (
+                    events.append("run_finished"),
+                    finished_results.append(res),
+                ),
+            )
+            win.set_child(panel)
+            assert panel.start_translation() is True
+            _wait_until(lambda: not panel.is_running)
+
+            # First flush is in _begin_translation; second flush in _on_worker_finished
+            # runs BEFORE mark_translated and on_apply_translations.
+            assert events == [
+                "flush:untranslated",
+                "flush:untranslated",
+                "apply:translated",
+                "run_finished",
+            ]
+            assert len(finished_results) == 1
+            assert finished_results[0].translations == {0: "[ES] Hello"}
         finally:
             win.destroy()

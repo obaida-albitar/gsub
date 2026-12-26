@@ -223,7 +223,9 @@ class TranslationPanel(Gtk.Box):
         on_clear_reference: Optional[Callable[[], None]] = None,
         on_before_action: Optional[Callable[[], None]] = None,
         on_session_changed: Optional[Callable[[], None]] = None,
+        on_run_finished: Optional[Callable[[TranslationRunResult], None]] = None,
         on_busy_changed: Optional[Callable[[bool], None]] = None,
+        on_toggle_reference: Optional[Callable[[bool], None]] = None,
         on_close: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -253,7 +255,9 @@ class TranslationPanel(Gtk.Box):
         self.on_clear_reference = on_clear_reference
         self.on_before_action = on_before_action
         self.on_session_changed = on_session_changed
+        self.on_run_finished = on_run_finished
         self.on_busy_changed = on_busy_changed
+        self.on_toggle_reference = on_toggle_reference
         self.on_close = on_close
 
         self._provider_ids = list(PROVIDER_ORDER)
@@ -277,6 +281,7 @@ class TranslationPanel(Gtk.Box):
         self._last_accent_row: Optional[Gtk.ListBoxRow] = None
 
         self._updating_settings: bool = False
+        self._syncing_reference_toggle: bool = False
         self._applying: bool = False
         self._running: bool = False
         self._cancelling: bool = False
@@ -323,6 +328,23 @@ class TranslationPanel(Gtk.Box):
         title = Gtk.Label(label=_("Translate Subtitles"), xalign=0, hexpand=True)
         title.add_css_class("heading")
         header.append(title)
+
+        self.toggle_reference_button = Gtk.ToggleButton(
+            icon_name="view-reveal-symbolic",
+            tooltip_text=_("Show / Hide Original Reference (Ctrl+Alt+R)"),
+            focus_on_click=False,
+        )
+        self.toggle_reference_button.add_css_class("flat")
+        self.toggle_reference_button.update_property(
+            [Gtk.AccessibleProperty.LABEL], [_("Show / Hide Original Reference")]
+        )
+        if callable(self.on_toggle_reference):
+            self.toggle_reference_button.connect(
+                "toggled", self._on_toggle_reference_toggled
+            )
+        else:
+            self.toggle_reference_button.set_action_name("win.toggle-reference")
+        header.append(self.toggle_reference_button)
 
         self.preferences_button = Gtk.Button(
             icon_name="emblem-system-symbolic",
@@ -852,6 +874,27 @@ class TranslationPanel(Gtk.Box):
         if callable(self.on_clear_reference):
             self.on_clear_reference()
 
+    def _on_toggle_reference_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._syncing_reference_toggle:
+            return
+        if callable(self.on_toggle_reference):
+            self.on_toggle_reference(button.get_active())
+
+    def set_reference_toggle_state(
+        self, active: bool, *, sensitive: Optional[bool] = None
+    ) -> None:
+        """Sync standalone ``toggle_reference_button`` without emitting ``toggled``."""
+        if self.toggle_reference_button.get_action_name():
+            return
+        self._syncing_reference_toggle = True
+        try:
+            if self.toggle_reference_button.get_active() != bool(active):
+                self.toggle_reference_button.set_active(bool(active))
+            if sensitive is not None:
+                self.toggle_reference_button.set_sensitive(bool(sensitive))
+        finally:
+            self._syncing_reference_toggle = False
+
     def _on_scope_changed(self, *_args) -> None:
         self._sync_translate_button()
 
@@ -1266,6 +1309,15 @@ class TranslationPanel(Gtk.Box):
                 self.on_busy_changed(False)
             return GLib.SOURCE_REMOVE
 
+        # Flush any pending debounced editor edits BEFORE marking statuses so a
+        # late mid-run edit flush never overwrites CueStatus.TRANSLATED with EDITED.
+        self._before_action()
+        if run_document is not self.document or run_session is not self.session:
+            self._sync_running_ui()
+            if callable(self.on_busy_changed):
+                self.on_busy_changed(False)
+            return GLib.SOURCE_REMOVE
+
         # 1. Remap results onto live entry indices by object identity (skipping
         #    any cues deleted mid-run) and update session statuses before apply.
         live_index_by_id = {
@@ -1334,6 +1386,8 @@ class TranslationPanel(Gtk.Box):
         self._sync_running_ui()
         if callable(self.on_busy_changed):
             self.on_busy_changed(False)
+        if callable(self.on_run_finished):
+            self.on_run_finished(result)
         if callable(self.on_session_changed):
             self.on_session_changed()
         self.refresh()
@@ -1458,6 +1512,20 @@ class TranslationPanel(Gtk.Box):
             self.translate_button.set_sensitive(has_entries)
             self.translate_button.set_tooltip_text(None)
 
+    def _session_has_meaningful_reference(self) -> bool:
+        """Return True when the active session holds real reference/status data."""
+        if self.document is None or self.session is None or not self.session.is_active:
+            return False
+        if self.session.reference_path is not None:
+            return any(
+                self.session.get_original_text(entry, idx) is not None
+                for idx, entry in enumerate(self.document.entries)
+            )
+        return any(
+            self.session.get_status(entry) != CueStatus.UNTRANSLATED
+            for entry in self.document.entries
+        )
+
     def _sync_action_sensitivity(self) -> None:
         has_doc = self.document is not None
         has_entries = bool(has_doc and self.document.entries)
@@ -1476,7 +1544,7 @@ class TranslationPanel(Gtk.Box):
         self.load_reference_button.set_sensitive(has_doc and not running)
         self.export_button.set_sensitive(has_entries and not running)
         self.clear_reference_button.set_sensitive(
-            bool(self.session is not None and self.session.is_active) and not running
+            self._session_has_meaningful_reference() and not running
         )
 
     # ------------------------------------------------------------------

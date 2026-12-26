@@ -104,6 +104,7 @@ SHORTCUTS = (
     Shortcut("win.rebalance-text", ("<Primary><Shift>b",), N_("Rebalance Subtitle Text"), SECTION_EDITING),
     Shortcut("win.quality-check", ("<Primary><Shift>q",), N_("Subtitle Quality Check"), SECTION_EDITING),
     Shortcut("win.translate", ("<Primary><Alt>t",), N_("Translate Subtitles"), SECTION_EDITING),
+    Shortcut("win.toggle-reference", ("<Primary><Alt>r",), N_("Show / Hide Original Reference"), SECTION_EDITING),
     Shortcut("win.move-up", ("<Primary>Up",), N_("Move Up"), SECTION_EDITING),
     Shortcut("win.move-down", ("<Primary>Down",), N_("Move Down"), SECTION_EDITING),
     Shortcut(None, ("Menu", "<Shift>F10"), N_("Open Subtitle Row Menu"), SECTION_EDITING),
