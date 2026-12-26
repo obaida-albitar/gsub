@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, fields
+import gc
 import io
 import json
 import os
+import pickle
 import stat
 import threading
 import urllib.error
@@ -14,12 +17,18 @@ import urllib.parse
 import pytest
 
 from gsub.commands import (
+    AddEntryCommand,
     BatchTranslateCommand,
     CommandManager,
+    DuplicateEntryCommand,
+    MoveEntriesCommand,
+    MoveEntryCommand,
     TranslateEntriesCommand,
 )
 from gsub.commands.batch_commands import prune_batch_history
+from gsub.commands.text_commands import MergeEntriesCommand, SplitEntryCommand
 from gsub.models import ASSStyle, SubtitleDocument, SubtitleEntry, SubtitleFormat, TimeCode
+from gsub.recovery import document_from_dict, document_to_dict
 from gsub.preferences import AppPreferences, load_preferences, save_preferences
 from gsub.translation import (
     AuthError,
@@ -979,8 +988,306 @@ def test_translation_session_snapshot_edits_and_external_alignment():
     assert session.get_original_text(t0) == "Early Ref"
     assert session.get_original_text(t1) == "Mid Ref"
     assert session.get_original_text(t2) == "Mid Ref"  # nearest by time distance
-    # Index fallback works even for a newly constructed entry object
+    # Index fallback works when entry is None
     assert session.get_original_text(None, index=0) == "Early Ref"
+
+
+@pytest.mark.unit
+def test_translation_session_no_index_fallback_for_live_untracked_entry():
+    doc = SubtitleDocument(format=SubtitleFormat.SRT)
+    e0 = _make_entry(1, 0, 2000, "Original line 0")
+    e1 = _make_entry(2, 2500, 4500, "Original line 1")
+    doc.entries = [e0, e1]
+
+    session = TranslationSession()
+    session.snapshot_document(doc)
+    e0.text = "[ES] Original line 0"
+    session.mark_translated(e0)
+
+    cm = CommandManager()
+    # Insert a new cue at index 0 (shifts e0 to index 1)
+    inserted = _make_entry(1, 0, 500, "Brand new cue")
+    cm.execute(AddEntryCommand(doc, inserted, position=0))
+    assert doc.entries[0] is inserted
+    assert doc.entries[1] is e0
+
+    # Untracked live entry MUST NOT inherit shifted index 0's original text
+    assert session.get_original_text(inserted, 0) is None
+    assert session.get_status(inserted) is CueStatus.UNTRANSLATED
+    # Read-only lookup must not register a finalizer for untracked entries
+    assert session.entry_key(inserted) not in session._finalizers
+
+    # Explicit index-only lookup (entry=None) still resolves _originals_by_index
+    assert session.get_original_text(None, 0) == "Original line 0"
+    # Shifted original entry still resolves by identity at its new index
+    assert session.get_original_text(e0, 1) == "Original line 0"
+    assert session.get_status(e0) is CueStatus.TRANSLATED
+
+    # Duplicate cue at index 1 (e0) -> duplicated cue at index 2 is untracked
+    cm.execute(DuplicateEntryCommand(doc, 1))
+    duplicated = doc.entries[2]
+    assert duplicated is not e0
+    assert session.entry_key(duplicated) != session.entry_key(e0)
+    assert session.get_original_text(duplicated, 2) is None
+    assert session.get_original_text(duplicated, 0) is None
+    assert session.get_status(duplicated) is CueStatus.UNTRANSLATED
+
+
+@pytest.mark.unit
+def test_translation_session_entry_key_prevents_gc_aba_collision_and_evicts():
+    doc = SubtitleDocument(format=SubtitleFormat.SRT)
+    deleted_count = 60
+    doc.entries = [
+        _make_entry(i + 1, i * 1000, (i + 1) * 1000, f"Old cue {i}")
+        for i in range(deleted_count)
+    ]
+
+    session = TranslationSession()
+    session.snapshot_document(doc)
+    old_keys = set()
+    for i, entry in enumerate(doc.entries):
+        key = session.entry_key(entry)
+        assert key == TranslationSession.entry_key(entry)
+        assert isinstance(key, int)
+        old_keys.add(key)
+        if i % 3 == 0:
+            session.mark_translated(entry)
+        elif i % 3 == 1:
+            session.mark_failed(entry, f"Err {i}")
+        else:
+            session.mark_edited(entry)
+
+    assert len(old_keys) == deleted_count
+    assert len(session._originals_by_id) == deleted_count
+    assert len(session._finalizers) == deleted_count
+
+    # Drop all strong references to the deleted entries and force GC
+    doc.entries.clear()
+    del entry
+    gc.collect()
+
+    # Finalizers evicted deleted entry state (no unbounded memory growth)
+    assert len(session._originals_by_id) == 0
+    assert len(session._status_by_id) == 0
+    assert len(session._errors_by_id) == 0
+    assert len(session._finalizers) == 0
+
+    # Allocate 250 fresh SubtitleEntry objects (likely reusing freed addresses)
+    fresh_entries = [
+        _make_entry(i + 1, i * 500, (i + 1) * 500, f"New cue {i}")
+        for i in range(250)
+    ]
+    fresh_keys = {session.entry_key(e) for e in fresh_entries}
+    assert len(fresh_keys) == 250
+    assert fresh_keys.isdisjoint(old_keys)
+
+    for idx, fresh in enumerate(fresh_entries):
+        assert session.get_original_text(fresh, idx) is None
+        assert session.get_status(fresh) is CueStatus.UNTRANSLATED
+        assert session.get_error(fresh) == ""
+
+    # Fallback key handling for slotted weakrefable objects and primitives
+    class _SlottedEntry:
+        __slots__ = ("text", "__weakref__")
+
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    slotted = _SlottedEntry("Custom")
+    slotted_key = session.entry_key(slotted)
+    assert isinstance(slotted_key, int)
+    assert slotted_key not in fresh_keys
+    session.mark_translated(slotted)
+    assert session.get_status(slotted) is CueStatus.TRANSLATED
+    del slotted
+    gc.collect()
+    assert slotted_key not in session._status_by_id
+
+    # Non-weakrefable primitive fallback stays disjoint from monotonic ints
+    none_key = TranslationSession.entry_key(None)
+    assert isinstance(none_key, str)
+    assert none_key not in fresh_keys
+
+    # Clearing a session detaches remaining finalizers cleanly
+    keep = _make_entry(1, 0, 1000, "Keep")
+    session.mark_translated(keep)
+    assert len(session._finalizers) == 1
+    session.clear()
+    assert len(session._finalizers) == 0
+    assert session.is_active is False
+
+
+@pytest.mark.unit
+@pytest.mark.command
+def test_move_split_merge_undo_preserves_session_identity_and_model_invariants():
+    doc = SubtitleDocument(format=SubtitleFormat.SRT, modified=True)
+    e0 = _make_entry(1, 0, 4000, "Hello world")
+    e1 = _make_entry(2, 5000, 9000, "How are you?")
+    e2 = _make_entry(3, 10000, 14000, "Good night")
+    doc.entries = [e0, e1, e2]
+
+    # Model invariants: _tracking_token never leaks into equality, repr, fields,
+    # asdict, pickle, or crash-recovery serialization
+    clone_same_data = _make_entry(1, 0, 4000, "Hello world")
+    assert e0 == clone_same_data
+    assert TranslationSession.entry_key(e0) != TranslationSession.entry_key(clone_same_data)
+    assert "_tracking_token" not in repr(e0)
+    assert "_tracking_token" not in {f.name for f in fields(SubtitleEntry)}
+    assert "_tracking_token" not in asdict(e0)
+    assert asdict(e0) == asdict(clone_same_data)
+    recovered = document_from_dict(document_to_dict(doc))
+    assert asdict(recovered) == asdict(doc)
+    unpickled = pickle.loads(pickle.dumps(e0))
+    assert unpickled == e0
+    assert TranslationSession.entry_key(unpickled) == TranslationSession.entry_key(e0)
+    deep_copy = deepcopy(e0)
+    assert TranslationSession.entry_key(deep_copy) == TranslationSession.entry_key(e0)
+    del clone_same_data, recovered, unpickled, deep_copy
+
+    session = TranslationSession()
+    session.snapshot_document(doc)
+    k0 = session.entry_key(e0)
+    k1 = session.entry_key(e1)
+    k2 = session.entry_key(e2)
+
+    e0.text = "[ES] Hello world"
+    e1.text = "[ES] How are you?"
+    e2.text = "[ES] Good night"
+    session.mark_translated(e0)
+    session.mark_edited(e1)
+    session.mark_failed(e2, "HTTP 429")
+
+    cm = CommandManager()
+
+    # 1. Move cue 0 -> index 1, then Split at index 1, force GC, then Undo Split
+    cm.execute(MoveEntryCommand(doc, 0, 1))
+    assert [e.text for e in doc.entries] == [
+        "[ES] How are you?",
+        "[ES] Hello world",
+        "[ES] Good night",
+    ]
+    assert session.entry_key(doc.entries[1]) == k0
+
+    cm.execute(SplitEntryCommand(doc, 1, 10, split_ms=2000))
+    assert len(doc.entries) == 4
+    left_half, right_half = doc.entries[1], doc.entries[2]
+    assert session.entry_key(left_half) not in {k0, k1, k2}
+    assert session.entry_key(right_half) not in {k0, k1, k2}
+    assert session.entry_key(left_half) != session.entry_key(right_half)
+    # Neither split half falsely inherits cue #0's or cue #1's original/status
+    assert session.get_original_text(left_half, 1) is None
+    assert session.get_original_text(right_half, 2) is None
+    assert session.get_status(left_half) is CueStatus.UNTRANSLATED
+    assert session.get_status(right_half) is CueStatus.UNTRANSLATED
+
+    # Drop local ref to original e0 and force GC while split snapshot sits on undo stack
+    del e0
+    gc.collect()
+
+    # Undo Split must restore exact original key, reference text, and status!
+    assert cm.undo() is True
+    assert len(doc.entries) == 3
+    restored_0 = doc.entries[1]
+    assert restored_0.text == "[ES] Hello world"
+    assert session.entry_key(restored_0) == k0
+    assert session.get_original_text(restored_0, 1) == "Hello world"
+    assert session.get_status(restored_0) is CueStatus.TRANSLATED
+
+    # Redo + Undo again keeps stable identity across repeated history transitions
+    assert cm.redo() is True
+    assert session.entry_key(doc.entries[1]) == session.entry_key(left_half)
+    assert session.entry_key(doc.entries[2]) == session.entry_key(right_half)
+    assert cm.undo() is True
+    assert session.entry_key(doc.entries[1]) == k0
+    assert session.get_original_text(doc.entries[1], 1) == "Hello world"
+    assert session.get_status(doc.entries[1]) is CueStatus.TRANSLATED
+
+    # 2. MoveEntriesCommand + MergeEntriesCommand + GC + Undo Merge
+    cm.execute(MoveEntriesCommand(doc, [1], -1))
+    assert session.entry_key(doc.entries[0]) == k0
+    assert session.entry_key(doc.entries[1]) == k1
+
+    cm.execute(MergeEntriesCommand(doc, [1, 2]))
+    assert len(doc.entries) == 2
+    merged_entry = doc.entries[1]
+    assert session.entry_key(merged_entry) not in {k0, k1, k2}
+    assert session.get_original_text(merged_entry, 1) is None
+    assert session.get_status(merged_entry) is CueStatus.UNTRANSLATED
+
+    # Drop local refs to e1, e2 and force GC while merged snapshot sits on undo stack
+    del e1, e2
+    gc.collect()
+
+    assert cm.undo() is True
+    assert len(doc.entries) == 3
+    restored_1, restored_2 = doc.entries[1], doc.entries[2]
+    assert session.entry_key(restored_1) == k1
+    assert session.get_original_text(restored_1, 1) == "How are you?"
+    assert session.get_status(restored_1) is CueStatus.EDITED
+
+    assert session.entry_key(restored_2) == k2
+    assert session.get_original_text(restored_2, 2) == "Good night"
+    assert session.get_status(restored_2) is CueStatus.FAILED
+    assert session.get_error(restored_2) == "HTTP 429"
+
+
+@pytest.mark.unit
+def test_load_external_reference_empty_file_does_not_activate_or_clobber():
+    doc = SubtitleDocument(format=SubtitleFormat.SRT)
+    e0 = _make_entry(1, 0, 1500, "Hello")
+    e1 = _make_entry(2, 2000, 3500, "World")
+    doc.entries = [e0, e1]
+
+    empty_ref = SubtitleDocument(format=SubtitleFormat.SRT)
+    assert empty_ref.entries == []
+
+    # 1. Inactive session stays inactive when given an empty external reference
+    session = TranslationSession()
+    matched = session.load_external_reference(doc, empty_ref, ref_path="/tmp/empty.srt")
+    assert matched == 0
+    assert session.is_active is False
+    assert session.reference_path is None
+    assert session.get_original_text(e0, 0) is None
+    assert session.get_original_text(None, 0) is None
+
+    # 2. Active in-place session is preserved untouched on empty external reference
+    session.snapshot_document(doc)
+    e0.text = "مرحبا"
+    session.mark_translated(e0)
+    matched = session.load_external_reference(doc, empty_ref, ref_path="/tmp/empty.srt")
+    assert matched == 0
+    assert session.is_active is True
+    assert session.reference_path is None
+    assert session.get_original_text(e0, 0) == "Hello"
+    assert session.get_status(e0) is CueStatus.TRANSLATED
+    assert session.get_original_text(e1, 1) == "World"
+
+    # 3. Valid external reference returns matched cue count and activates reference_path
+    valid_ref = SubtitleDocument(format=SubtitleFormat.SRT)
+    valid_ref.entries = [
+        _make_entry(1, 0, 1500, "Ext One"),
+        _make_entry(2, 2000, 3500, "Ext Two"),
+    ]
+    matched = session.load_external_reference(doc, valid_ref, ref_path="/tmp/good.srt")
+    assert matched == 2
+    assert session.is_active is True
+    assert session.reference_path == "/tmp/good.srt"
+    assert session.get_original_text(e0, 0) == "Ext One"
+
+    # 4. Loading an empty reference after a valid external reference preserves the valid one
+    matched = session.load_external_reference(doc, empty_ref, ref_path="/tmp/empty2.srt")
+    assert matched == 0
+    assert session.is_active is True
+    assert session.reference_path == "/tmp/good.srt"
+    assert session.get_original_text(e0, 0) == "Ext One"
+    assert session.get_original_text(e1, 1) == "Ext Two"
+
+    # 5. Empty target document also matches 0 cues and leaves an inactive session inactive
+    empty_doc = SubtitleDocument(format=SubtitleFormat.SRT)
+    fresh_session = TranslationSession()
+    assert fresh_session.load_external_reference(empty_doc, valid_ref, ref_path="/tmp/good.srt") == 0
+    assert fresh_session.is_active is False
+    assert fresh_session.reference_path is None
 
 
 # ---------------------------------------------------------------------------

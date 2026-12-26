@@ -41,6 +41,8 @@ class SplitEntryCommand(Command):
             split_ms = start + (end - start) * left_count / (left_count + right_count)
         cut = min(last, max(first, round(split_ms / step) * step))
         left, right = deepcopy(original), deepcopy(original)
+        left.reset_tracking_id()
+        right.reset_tracking_id()
         left.text, right.text = left_text, right_text
         left.end_time = TimeCode.from_milliseconds(cut)
         right.start_time = TimeCode.from_milliseconds(cut)
@@ -98,6 +100,7 @@ class MergeEntriesCommand(Command):
             if any(entry.effect.lower().startswith(("scroll", "banner")) for entry in entries):
                 raise ValueError("Scrolling ASS effects cannot be merged safely.")
         merged = deepcopy(entries[0])
+        merged.reset_tracking_id()
         merged.text = merge_texts([entry.text for entry in entries], document.format)
         merged.start_time = deepcopy(min(entries, key=lambda e: e.start_time.total_milliseconds).start_time)
         merged.end_time = deepcopy(max(entries, key=lambda e: e.end_time.total_milliseconds).end_time)

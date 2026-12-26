@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import threading
+import weakref
 from typing import Callable, Iterable, Optional
 
 from gsub.models import SubtitleDocument, SubtitleFormat
+from gsub.models.subtitle import _EntryIdentity, _next_entry_identity
 from gsub.parsers.ass_validator import find_styles_needing_rtl_encoding
 from gsub.quality import visible_text
 from gsub.translation.markup import (
@@ -60,20 +62,116 @@ _KNOWN_LANG_SUFFIXES: frozenset[str] = frozenset(
 )
 
 
+_FALLBACK_ENTRY_TOKENS: weakref.WeakKeyDictionary[object, _EntryIdentity] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 class TranslationSession:
     """Tracks original reference text and per-cue translation status for a document.
 
-    Keyed primarily by entry object identity (``id(entry)``) with a 0-based
-    index fallback so cue edits, insertions, and deletions keep references intact.
+    Keyed by stable monotonic entry identity keys (via :meth:`entry_key`) backed
+    by copy-preserving weakref-finalized tokens, so GC address reuse cannot
+    cause ABA collisions, undo snapshots keep identity intact, and deleted
+    entries are automatically evicted once no copies remain alive.
     """
 
     def __init__(self) -> None:
-        self._originals_by_id: dict[int, str] = {}
+        self._originals_by_id: dict[int | str, str] = {}
         self._originals_by_index: dict[int, str] = {}
-        self._status_by_id: dict[int, CueStatus] = {}
-        self._errors_by_id: dict[int, str] = {}
+        self._status_by_id: dict[int | str, CueStatus] = {}
+        self._errors_by_id: dict[int | str, str] = {}
+        self._finalizers: dict[int | str, weakref.finalize] = {}
         self._active: bool = False
         self._reference_path: Optional[str] = None
+
+    def __del__(self) -> None:
+        try:
+            finalizers = getattr(self, "_finalizers", None)
+            if finalizers:
+                for fin in list(finalizers.values()):
+                    fin.detach()
+                finalizers.clear()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _entry_token(entry: object) -> Optional[_EntryIdentity]:
+        token = getattr(entry, "_tracking_token", None)
+        if isinstance(token, _EntryIdentity):
+            return token
+        if entry is None:
+            return None
+        try:
+            existing = _FALLBACK_ENTRY_TOKENS.get(entry)
+        except TypeError:
+            existing = None
+        if existing is not None:
+            return existing
+        token = _next_entry_identity()
+        try:
+            setattr(entry, "_tracking_token", token)
+            return token
+        except (AttributeError, TypeError):
+            try:
+                _FALLBACK_ENTRY_TOKENS[entry] = token
+                return token
+            except TypeError:
+                return None
+
+    @classmethod
+    def entry_key(cls, entry: object) -> int | str:
+        """Return a stable, GC-safe tracking key for ``entry``.
+
+        Returns a unique monotonically increasing ``int`` for
+        :class:`SubtitleEntry` (and other tracked entry objects), preserved
+        across ``deepcopy`` undo snapshots and never reused after GC. Falls back
+        to a disjoint ``"obj:<id>"`` string only for non-trackable primitives.
+        """
+        token = cls._entry_token(entry)
+        if token is not None:
+            return token.id
+        return f"obj:{id(entry)}"
+
+    @staticmethod
+    def _evict_key(
+        session_ref: weakref.ref["TranslationSession"],
+        key: int | str,
+    ) -> None:
+        session = session_ref()
+        if session is None:
+            return
+        session._originals_by_id.pop(key, None)
+        session._status_by_id.pop(key, None)
+        session._errors_by_id.pop(key, None)
+        session._finalizers.pop(key, None)
+
+    def _track_entry(self, entry: object) -> int | str:
+        """Return ``entry``'s stable key and register GC eviction for its token."""
+        token = self._entry_token(entry)
+        if token is None:
+            return f"obj:{id(entry)}"
+        key = token.id
+        if key not in self._finalizers:
+            fin = weakref.finalize(
+                token,
+                self._evict_key,
+                weakref.ref(self),
+                key,
+            )
+            fin.atexit = False
+            self._finalizers[key] = fin
+        return key
+
+    def _reset_tracking_state(self) -> None:
+        old_finalizers = self._finalizers
+        self._finalizers = {}
+        for fin in old_finalizers.values():
+            fin.detach()
+        self._originals_by_id.clear()
+        self._originals_by_index.clear()
+        self._status_by_id.clear()
+        self._errors_by_id.clear()
 
     @property
     def is_active(self) -> bool:
@@ -85,10 +183,7 @@ class TranslationSession:
 
     def clear(self) -> None:
         """Reset all reference text, statuses, and errors."""
-        self._originals_by_id.clear()
-        self._originals_by_index.clear()
-        self._status_by_id.clear()
-        self._errors_by_id.clear()
+        self._reset_tracking_state()
         self._active = False
         self._reference_path = None
 
@@ -105,20 +200,17 @@ class TranslationSession:
         while newly added cues are snapshotted as ``CueStatus.UNTRANSLATED``.
         """
         if not preserve_existing:
-            self._originals_by_id.clear()
-            self._originals_by_index.clear()
-            self._status_by_id.clear()
-            self._errors_by_id.clear()
+            self._reset_tracking_state()
 
         new_by_index: dict[int, str] = {}
         for idx, entry in enumerate(document.entries):
-            eid = id(entry)
-            if preserve_existing and eid in self._originals_by_id:
-                orig = self._originals_by_id[eid]
+            ekey = self._track_entry(entry)
+            if preserve_existing and ekey in self._originals_by_id:
+                orig = self._originals_by_id[ekey]
             else:
                 orig = entry.text
-                self._originals_by_id[eid] = orig
-                self._status_by_id.setdefault(eid, CueStatus.UNTRANSLATED)
+                self._originals_by_id[ekey] = orig
+                self._status_by_id.setdefault(ekey, CueStatus.UNTRANSLATED)
             new_by_index[idx] = orig
 
         self._originals_by_index = new_by_index
@@ -131,32 +223,33 @@ class TranslationSession:
         document: SubtitleDocument,
         ref_document: SubtitleDocument,
         ref_path: Optional[str] = None,
-    ) -> None:
+    ) -> int:
         """Align cues from an external ``ref_document`` onto ``document``.
 
         Uses exact 1:1 index alignment when both documents have the same cue
         count, and best timestamp overlap (or nearest cue by time distance)
         otherwise.
+
+        Returns the number of matched cues. If either document has no entries
+        (0 matched cues), preserves existing session state unchanged and
+        returns ``0``.
         """
-        self._originals_by_id.clear()
-        self._originals_by_index.clear()
-        self._status_by_id.clear()
-        self._errors_by_id.clear()
+        doc_entries = document.entries if document is not None else []
+        ref_entries = ref_document.entries if ref_document is not None else []
+        if not doc_entries or not ref_entries:
+            return 0
+
+        self._reset_tracking_state()
         self._active = True
         self._reference_path = ref_path
 
-        doc_entries = document.entries
-        ref_entries = ref_document.entries
-        if not doc_entries or not ref_entries:
-            return
-
         if len(doc_entries) == len(ref_entries):
             for idx, (entry, ref_entry) in enumerate(zip(doc_entries, ref_entries)):
-                eid = id(entry)
-                self._originals_by_id[eid] = ref_entry.text
+                ekey = self._track_entry(entry)
+                self._originals_by_id[ekey] = ref_entry.text
                 self._originals_by_index[idx] = ref_entry.text
-                self._status_by_id[eid] = CueStatus.UNTRANSLATED
-            return
+                self._status_by_id[ekey] = CueStatus.UNTRANSLATED
+            return len(doc_entries)
 
         ref_spans = [
             (
@@ -201,60 +294,60 @@ class TranslationSession:
                         best_near_text = r_text
 
             chosen = best_overlap_text if best_overlap_text is not None else best_near_text
-            eid = id(entry)
-            self._originals_by_id[eid] = chosen
+            ekey = self._track_entry(entry)
+            self._originals_by_id[ekey] = chosen
             self._originals_by_index[idx] = chosen
-            self._status_by_id[eid] = CueStatus.UNTRANSLATED
+            self._status_by_id[ekey] = CueStatus.UNTRANSLATED
+
+        return len(doc_entries)
 
     def get_original_text(self, entry, index: Optional[int] = None) -> Optional[str]:
-        """Return original reference text for ``entry`` (with optional index fallback)."""
+        """Return original reference text for ``entry``, or by ``index`` when ``entry is None``."""
         if entry is not None:
-            eid = id(entry)
-            if eid in self._originals_by_id:
-                return self._originals_by_id[eid]
-        if index is not None and index in self._originals_by_index:
-            return self._originals_by_index[index]
+            return self._originals_by_id.get(self.entry_key(entry))
+        if index is not None:
+            return self._originals_by_index.get(index)
         return None
 
     def get_status(self, entry) -> CueStatus:
         """Return the :class:`CueStatus` for ``entry``."""
         if entry is None:
             return CueStatus.UNTRANSLATED
-        return self._status_by_id.get(id(entry), CueStatus.UNTRANSLATED)
+        return self._status_by_id.get(self.entry_key(entry), CueStatus.UNTRANSLATED)
 
     def get_error(self, entry) -> str:
         """Return the last error or skip message for ``entry``, or ``""``."""
         if entry is None:
             return ""
-        return self._errors_by_id.get(id(entry), "")
+        return self._errors_by_id.get(self.entry_key(entry), "")
 
     def mark_translated(self, entry) -> None:
-        eid = id(entry)
-        self._status_by_id[eid] = CueStatus.TRANSLATED
-        self._errors_by_id.pop(eid, None)
+        ekey = self._track_entry(entry)
+        self._status_by_id[ekey] = CueStatus.TRANSLATED
+        self._errors_by_id.pop(ekey, None)
 
     def mark_edited(self, entry) -> None:
-        eid = id(entry)
-        self._status_by_id[eid] = CueStatus.EDITED
-        self._errors_by_id.pop(eid, None)
+        ekey = self._track_entry(entry)
+        self._status_by_id[ekey] = CueStatus.EDITED
+        self._errors_by_id.pop(ekey, None)
 
     def mark_failed(self, entry, error: str) -> None:
-        eid = id(entry)
-        self._status_by_id[eid] = CueStatus.FAILED
-        self._errors_by_id[eid] = str(error)
+        ekey = self._track_entry(entry)
+        self._status_by_id[ekey] = CueStatus.FAILED
+        self._errors_by_id[ekey] = str(error)
 
     def mark_skipped(self, entry, reason: str = "") -> None:
-        eid = id(entry)
-        self._status_by_id[eid] = CueStatus.SKIPPED
+        ekey = self._track_entry(entry)
+        self._status_by_id[ekey] = CueStatus.SKIPPED
         if reason:
-            self._errors_by_id[eid] = str(reason)
+            self._errors_by_id[ekey] = str(reason)
         else:
-            self._errors_by_id.pop(eid, None)
+            self._errors_by_id.pop(ekey, None)
 
     def mark_reverted(self, entry) -> None:
-        eid = id(entry)
-        self._status_by_id[eid] = CueStatus.UNTRANSLATED
-        self._errors_by_id.pop(eid, None)
+        ekey = self._track_entry(entry)
+        self._status_by_id[ekey] = CueStatus.UNTRANSLATED
+        self._errors_by_id.pop(ekey, None)
 
     def counts(self, document: SubtitleDocument) -> dict[CueStatus, int]:
         """Return per-status cue counts across ``document.entries``."""

@@ -8,7 +8,39 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict
 from enum import Enum
 import copy
+import itertools
 import math
+
+
+_ENTRY_TRACKING_ID_COUNTER = itertools.count(1)
+
+
+class _EntryIdentity:
+    """Unique, copy-preserving identity token for a :class:`SubtitleEntry`.
+
+    Sharing the same token across ``copy.copy`` / ``copy.deepcopy`` lets undo
+    snapshots preserve entry identity while keeping weakref finalizers alive
+    until the last live copy of an entry is garbage-collected.
+    """
+
+    __slots__ = ("id", "__weakref__")
+
+    def __init__(self, entry_id: int) -> None:
+        self.id = entry_id
+
+    def __copy__(self) -> "_EntryIdentity":
+        return self
+
+    def __deepcopy__(self, memo) -> "_EntryIdentity":
+        return self
+
+    def __reduce__(self):
+        return (_EntryIdentity, (self.id,))
+
+
+def _next_entry_identity() -> _EntryIdentity:
+    """Allocate a fresh, monotonically increasing :class:`_EntryIdentity`."""
+    return _EntryIdentity(next(_ENTRY_TRACKING_ID_COUNTER))
 
 
 class SubtitleFormat(Enum):
@@ -408,6 +440,14 @@ class SubtitleEntry:
     def __post_init__(self):
         """Ensure text doesn't have leading/trailing whitespace lines."""
         self.text = self.text.strip()
+        # Non-dataclass instance attribute so dataclasses.fields/asdict,
+        # __eq__, __repr__, and recovery serialization remain unaffected.
+        self._tracking_token = _next_entry_identity()
+
+    def reset_tracking_id(self) -> int:
+        """Assign a fresh identity token (e.g. for newly derived split/merged cues)."""
+        self._tracking_token = _next_entry_identity()
+        return self._tracking_token.id
     
     @property
     def duration_ms(self) -> int:
