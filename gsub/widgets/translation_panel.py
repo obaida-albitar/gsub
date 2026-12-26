@@ -10,9 +10,10 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
 gi.require_version("Pango", "1.0")
 
-from gi.repository import Adw, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
 from gsub.bidi import detect_text_direction
 from gsub.models import SubtitleDocument, SubtitleEntry, SubtitleFormat
@@ -212,6 +213,7 @@ class TranslationPanel(Gtk.Box):
         secret_store: Optional[SecretStore] = None,
         service: Optional[TranslationService] = None,
         on_select: Optional[Callable[[int], None]] = None,
+        on_selection_changed: Optional[Callable[[list[int]], None]] = None,
         on_apply_translations: Optional[Callable[[dict[int, str], list[str], str], None]] = None,
         on_revert_cue: Optional[Callable[[int], None]] = None,
         on_settings_changed: Optional[Callable[[TranslationSettings], None]] = None,
@@ -241,6 +243,7 @@ class TranslationPanel(Gtk.Box):
         )
 
         self.on_select = on_select
+        self.on_selection_changed = on_selection_changed
         self.on_apply_translations = on_apply_translations
         self.on_revert_cue = on_revert_cue
         self.on_settings_changed = on_settings_changed
@@ -260,6 +263,10 @@ class TranslationPanel(Gtk.Box):
         self._formality_ids = [code for code, _label in _DEEPL_FORMALITY_OPTIONS]
 
         self._selected_indices: list[int] = []
+        self._selected_indices_set: set[int] = set()
+        self._last_checked_index: Optional[int] = None
+        self._shift_click_index: Optional[int] = None
+        self._syncing_checkboxes: bool = False
         self._filtered_indices: list[int] = []
         self._filter_status: Optional[CueStatus] = None
         self._current_index: Optional[int] = None
@@ -441,6 +448,7 @@ class TranslationPanel(Gtk.Box):
             [label for _code, label in _SCOPES],
             tooltip=_("Subtitles to translate"),
         )
+        self.scope_dropdown.connect("notify::selected", self._on_scope_changed)
         scope_row.append(self.scope_dropdown)
         content.append(scope_row)
 
@@ -632,6 +640,44 @@ class TranslationPanel(Gtk.Box):
         review_nav.append(self.next_button)
         content.append(review_nav)
 
+        # Compact selection toolbar for multi-line checkbox selection
+        self.selection_bar = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=6,
+            visible=False,
+        )
+        self.selection_count_label = Gtk.Label(
+            label=_("Select lines to translate"),
+            xalign=0,
+            hexpand=True,
+        )
+        self.selection_count_label.add_css_class("dim-label")
+        self.selection_count_label.add_css_class("caption")
+        self.selection_count_label.add_css_class("numeric")
+        self.selection_bar.append(self.selection_count_label)
+
+        self.select_all_button = Gtk.Button(
+            label=_("All"),
+            tooltip_text=_("Select all visible subtitles"),
+            valign=Gtk.Align.CENTER,
+            focus_on_click=False,
+        )
+        self.select_all_button.add_css_class("flat")
+        self.select_all_button.connect("clicked", self._on_select_all_clicked)
+        self.selection_bar.append(self.select_all_button)
+
+        self.select_none_button = Gtk.Button(
+            label=_("None"),
+            tooltip_text=_("Clear subtitle selection"),
+            valign=Gtk.Align.CENTER,
+            focus_on_click=False,
+            sensitive=False,
+        )
+        self.select_none_button.add_css_class("flat")
+        self.select_none_button.connect("clicked", self._on_select_none_clicked)
+        self.selection_bar.append(self.select_none_button)
+        content.append(self.selection_bar)
+
         self.cue_list_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.cue_list_box.add_css_class("boxed-list")
         self.cue_list_box.connect("row-activated", self._on_cue_row_activated)
@@ -806,6 +852,9 @@ class TranslationPanel(Gtk.Box):
         if callable(self.on_clear_reference):
             self.on_clear_reference()
 
+    def _on_scope_changed(self, *_args) -> None:
+        self._sync_translate_button()
+
     def _on_translate_or_cancel_clicked(self, _button=None) -> None:
         if self._running:
             self.cancel_translation()
@@ -856,6 +905,9 @@ class TranslationPanel(Gtk.Box):
         self.document = document
         self.session = session if session is not None else TranslationSession()
         self._selected_indices = []
+        self._selected_indices_set = set()
+        self._last_checked_index = None
+        self._shift_click_index = None
         self._current_index = None
         self._rendered_limit = self.RENDER_LIMIT
         self.progress_box.set_visible(False)
@@ -868,16 +920,39 @@ class TranslationPanel(Gtk.Box):
         self._sync_running_ui()
         self.refresh()
 
-    def set_selected_indices(self, indices: Iterable[int]) -> None:
-        """Update the editor's current selection for ``selected`` scope and highlighting."""
+    def get_selected_indices(self) -> list[int]:
+        """Return the sorted 0-based indices of currently selected subtitles."""
+        return list(self._selected_indices)
+
+    def set_selected_indices(
+        self,
+        indices: Iterable[int],
+        *,
+        auto_select_scope: bool = False,
+    ) -> None:
+        """Update the editor's current selection without firing change callbacks."""
         count = len(self.document.entries) if self.document is not None else 0
         cleaned = sorted(
             {idx for idx in (indices or ()) if isinstance(idx, int) and 0 <= idx < count}
         )
+        selection_changed = cleaned != self._selected_indices
         self._selected_indices = cleaned
+        self._selected_indices_set = set(cleaned)
+        self._shift_click_index = None
+        if not cleaned:
+            self._last_checked_index = None
+        elif selection_changed and self._last_checked_index not in self._selected_indices_set:
+            self._last_checked_index = cleaned[-1]
+
         if cleaned:
             self._current_index = cleaned[0]
             self._sync_current_highlight()
+
+        self._sync_row_checkboxes()
+        if auto_select_scope and len(cleaned) > 1 and not self._running:
+            self._set_scope_to_selected()
+        self._sync_selection_bar()
+        self._sync_translate_button()
 
     def present(self, _parent=None) -> None:
         """Show the panel and refresh its state."""
@@ -1325,11 +1400,11 @@ class TranslationPanel(Gtk.Box):
         running = self._running
         if running:
             self.translate_button.set_label(_("Cancel"))
+            self.translate_button.set_tooltip_text(None)
             self.translate_button.remove_css_class("suggested-action")
             self.translate_button.add_css_class("destructive-action")
             self.translate_button.set_sensitive(not self._cancelling)
         else:
-            self.translate_button.set_label(_("Translate"))
             self.translate_button.remove_css_class("destructive-action")
             self.translate_button.add_css_class("suggested-action")
 
@@ -1350,11 +1425,38 @@ class TranslationPanel(Gtk.Box):
             not running and self.settings.source_language != "auto"
         )
         self._sync_action_sensitivity()
+        self._sync_selection_bar()
         for row in self._rows:
+            row.check_button.set_sensitive(not running)
             row.translate_button.set_sensitive(not running)
             row.revert_button.set_sensitive(
                 not running and row.can_revert and callable(self.on_revert_cue)
             )
+
+    def _sync_translate_button(self) -> None:
+        if self._running:
+            return
+        has_entries = bool(self.document is not None and self.document.entries)
+        if self.selected_scope == "selected":
+            count = len(self._selected_indices)
+            if count == 0:
+                self.translate_button.set_label(_("Translate Selected"))
+                self.translate_button.set_sensitive(False)
+                self.translate_button.set_tooltip_text(
+                    _("Select one or more subtitles below to translate")
+                )
+            elif count == 1:
+                self.translate_button.set_label(_("Translate 1 Selected"))
+                self.translate_button.set_sensitive(has_entries)
+                self.translate_button.set_tooltip_text(None)
+            else:
+                self.translate_button.set_label(_("Translate %d Selected") % count)
+                self.translate_button.set_sensitive(has_entries)
+                self.translate_button.set_tooltip_text(None)
+        else:
+            self.translate_button.set_label(_("Translate"))
+            self.translate_button.set_sensitive(has_entries)
+            self.translate_button.set_tooltip_text(None)
 
     def _sync_action_sensitivity(self) -> None:
         has_doc = self.document is not None
@@ -1362,7 +1464,7 @@ class TranslationPanel(Gtk.Box):
         running = self._running
 
         if not running:
-            self.translate_button.set_sensitive(has_entries)
+            self._sync_translate_button()
 
         failed_count = 0
         if has_doc and self.session is not None:
@@ -1376,6 +1478,178 @@ class TranslationPanel(Gtk.Box):
         self.clear_reference_button.set_sensitive(
             bool(self.session is not None and self.session.is_active) and not running
         )
+
+    # ------------------------------------------------------------------
+    # Multi-line Selection Helpers
+    # ------------------------------------------------------------------
+
+    def _set_scope_to_selected(self) -> None:
+        if self.selected_scope != "selected" and "selected" in self._scope_ids:
+            self.scope_dropdown.set_selected(self._scope_ids.index("selected"))
+
+    def _prune_selected_indices(self) -> None:
+        count = len(self.document.entries) if self.document is not None else 0
+        if not self._selected_indices:
+            if count == 0:
+                self._last_checked_index = None
+            return
+        pruned = [idx for idx in self._selected_indices if 0 <= idx < count]
+        if len(pruned) != len(self._selected_indices):
+            self._selected_indices = pruned
+            self._selected_indices_set = set(pruned)
+            if self._last_checked_index is not None and not (
+                0 <= self._last_checked_index < count
+            ):
+                self._last_checked_index = None
+
+    def _sync_row_checkboxes(self) -> None:
+        self._syncing_checkboxes = True
+        try:
+            for row in self._rows:
+                active = row.cue_index in self._selected_indices_set
+                if row.check_button.get_active() != active:
+                    row.check_button.set_active(active)
+        finally:
+            self._syncing_checkboxes = False
+
+    def _sync_selection_bar(self) -> None:
+        has_entries = bool(self.document is not None and self.document.entries)
+        self.selection_bar.set_visible(has_entries)
+
+        count = len(self._selected_indices)
+        if count > 0:
+            self.selection_count_label.set_text(_("%d selected") % count)
+        else:
+            self.selection_count_label.set_text(_("Select lines to translate"))
+
+        running = self._running
+        self.select_all_button.set_sensitive(
+            not running and bool(self._filtered_indices)
+        )
+        self.select_none_button.set_sensitive(not running and count > 0)
+
+    def _apply_user_selection_change(
+        self,
+        new_selected_set: set[int],
+        *,
+        auto_switch_scope: bool = True,
+    ) -> None:
+        count = len(self.document.entries) if self.document is not None else 0
+        cleaned = sorted(
+            idx for idx in new_selected_set if isinstance(idx, int) and 0 <= idx < count
+        )
+        changed = cleaned != self._selected_indices
+        self._selected_indices = cleaned
+        self._selected_indices_set = set(cleaned)
+        self._sync_row_checkboxes()
+
+        if auto_switch_scope and cleaned and self.selected_scope != "selected":
+            self._set_scope_to_selected()
+
+        self._sync_selection_bar()
+        self._sync_translate_button()
+
+        if changed and callable(self.on_selection_changed):
+            self.on_selection_changed(list(self._selected_indices))
+
+    def _on_select_all_clicked(self, _button=None) -> None:
+        if self._running or not self._filtered_indices:
+            return
+        self._last_checked_index = None
+        self._shift_click_index = None
+        self._apply_user_selection_change(set(self._filtered_indices))
+
+    def _on_select_none_clicked(self, _button=None) -> None:
+        if self._running or not self._selected_indices:
+            return
+        self._last_checked_index = None
+        self._shift_click_index = None
+        self._apply_user_selection_change(set(), auto_switch_scope=False)
+
+    def _on_row_check_pressed(
+        self,
+        gesture: Gtk.GestureClick,
+        _n_press: int,
+        _x: float,
+        _y: float,
+        cue_index: int,
+    ) -> None:
+        if self._running:
+            self._shift_click_index = None
+            return
+        shift_held = bool(
+            gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK
+        )
+        self._shift_click_index = cue_index if shift_held else None
+
+    def _on_row_check_released(
+        self,
+        gesture: Gtk.GestureClick,
+        _n_press: int,
+        x: float,
+        y: float,
+        cue_index: int,
+        check_button: Gtk.CheckButton,
+    ) -> None:
+        if self._running:
+            self._shift_click_index = None
+            return
+        if (
+            check_button.get_width() > 0
+            and check_button.get_height() > 0
+            and not check_button.contains(x, y)
+        ):
+            self._shift_click_index = None
+            return
+        if gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK:
+            self._shift_click_index = cue_index
+
+    def _on_row_check_toggled(
+        self,
+        check_button: Gtk.CheckButton,
+        cue_index: int,
+    ) -> None:
+        if self._syncing_checkboxes:
+            return
+        if self._running:
+            self._shift_click_index = None
+            self._sync_row_checkboxes()
+            return
+
+        new_active = check_button.get_active()
+        use_range = self._shift_click_index == cue_index
+        self._shift_click_index = None
+        self._apply_row_toggle(cue_index, new_active, extend_range=use_range)
+
+    def _apply_row_toggle(
+        self,
+        cue_index: int,
+        active: bool,
+        *,
+        extend_range: bool = False,
+    ) -> None:
+        updated = set(self._selected_indices_set)
+        target_indices: list[int] = [cue_index]
+
+        if (
+            extend_range
+            and self._last_checked_index is not None
+            and self._last_checked_index in self._filtered_indices
+            and cue_index in self._filtered_indices
+        ):
+            anchor_pos = self._filtered_indices.index(self._last_checked_index)
+            target_pos = self._filtered_indices.index(cue_index)
+            lo = min(anchor_pos, target_pos)
+            hi = max(anchor_pos, target_pos)
+            target_indices = self._filtered_indices[lo : hi + 1]
+
+        if active:
+            updated.update(target_indices)
+        else:
+            updated.difference_update(target_indices)
+
+        self._last_checked_index = cue_index
+        self._apply_user_selection_change(updated)
 
     # ------------------------------------------------------------------
     # Review List Rendering, Filtering & Navigation
@@ -1393,10 +1667,11 @@ class TranslationPanel(Gtk.Box):
         """Rebuild summary counts, API key notice, action states, and cue review list."""
         if self._applying:
             return
+        self._prune_selected_indices()
         self._update_api_key_notice()
-        self._sync_action_sensitivity()
         self._update_summary_label()
         self._render_cue_list()
+        self._sync_action_sensitivity()
 
     def _update_summary_label(self) -> None:
         if self.document is None or not self.document.entries:
@@ -1440,13 +1715,41 @@ class TranslationPanel(Gtk.Box):
         row = Gtk.ListBoxRow(activatable=True)
         row.cue_index = index
 
+        row_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            margin_top=8,
+            margin_bottom=8,
+            margin_start=8,
+            margin_end=8,
+        )
+
+        check_button = Gtk.CheckButton(
+            valign=Gtk.Align.CENTER,
+            focus_on_click=False,
+            tooltip_text=_("Select subtitle for translation (Shift+click for range)"),
+        )
+        check_button.set_active(index in self._selected_indices_set)
+        check_button.set_sensitive(not self._running)
+
+        click_gesture = Gtk.GestureClick.new()
+        click_gesture.set_button(1)
+        click_gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click_gesture.connect("pressed", self._on_row_check_pressed, index)
+        click_gesture.connect(
+            "released",
+            self._on_row_check_released,
+            index,
+            check_button,
+        )
+        check_button.add_controller(click_gesture)
+        check_button.connect("toggled", self._on_row_check_toggled, index)
+        row_box.append(check_button)
+
         outer = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=4,
-            margin_top=8,
-            margin_bottom=8,
-            margin_start=10,
-            margin_end=8,
+            hexpand=True,
         )
 
         # Header line: #index + status pill + spacer + Translate & Revert buttons
@@ -1472,7 +1775,7 @@ class TranslationPanel(Gtk.Box):
         top.append(spacer)
 
         translate_btn = Gtk.Button(
-            icon_name="preferences-desktop-locale-symbolic",
+            icon_name="gsub-translate-symbolic",
             tooltip_text=_("Translate this subtitle"),
             focus_on_click=False,
         )
@@ -1556,7 +1859,10 @@ class TranslationPanel(Gtk.Box):
             error_label.add_css_class("dim-label")
             outer.append(error_label)
 
-        row.set_child(outer)
+        row_box.append(outer)
+        row.set_child(row_box)
+        row.check_button = check_button
+        row.check_click_gesture = click_gesture
         row.status_pill = status_pill
         row.original_label = orig_label
         row.current_label = current_label
@@ -1626,6 +1932,7 @@ class TranslationPanel(Gtk.Box):
         has_items = bool(total)
         self.previous_button.set_sensitive(has_items)
         self.next_button.set_sensitive(has_items)
+        self._sync_selection_bar()
         self._sync_current_highlight()
 
     def _sync_current_highlight(self) -> None:
