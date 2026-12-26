@@ -206,6 +206,7 @@ def test_dialog_instantiation_and_provider_language_controls(monkeypatch, tmp_pa
     assert "Failed to set text" not in stderr
     assert dialog.get_content_width() == 520
     assert dialog.get_content_height() == 600
+    assert dialog.summary_icon.get_icon_name() == "gsub-translate-symbolic"
     assert "2 selected files" in dialog.summary_label.get_text()
     assert "3 total cues" in dialog.summary_label.get_text()
     assert dialog.progress_section.get_visible() is False

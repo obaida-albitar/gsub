@@ -678,6 +678,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._batch_translate_dialog = None
         self._preferences_dialog = None
         self._translation_busy = False
+        self._reference_visible: bool = False
+        self._reference_dismissed_by_user: bool = False
+        self._navigating_from_translation_panel: bool = False
         self._translated_text_by_entry: dict[int, str] = {}
         self.last_directory = config.get("last_directory")
         self._list_pane_position = config.get("list_pane_position", 440)
@@ -840,10 +843,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         quality_button.set_margin_start(6)
         editor_header.append(quality_button)
 
-        translate_button = Gtk.Button(icon_name="preferences-desktop-locale-symbolic")
+        translate_button = Gtk.Button(icon_name="gsub-translate-symbolic")
         translate_button.set_tooltip_text(_("Translate Subtitles (Ctrl+Alt+T)"))
         translate_button.set_action_name("win.translate")
         translate_button.set_margin_start(6)
+        self.translate_button = translate_button
         editor_header.append(translate_button)
 
         editor_home_button = Gtk.Button(icon_name="go-home-symbolic")
@@ -1001,6 +1005,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         translation_tools = Gio.Menu()
         translation_tools.append(_("Translate Subtitles…"), "win.translate")
         translation_tools.append(_("Load Reference Subtitle…"), "win.load-reference-subtitle")
+        translation_tools.append(_("Show / Hide Original Reference"), "win.toggle-reference")
         translation_tools.append(_("Clear Reference"), "win.clear-reference")
         list_tools.append_section(None, translation_tools)
         self.tools_button = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=list_tools,
@@ -1078,6 +1083,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.editor_panel.connect('multi-position-changed', self._on_multi_position_changed)
         self.editor_panel.connect('translate-cue-requested', self._on_editor_translate_cue)
         self.editor_panel.connect('revert-cue-requested', self._on_editor_revert_cue)
+        self.editor_panel.connect('close-reference-requested', self._on_editor_close_reference)
         editor_scroll.set_child(self.editor_panel)
         self.right_paned.set_end_child(editor_scroll)
 
@@ -1334,7 +1340,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._create_action("replace", self._on_replace)
         self._create_action("quality-check", self._on_quality_check)
         self._create_action("translate", self._on_translate)
+        self._create_action("translate-selected", self._on_translate_selected)
         self._create_action("load-reference-subtitle", self._on_load_reference_subtitle)
+        self._create_action("toggle-reference", self._on_toggle_reference)
         self._create_action("clear-reference", self._on_clear_reference)
         self._create_action("preferences", self._on_preferences)
 
@@ -1745,6 +1753,12 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if action is not None:
                 action.set_enabled(editor_editable)
 
+        toggle_ref_action = self._actions.get("toggle-reference")
+        if toggle_ref_action is not None:
+            toggle_ref_action.set_enabled(
+                editor_doc and self._has_meaningful_reference()
+            )
+
         clear_ref_action = self._actions.get("clear-reference")
         if clear_ref_action is not None:
             clear_ref_action.set_enabled(
@@ -1858,7 +1872,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         has_selection = bool(positions) and not translating
         entry_count = len(self.document.entries) if has_doc else 0
 
-        for name in ("remove-entry", "duplicate-entry"):
+        for name in ("remove-entry", "duplicate-entry", "translate-selected"):
             action = self._actions.get(name)
             if action is not None:
                 action.set_enabled(has_selection)
@@ -3019,6 +3033,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _close_document_dialogs(self):
         self._cancel_compat_refresh()
+        self._reference_visible = False
+        self._reference_dismissed_by_user = False
+        self._navigating_from_translation_panel = False
         if self._translation_panel is not None:
             self._translation_panel.set_document(None, None)
             self._translation_panel.close()
@@ -3095,8 +3112,24 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         )
         save_preferences(self._preferences, config_dir)
 
+    def _has_meaningful_reference(self) -> bool:
+        """Return True when the translation session holds meaningful reference data."""
+        if self.document is None or not self._translation_session.is_active:
+            return False
+        if self._translation_session.reference_path is not None:
+            return True
+        for idx, entry in enumerate(self.document.entries):
+            if self._translation_session.get_status(entry) != CueStatus.UNTRANSLATED:
+                return True
+            orig = self._translation_session.get_original_text(entry, idx)
+            if orig is not None and entry.text != orig:
+                return True
+        return False
+
     def _on_translation_session_changed(self):
         """Sync reference card and actions when the translation session changes."""
+        if not self._reference_dismissed_by_user and self._has_meaningful_reference():
+            self._reference_visible = True
         self._sync_editor_reference_card()
         self._update_document_actions()
 
@@ -3108,7 +3141,44 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._update_document_actions()
         self._update_undo_redo_buttons()
 
-    def _ensure_translation_panel(self, *, show: bool = True):
+    def _on_translation_cue_selected(self, position: int):
+        """Navigate to a cue clicked in TranslationPanel without wiping its checkboxes."""
+        self._navigating_from_translation_panel = True
+        try:
+            self._select_issue_entry(position)
+        finally:
+            self._navigating_from_translation_panel = False
+
+    def _on_translation_panel_closed(self):
+        """Return to the subtitle list and drop untouched translation sessions."""
+        self._show_subtitle_list()
+        if not self._is_translating() and not self._has_meaningful_reference():
+            self._translation_session.clear()
+            self._translated_text_by_entry.clear()
+            self._reference_visible = False
+            self._reference_dismissed_by_user = False
+            self._sync_editor_reference_card()
+            self._update_document_actions()
+
+    def _on_editor_close_reference(self, _panel):
+        """Hide EditorPanel's Original Reference card while keeping session originals."""
+        self._reference_visible = False
+        self._reference_dismissed_by_user = True
+        self._sync_editor_reference_card()
+        self._update_document_actions()
+
+    def _on_toggle_reference(self, _action, _param):
+        """Toggle visibility of EditorPanel's Original Reference card."""
+        if not self._has_meaningful_reference():
+            return
+        self._reference_visible = not self._reference_visible
+        self._reference_dismissed_by_user = not self._reference_visible
+        self._sync_editor_reference_card()
+        self._update_document_actions()
+
+    def _ensure_translation_panel(
+        self, show: bool = True, *, force_selected_scope: bool = False
+    ):
         """Ensure an active translation session and TranslationPanel exist."""
         if self.document is None:
             return None
@@ -3118,6 +3188,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if not self._translation_session.is_active:
             self._translation_session.snapshot_document(self.document)
 
+        was_visible = self.review_stack.get_visible_child_name() == "translation"
         if self._translation_panel is None:
             panel_holder = []
 
@@ -3143,7 +3214,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 self._preferences.translation_settings,
                 secret_store=self._secret_store,
                 service=self._translation_service,
-                on_select=self._select_issue_entry,
+                on_select=self._on_translation_cue_selected,
                 on_apply_translations=_apply_from_panel,
                 on_revert_cue=self._revert_translated_cue,
                 on_settings_changed=self._on_translation_settings_changed,
@@ -3156,7 +3227,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 on_before_action=self.editor_panel.flush_pending_changes,
                 on_session_changed=self._on_translation_session_changed,
                 on_busy_changed=self._on_translation_busy_changed,
-                on_close=self._show_subtitle_list,
+                on_close=self._on_translation_panel_closed,
             )
             panel_holder.append(panel)
             self._translation_panel = panel
@@ -3175,9 +3246,21 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if show:
                 self._translation_panel.present()
 
-        self._translation_panel.set_selected_indices(
-            self.subtitle_list.get_selected_positions()
-        )
+        if not was_visible or force_selected_scope:
+            positions = self.subtitle_list.get_selected_positions()
+            self._translation_panel.set_selected_indices(
+                positions, auto_select_scope=True
+            )
+            if (
+                force_selected_scope
+                and positions
+                and not self._translation_panel.is_running
+            ):
+                scope_ids = getattr(self._translation_panel, "_scope_ids", None)
+                if scope_ids and "selected" in scope_ids:
+                    self._translation_panel.scope_dropdown.set_selected(
+                        scope_ids.index("selected")
+                    )
         if show:
             self.review_stack.set_visible_child_name("translation")
         self._sync_editor_reference_card()
@@ -3188,7 +3271,17 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Open the persistent TranslationPanel for the current document."""
         if self.document is None:
             return
+        if self._has_meaningful_reference() and not self._reference_dismissed_by_user:
+            self._reference_visible = True
         self._ensure_translation_panel(show=True)
+
+    def _on_translate_selected(self, _action, _param):
+        """Open TranslationPanel pre-scoped to the selected subtitle rows."""
+        if self.document is None:
+            return
+        if self._has_meaningful_reference() and not self._reference_dismissed_by_user:
+            self._reference_visible = True
+        self._ensure_translation_panel(show=True, force_selected_scope=True)
 
     def _on_editor_translate_cue(self, _panel):
         """Translate the currently selected cue from EditorPanel's reference card."""
@@ -3247,6 +3340,10 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if 0 <= idx < entry_count:
                 entry = self.document.entries[idx]
                 self._translated_text_by_entry[id(entry)] = entry.text
+
+        self._reference_dismissed_by_user = False
+        if self._translation_session.is_active:
+            self._reference_visible = True
 
         self.subtitle_list.refresh(preserve_selection=True)
         self._update_editor_after_change()
@@ -3325,7 +3422,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Update EditorPanel's read-only Original Reference card for the selected cue."""
         if not hasattr(self.editor_panel, "set_reference_text"):
             return
-        if not self._translation_session.is_active or self.document is None:
+        if (
+            not self._reference_visible
+            or not self._translation_session.is_active
+            or self.document is None
+        ):
             self.editor_panel.clear_reference()
             return
 
@@ -3629,6 +3730,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self._translation_session.load_external_reference(
                 self.document, ref_doc, file_path
             )
+            self._reference_dismissed_by_user = False
+            self._reference_visible = True
             self._sync_editor_reference_card()
             if self._translation_panel is not None:
                 self._translation_panel.refresh()
@@ -3646,6 +3749,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         was_active = self._translation_session.is_active
         self._translation_session.clear()
         self._translated_text_by_entry.clear()
+        self._reference_visible = False
+        self._reference_dismissed_by_user = False
         if hasattr(self.editor_panel, "clear_reference"):
             self.editor_panel.clear_reference()
         if self._translation_panel is not None:
@@ -4815,7 +4920,9 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 and not getattr(self, "_navigating_replace_match", False)
                 and hasattr(self._replace_dialog, "update_selection")):
             self._replace_dialog.update_selection(positions)
-        if getattr(self, "_translation_panel", None) is not None:
+        if (getattr(self, "_translation_panel", None) is not None
+                and not getattr(self, "_navigating_from_translation_panel", False)
+                and self.review_stack.get_visible_child_name() != "translation"):
             self._translation_panel.set_selected_indices(positions)
         if len(positions) != 1 and hasattr(self, "_sync_editor_reference_card"):
             self._sync_editor_reference_card()

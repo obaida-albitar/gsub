@@ -17,7 +17,7 @@ import pytest
 from gsub.models import SubtitleFormat
 from gsub.preferences import AppPreferences, load_preferences
 from gsub.resources import register_resources
-from gsub.translation.models import CueStatus, TranslationSettings
+from gsub.translation.models import CueStatus, TranslationError, TranslationSettings
 from gsub.translation.providers import get_provider
 from gsub.translation.secrets import PROVIDER_ENV_VARS, SecretStore
 from gsub.translation.service import TranslationService
@@ -214,11 +214,16 @@ class TestTranslationActionsAndMenus:
         app = window.get_application()
         assert "<Control><Alt>t" in app.get_accels_for_action("win.translate")
 
+        # Header translate button uses the custom symbolic icon (no locale flag).
+        assert window.translate_button.get_icon_name() == "gsub-translate-symbolic"
+
         # Home view with no document: all translation actions disabled.
         for name in (
             "translate",
+            "translate-selected",
             "export-translated",
             "load-reference-subtitle",
+            "toggle-reference",
             "clear-reference",
         ):
             action = window.lookup_action(name)
@@ -226,29 +231,45 @@ class TestTranslationActionsAndMenus:
             assert action.get_enabled() is False, name
 
         # Open a document -> Editor view enables translate/export/load-ref,
-        # while clear-reference stays disabled until a reference session is active.
+        # while toggle/clear-reference stay disabled until a session is active.
         _open_temp_file(window, tmp_path, "sample.srt", SRT_SAMPLE)
         assert window.lookup_action("translate").get_enabled() is True
         assert window.lookup_action("export-translated").get_enabled() is True
         assert window.lookup_action("load-reference-subtitle").get_enabled() is True
+        assert window.lookup_action("toggle-reference").get_enabled() is False
         assert window.lookup_action("clear-reference").get_enabled() is False
 
-        # Subtitle Tools menu & Editor primary menu expose the new entries.
+        # translate-selected follows SubtitleListView selection state.
+        window.subtitle_list.select_entry(-1)
+        _pump()
+        assert window.lookup_action("translate-selected").get_enabled() is False
+        window.subtitle_list.select_entry(0)
+        _pump()
+        assert window.lookup_action("translate-selected").get_enabled() is True
+
+        # Subtitle Tools menu, Editor primary menu & SubtitleListView context menu expose entries.
         tools_actions = _collect_menu_actions(window.tools_button.get_menu_model())
         assert "win.translate" in tools_actions
         assert "win.load-reference-subtitle" in tools_actions
+        assert "win.toggle-reference" in tools_actions
         assert "win.clear-reference" in tools_actions
 
         editor_actions = _collect_menu_actions(window.menu_button.get_menu_model())
         assert "win.translate" in editor_actions
         assert "win.export-translated" in editor_actions
 
+        context_actions = _collect_menu_actions(window.subtitle_list.context_menu)
+        assert "win.translate-selected" in context_actions
+        assert context_actions["win.translate-selected"] == "Translate Selected…"
+
         # Switching to Batch view disables editor-only translation actions.
         window._navigate_to_batch()
         for name in (
             "translate",
+            "translate-selected",
             "export-translated",
             "load-reference-subtitle",
+            "toggle-reference",
             "clear-reference",
         ):
             assert window.lookup_action(name).get_enabled() is False, name
@@ -258,7 +279,7 @@ class TestTranslationActionsAndMenus:
 
 
 class TestEditorTranslationWorkflow:
-    def test_open_panel_switches_review_stack_and_shows_reference_card(
+    def test_open_and_close_panel_untouched_keeps_reference_card_hidden_and_cleans_session(
         self, window, tmp_path
     ):
         _open_temp_file(window, tmp_path, "episode.srt", SRT_SAMPLE)
@@ -274,34 +295,144 @@ class TestEditorTranslationWorkflow:
         panel = window._translation_panel
         assert panel is not None
         assert panel.get_parent() is window.translation_container
+        # Originals are safely snapshotted, but untouched docs do NOT pop up a duplicate card.
         assert window._translation_session.is_active is True
-        assert window.lookup_action("clear-reference").get_enabled() is True
+        assert window._has_meaningful_reference() is False
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is False
 
-        # EditorPanel shows Original Reference card for selected cue #0.
+        # Closing TranslationPanel while untouched drops the session and leaves no card.
+        panel.close()
+        _pump()
+        assert window.review_stack.get_visible_child_name() == "subtitles"
+        assert window._translation_session.is_active is False
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window.lookup_action("clear-reference").get_enabled() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is False
+
+        # Re-activating win.translate reuses the same panel instance and stays clean.
+        _activate(window, "translate")
+        assert window._translation_panel is panel
+        assert window.review_stack.get_visible_child_name() == "translation"
+        assert window._translation_session.is_active is True
+        assert window.editor_panel.reference_card.get_visible() is False
+
+    def test_smart_reference_lifecycle_dismiss_toggle_and_reshow(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "episode.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+        assert window.editor_panel.reference_card.get_visible() is False
+
+        provider = get_provider("google_free")
+        monkeypatch.setattr(
+            provider,
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: {
+                c.index: f"[ES] {c.text}" for c in cues
+            },
+        )
+
+        # Translating cue #0 immediately reveals the Original Reference card.
+        assert panel.translate_single_cue(0) is True
+        _wait_until(lambda: not panel.is_running)
+
+        assert window.document.entries[0].text == "[ES] Hello world"
         assert window.editor_panel.reference_card.get_visible() is True
         assert window.editor_panel.reference_title.get_text() == "Original Reference"
         assert window.editor_panel.get_reference_text() == "Hello world"
-        assert window.editor_panel.reference_text_label.get_text() == "Hello world"
-        assert window.editor_panel.ref_translate_btn.get_sensitive() is True
-        assert window.editor_panel.ref_revert_btn.get_sensitive() is False
+        assert window.editor_panel.reference_status_pill.get_text() == "Translated"
+        assert window.lookup_action("toggle-reference").get_enabled() is True
 
-        # Closing TranslationPanel returns to subtitle list while keeping reference card.
+        # Closing TranslationPanel AFTER translating keeps session & card visible for proofreading.
         panel.close()
         _pump()
         assert window.review_stack.get_visible_child_name() == "subtitles"
         assert window._translation_session.is_active is True
         assert window.editor_panel.reference_card.get_visible() is True
+        assert window.editor_panel.get_reference_text() == "Hello world"
 
-        # Selecting cue #1 updates reference card to cue #1's original text.
+        # Selecting cue #1 updates the visible reference card to cue #1's original.
         window.subtitle_list.select_entry(1)
         _pump()
-        assert window.editor_panel.get_reference_text() == "How are you?"
         assert window.editor_panel.reference_card.get_visible() is True
+        assert window.editor_panel.get_reference_text() == "How are you?"
 
-        # Re-activating win.translate reuses the same panel instance.
+        # Clicking inline close button immediately hides the card while preserving session originals.
+        window.editor_panel.ref_close_btn.emit("clicked")
+        _pump()
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert window._translation_session.is_active is True
+        assert (
+            window._translation_session.get_original_text(window.document.entries[0], 0)
+            == "Hello world"
+        )
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+        # Navigating to another cue respects the dismissal.
+        window.subtitle_list.select_entry(0)
+        _pump()
+        assert window.editor_panel.reference_card.get_visible() is False
+
+        # win.toggle-reference brings the Original Reference card right back (and toggles off again).
+        _activate(window, "toggle-reference")
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.editor_panel.get_reference_text() == "Hello world"
+        assert window.editor_panel.reference_status_pill.get_text() == "Translated"
+
+        _activate(window, "toggle-reference")
+        assert window.editor_panel.reference_card.get_visible() is False
+
+        # Translating another cue automatically re-shows the Original Reference card.
+        window.subtitle_list.select_entry(1)
+        _pump()
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert panel.translate_single_cue(1) is True
+        _wait_until(lambda: not panel.is_running)
+
+        assert window.document.entries[1].text == "[ES] How are you?"
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.editor_panel.get_reference_text() == "How are you?"
+        assert window.editor_panel.reference_status_pill.get_text() == "Translated"
+
+    def test_failed_translation_auto_shows_reference_card(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "fail.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
         _activate(window, "translate")
-        assert window._translation_panel is panel
-        assert window.review_stack.get_visible_child_name() == "translation"
+        panel = window._translation_panel
+        assert window.editor_panel.reference_card.get_visible() is False
+
+        def failing_translate(cues, settings, api_key, cancel_event=None):
+            raise TranslationError("HTTP 429: Rate limit exceeded")
+
+        monkeypatch.setattr(
+            get_provider("google_free"), "translate_batch", failing_translate
+        )
+
+        assert panel.translate_single_cue(0) is True
+        _wait_until(lambda: not panel.is_running)
+
+        assert (
+            window._translation_session.get_status(window.document.entries[0])
+            == CueStatus.FAILED
+        )
+        assert window.editor_panel.reference_card.get_visible() is True
+        assert window.editor_panel.reference_status_pill.get_text() == "Failed"
+        assert window.lookup_action("toggle-reference").get_enabled() is True
+
+        # Closing TranslationPanel preserves the failed reference for troubleshooting.
+        panel.close()
+        _pump()
+        assert window._translation_session.is_active is True
+        assert window.editor_panel.reference_card.get_visible() is True
 
     def test_ass_translate_rtl_encoding_undo_redo_manual_edit_and_revert(
         self, window, tmp_path, monkeypatch
@@ -415,14 +546,14 @@ class TestEditorTranslationWorkflow:
         self, window, tmp_path, monkeypatch
     ):
         _open_temp_file(window, tmp_path, "single.srt", SRT_SAMPLE)
+        ref_path = tmp_path / "source_ref.srt"
+        ref_path.write_text(SRT_SAMPLE, encoding="utf-8")
+        assert window._load_reference_file(Gio.File.new_for_path(str(ref_path))) is True
         window.subtitle_list.select_entry(1)
         _pump()
 
-        _activate(window, "translate")
-        panel = window._translation_panel
-        panel.close()
-        _pump()
         assert window.review_stack.get_visible_child_name() == "subtitles"
+        assert window.editor_panel.reference_card.get_visible() is True
 
         provider = get_provider("google_free")
         called_indices: list[int] = []
@@ -434,6 +565,8 @@ class TestEditorTranslationWorkflow:
         monkeypatch.setattr(provider, "translate_batch", fake_translate_batch)
 
         window.editor_panel.ref_translate_btn.emit("clicked")
+        panel = window._translation_panel
+        assert panel is not None
         _wait_until(lambda: not panel.is_running)
 
         assert called_indices == [1]
@@ -450,12 +583,14 @@ class TestEditorTranslationWorkflow:
         window.subtitle_list.select_entry(0)
         _pump()
 
+        # Loading an external reference shows reference_card immediately even without running translation.
         assert window._load_reference_file(Gio.File.new_for_path(str(ref_path))) is True
         _pump()
 
         assert window._translation_session.is_active is True
         assert window._translation_session.reference_path == str(ref_path)
         assert window.lookup_action("clear-reference").get_enabled() is True
+        assert window.lookup_action("toggle-reference").get_enabled() is True
         assert window.editor_panel.reference_card.get_visible() is True
         assert (
             window.editor_panel.reference_title.get_text()
@@ -464,12 +599,130 @@ class TestEditorTranslationWorkflow:
         assert window.editor_panel.get_reference_text() == "Reference line one"
         assert window.editor_panel.ref_revert_btn.get_sensitive() is True
 
-        # Clearing reference hides the reference card and disables clear-reference.
+        # Clearing reference hides the reference card and disables clear/toggle actions.
         _activate(window, "clear-reference")
         assert window._translation_session.is_active is False
         assert window.editor_panel.reference_card.get_visible() is False
         assert window.editor_panel.get_reference_text() is None
         assert window.lookup_action("clear-reference").get_enabled() is False
+        assert window.lookup_action("toggle-reference").get_enabled() is False
+
+    def test_multi_selection_sync_and_translate_selected_action(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "multi.srt", SRT_SAMPLE)
+
+        # Selecting multiple rows in SubtitleListView and invoking win.translate
+        # pre-checks those rows and automatically switches Scope to "selected".
+        window.subtitle_list.select_entry(0)
+        window.subtitle_list.select_entry(2, clear_others=False)
+        _pump()
+        assert window.subtitle_list.get_selected_positions() == [0, 2]
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+        assert panel is not None
+        assert panel.get_selected_indices() == [0, 2]
+        assert panel.selected_scope == "selected"
+        assert panel.translate_button.get_label() == "Translate 2 Selected"
+        assert panel._rows_by_index[0].check_button.get_active() is True
+        assert panel._rows_by_index[1].check_button.get_active() is False
+        assert panel._rows_by_index[2].check_button.get_active() is True
+
+        # Close while untouched, switch to a single selected row, and reset Scope to "all".
+        panel.close()
+        _pump()
+        panel.scope_dropdown.set_selected(0)
+        assert panel.selected_scope == "all"
+
+        window.subtitle_list.select_entry(1, clear_others=True)
+        _pump()
+        assert window.subtitle_list.get_selected_positions() == [1]
+
+        # Right-click "Translate Selected…" (win.translate-selected) forces Scope to "selected"
+        # even for a single selected row.
+        _activate(window, "translate-selected")
+        assert window.review_stack.get_visible_child_name() == "translation"
+        assert panel.get_selected_indices() == [1]
+        assert panel.selected_scope == "selected"
+        assert panel.translate_button.get_label() == "Translate 1 Selected"
+
+        # Running translation translates ONLY cue #1.
+        called_indices: list[int] = []
+        monkeypatch.setattr(
+            get_provider("google_free"),
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: (
+                called_indices.extend(c.index for c in cues)
+                or {c.index: f"[DE] {c.text}" for c in cues}
+            ),
+        )
+        assert panel.start_translation() is True
+        _wait_until(lambda: not panel.is_running)
+
+        assert called_indices == [1]
+        assert window.document.entries[0].text == "Hello world"
+        assert window.document.entries[1].text == "[DE] How are you?"
+        assert window.document.entries[2].text == "Good morning"
+
+    def test_translation_panel_row_navigation_preserves_checked_checkboxes(
+        self, window, tmp_path, monkeypatch
+    ):
+        four_line_srt = (
+            "1\n00:00:01,000 --> 00:00:02,000\nLine one\n\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nLine two\n\n"
+            "3\n00:00:05,000 --> 00:00:06,000\nLine three\n\n"
+            "4\n00:00:07,000 --> 00:00:08,000\nLine four\n"
+        )
+        _open_temp_file(window, tmp_path, "four.srt", four_line_srt)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+        assert panel is not None
+
+        # Check rows 0, 2, 3 via their checkboxes inside TranslationPanel.
+        panel._rows_by_index[0].check_button.set_active(True)
+        panel._rows_by_index[2].check_button.set_active(True)
+        panel._rows_by_index[3].check_button.set_active(True)
+        _pump()
+
+        assert panel.get_selected_indices() == [0, 2, 3]
+        assert panel.selected_scope == "selected"
+        assert panel.translate_button.get_label() == "Translate 3 Selected"
+
+        # Clicking row 1's body navigates EditorPanel to row 1 without wiping the 3 checked boxes!
+        panel.cue_list_box.emit("row-activated", panel._rows_by_index[1])
+        _pump()
+
+        assert window.editor_panel.current_position == 1
+        assert window.subtitle_list.get_selected_positions() == [1]
+        assert panel.get_selected_indices() == [0, 2, 3]
+        assert panel._rows_by_index[0].check_button.get_active() is True
+        assert panel._rows_by_index[1].check_button.get_active() is False
+        assert panel._rows_by_index[2].check_button.get_active() is True
+        assert panel._rows_by_index[3].check_button.get_active() is True
+        assert panel.translate_button.get_label() == "Translate 3 Selected"
+
+        # Starting translation translates ONLY the 3 checked rows (leaving previewed row 1 untouched).
+        called_indices: list[int] = []
+        monkeypatch.setattr(
+            get_provider("google_free"),
+            "translate_batch",
+            lambda cues, settings, api_key, cancel_event=None: (
+                called_indices.extend(c.index for c in cues)
+                or {c.index: f"[IT] {c.text}" for c in cues}
+            ),
+        )
+        assert panel.start_translation() is True
+        _wait_until(lambda: not panel.is_running)
+
+        assert called_indices == [0, 2, 3]
+        assert window.document.entries[0].text == "[IT] Line one"
+        assert window.document.entries[1].text == "Line two"
+        assert window.document.entries[2].text == "[IT] Line three"
+        assert window.document.entries[3].text == "[IT] Line four"
 
     def test_export_translated_copy_preserves_document_file_path(
         self, window, tmp_path, monkeypatch

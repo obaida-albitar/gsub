@@ -272,8 +272,9 @@ class BatchTranslateDialog(Adw.Dialog):
             margin_bottom=10,
             hexpand=True,
         )
-        summary_icon = Gtk.Image.new_from_icon_name("preferences-desktop-locale-symbolic")
+        summary_icon = Gtk.Image.new_from_icon_name("gsub-translate-symbolic")
         summary_icon.add_css_class("dim-label")
+        self.summary_icon = summary_icon
         self.summary_label = Gtk.Label(
             label=_format_summary_text(len(self.items), total_cues),
             xalign=0,

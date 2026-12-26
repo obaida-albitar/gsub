@@ -694,6 +694,10 @@ class SubtitleListView(Gtk.Box):
         move_section.append("Move Down", "win.move-down")
         self.context_menu.append_section(None, move_section)
 
+        translate_section = Gio.Menu()
+        translate_section.append("Translate Selected…", "win.translate-selected")
+        self.context_menu.append_section(None, translate_section)
+
         # Only show ASS-only items when applicable
         try:
             fmt = self.document.format if self.document else None
