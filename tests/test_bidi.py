@@ -31,6 +31,11 @@ class TestDetectTextDirection:
         ("سلام دنیا", SubtitleFormat.SRT, "rtl"),
         ("<i>مرحبا بالعالم!</i>", SubtitleFormat.SRT, "rtl"),
         ("<b>- مرحبا</b>", SubtitleFormat.VTT, "rtl"),
+        ("<lang ar>مرحبا بالعالم</lang>", SubtitleFormat.VTT, "rtl"),
+        ("<00:01:02.345>مرحبا", SubtitleFormat.VTT, "rtl"),
+        ("<01:02.345>مرحبا", SubtitleFormat.VTT, "rtl"),
+        ("<v O'Connor>مرحبا 'عالم'</v>", SubtitleFormat.VTT, "rtl"),
+        ("<c.loud>مرحبا 'هنا'</c>", SubtitleFormat.VTT, "rtl"),
         (r"{\i1\an8}مرحبا", SubtitleFormat.ASS, "rtl"),
         (r"{\p1}m 0 0 l 10 10{\p0}مرحبا", SubtitleFormat.ASS, "rtl"),
         ("Hello world", SubtitleFormat.SRT, "ltr"),
@@ -107,12 +112,54 @@ class TestFixRtlPunctuation:
         drawing = r"{\p1}m 0 0 l 10 10{\p0}.مرحبا"
         assert fix_rtl_punctuation(drawing, SubtitleFormat.ASS) == rf"{{\p1}}m 0 0 l 10 10{{\p0}}مرحبا.{RLM}"
 
+    def test_preserves_webvtt_lang_timestamps_and_voice_apostrophes(self):
+        # <lang> tags must not leak Latin letters into RTL detection or punctuation placement.
+        assert (
+            fix_rtl_punctuation("<lang ar>!مرحبا</lang>", SubtitleFormat.VTT)
+            == f"<lang ar>مرحبا!{RLM}</lang>"
+        )
+        assert (
+            fix_rtl_punctuation("<lang.rtl ar-EG>.كيف حالك</lang>", SubtitleFormat.VTT)
+            == f"<lang.rtl ar-EG>كيف حالك.{RLM}</lang>"
+        )
+
+        # WebVTT inline timestamps (HH:MM:SS.mmm and MM:SS.mmm) stay outside RLM anchoring.
+        assert (
+            fix_rtl_punctuation("<00:01:02.345>!مرحبا", SubtitleFormat.VTT)
+            == f"<00:01:02.345>مرحبا!{RLM}"
+        )
+        assert (
+            fix_rtl_punctuation("<00:01:02.345>- مرحبا", SubtitleFormat.VTT)
+            == f"<00:01:02.345>{RLM}- مرحبا"
+        )
+        assert (
+            fix_rtl_punctuation("<00:01:02.345>!مرحبا!", SubtitleFormat.VTT)
+            == f"<00:01:02.345>{RLM}!مرحبا!{RLM}"
+        )
+        assert (
+            fix_rtl_punctuation("<01:02.345>!مرحبا", SubtitleFormat.VTT)
+            == f"<01:02.345>مرحبا!{RLM}"
+        )
+
+        # WebVTT <v> and <c> tags with apostrophes must not swallow dialogue text.
+        assert (
+            fix_rtl_punctuation("<v O'Connor>!مرحبا 'عالم'</v>", SubtitleFormat.VTT)
+            == f"<v O'Connor>مرحبا 'عالم'!{RLM}</v>"
+        )
+        assert (
+            fix_rtl_punctuation("<c.yellow>!مرحبا 'بك'</c>", SubtitleFormat.VTT)
+            == f"<c.yellow>مرحبا 'بك'!{RLM}</c>"
+        )
+
     @pytest.mark.parametrize("text,fmt", [
         (".مرحبا بالعالم", SubtitleFormat.SRT),
         ("- !مرحبا\n- .أهلاً بك", SubtitleFormat.SRT),
         ("...وكانت النهاية...", SubtitleFormat.SRT),
         (r"{\i1}- !مرحبا\N.كيف حالك{\i0}", SubtitleFormat.ASS),
         ("<i>!مرحبا</i> <b>بك</b>", SubtitleFormat.SRT),
+        ("<lang ar>!مرحبا</lang>", SubtitleFormat.VTT),
+        ("<00:01:02.345>- !مرحبا", SubtitleFormat.VTT),
+        ("<v O'Connor>!مرحبا 'عالم'</v>", SubtitleFormat.VTT),
         (f"{RLE}.مرحبا{PDF}", SubtitleFormat.SRT),
         ("OK، مرحبا 13!", SubtitleFormat.SRT),
         ("Hello, world!", SubtitleFormat.SRT),
@@ -138,6 +185,11 @@ class TestWrapAndStripBidi:
 
         srt = "<i>مرحبا</i>\n\n<b>عالم</b>"
         assert wrap_rtl(srt, SubtitleFormat.SRT) == f"<i>{RLE}مرحبا{PDF}</i>\n\n<b>{RLE}عالم{PDF}</b>"
+
+        vtt = "<v O'Connor><00:01:02.345><lang ar>مرحبا 'عالم'</lang></v>"
+        wrapped_vtt = wrap_rtl(vtt, SubtitleFormat.VTT)
+        assert wrapped_vtt == f"<v O'Connor><00:01:02.345><lang ar>{RLE}مرحبا 'عالم'{PDF}</lang></v>"
+        assert strip_bidi_controls(wrapped_vtt, SubtitleFormat.VTT) == vtt
 
     def test_wrap_skips_empty_and_drawing_only_lines(self):
         assert wrap_rtl("", SubtitleFormat.SRT) == ""

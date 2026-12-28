@@ -31,12 +31,21 @@ PDI = "\u2069"
 BIDI_CONTROLS_RE = re.compile(r"[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]")
 
 _SRT_BREAK_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
-_SRT_TAG_RE = re.compile(
+# Unified SRT / WebVTT tag pattern:
+# - <br> / <br/>
+# - HTML-style styling tags (with quoted attributes and optional WebVTT classes)
+# - WebVTT cue span tags (<c>, <v>, <lang>) whose annotation text may contain
+#   literal apostrophes/quotes and cannot cross '<' or '>'
+# - WebVTT inline karaoke timestamp tags (<MM:SS.mmm> or <HH:MM:SS.mmm>)
+SRT_VTT_TAG_RE = re.compile(
     r"<br\s*/?>"
-    r"|</?(?:b|i|u|s|strike|font|span|ruby|rt|c|v)(?=[\s/>.])"
-    r"(?:[^>\"']|\"[^\"]*\"|'[^']*')*>",
+    r"|</?(?:b|i|u|s|strike|font|span|ruby|rt)(?=[\s/>.])"
+    r"(?:[^>\"']|\"[^\"]*\"|'[^']*')*>"
+    r"|</?(?:c|v|lang)(?=[\s/>.])[^<>]*>"
+    r"|<(?:[0-9]{2,}:)?[0-9]{2}:[0-9]{2}\.[0-9]{3}>",
     re.IGNORECASE,
 )
+_SRT_TAG_RE = SRT_VTT_TAG_RE
 _ENTITY_RE = re.compile(r"&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);")
 
 _LEADING_DASH_RE = re.compile(r"^([-–—][ \t]*)")
