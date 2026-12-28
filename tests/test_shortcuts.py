@@ -105,29 +105,49 @@ class TestShortcutsTable:
 
     @pytest.mark.unit
     def test_toggle_video_moved_off_ctrl_v(self):
-        """Toggle video uses Ctrl+Shift+V and no longer shadows Ctrl+V."""
+        """Toggle video uses Primary+Shift+V and no longer shadows Ctrl+V."""
         accels = accels_for_action("win.toggle-video")
-        assert "<Ctrl><Shift>V" in accels
-        assert "<Ctrl>V" not in accels
+        assert "<Primary><Shift>v" in accels
+        assert "<Primary>v" not in accels
 
     @pytest.mark.unit
     def test_redo_has_ctrl_y_alias(self):
-        """Redo keeps Ctrl+Shift+Z and adds Ctrl+Y."""
+        """Redo keeps Primary+Shift+Z and adds Primary+Y."""
         accels = accels_for_action("win.redo")
-        assert "<Ctrl><Shift>Z" in accels
-        assert "<Ctrl>Y" in accels
+        assert "<Primary><Shift>z" in accels
+        assert "<Primary>y" in accels
+
+    @pytest.mark.unit
+    def test_accelerators_use_canonical_primary_syntax(self):
+        """Action and widget accelerators use GNOME HIG <Primary> (not <Ctrl>)."""
+        for shortcut in SHORTCUTS:
+            for accel in shortcut.accels:
+                assert "<Ctrl>" not in accel, f"{accel!r} ({shortcut.title}) should use <Primary>"
+                assert "Pointer_Button" not in accel, f"{accel!r} leaks raw X11 pointer keysym"
+                assert "ScrollUp" not in accel and "ScrollDown" not in accel, (
+                    f"{accel!r} leaks raw X11 scroll keysym"
+                )
+
+    @pytest.mark.unit
+    def test_seek_to_selection_label_matches_seek_behavior(self):
+        """win.seek-to-selection jumps without forcing playback."""
+        entry = next(s for s in SHORTCUTS if s.action == "win.seek-to-selection")
+        assert entry.title == "Jump to Selected Subtitle"
 
     @pytest.mark.unit
     def test_widget_level_entries_are_display_only(self):
-        """Subtitle zoom and search-match keys have no action and are never registered."""
+        """Subtitle zoom, search-match, and gesture entries have no action and are never registered."""
         widget_shortcuts = [s for s in SHORTCUTS if s.action is None]
         titles = " ".join(s.title for s in widget_shortcuts)
         assert "Subtitle Size" in titles
         assert "Search Match" in titles
-        # They still need display accels for the dialog...
+        # Non-gesture widget shortcuts carry display accels; gestures carry gesture text only.
         for shortcut in widget_shortcuts:
-            assert shortcut.accels
-        # ...but looking them up for registration yields nothing.
+            if shortcut.gesture is None:
+                assert shortcut.accels, shortcut.title
+            else:
+                assert shortcut.accels == (), shortcut.title
+        # Looking them up for registration yields nothing.
         assert accels_for_action(None) == []
 
     @pytest.mark.unit
@@ -196,7 +216,7 @@ class TestTimelineSection:
         assert gestures.keys() == expected.keys()
         for title, gesture in expected.items():
             assert gestures[title].gesture == gesture
-            assert gestures[title].accels, f"{title} needs a display accel"
+            assert gestures[title].accels == (), f"{title} should not carry raw X11 keysyms"
 
 
 
@@ -288,3 +308,52 @@ def test_shortcuts_dialog_covers_the_table():
     gesture_rows = [s for s in SHORTCUTS if s.gesture is not None]
     assert accel_only and gesture_rows
     assert all(s.section == SECTION_TIMELINE for s in gesture_rows)
+
+
+@pytestmark_gtk
+def test_shortcuts_dialog_hides_empty_gesture_placeholders():
+    """Gesture-only rows render readable subtitles without raw keysyms or 'No Shortcut'."""
+    from gi.repository import GLib
+    from gsub.widgets.dialogs import _find_search_entry, build_shortcuts_dialog
+
+    win = Adw.ApplicationWindow()
+    win.present()
+    dialog = build_shortcuts_dialog()
+    dialog.present(win)
+
+    ctx = GLib.MainContext.default()
+    for _ in range(25):
+        ctx.iteration(False)
+
+    def collect_visible_labels(widget):
+        texts = []
+        if isinstance(widget, Gtk.Label) and widget.is_visible():
+            texts.append(widget.get_label())
+        child = widget.get_first_child()
+        while child is not None:
+            texts.extend(collect_visible_labels(child))
+            child = child.get_next_sibling()
+        return texts
+
+    visible = collect_visible_labels(dialog)
+    assert "No Shortcut" not in visible
+    assert all("Pointer_Button" not in text for text in visible)
+    assert all("ScrollUp" not in text and "ScrollDown" not in text for text in visible)
+    assert "Pan Timeline" in visible
+    assert "Shift + Scroll; Middle or Right Drag" in visible
+    assert "Jump to Selected Subtitle" in visible
+
+    # Searching in the dialog also keeps empty gesture ShortcutLabels hidden.
+    search_entry = _find_search_entry(dialog)
+    if search_entry is not None:
+        search_entry.set_text("Pan Timeline")
+        for _ in range(20):
+            ctx.iteration(False)
+        searched = collect_visible_labels(dialog)
+        assert "No Shortcut" not in searched
+        assert "Pan Timeline" in searched
+
+    dialog.force_close()
+    for _ in range(10):
+        ctx.iteration(False)
+    win.destroy()

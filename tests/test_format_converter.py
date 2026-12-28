@@ -441,3 +441,28 @@ class TestFormatConverter:
             assert converted.entries[0].end_time is not doc.entries[0].end_time
             converted.entries[0].start_time.seconds = 59
             assert doc.entries[0].start_time.seconds == 1
+
+    def test_convert_rtl_srt_and_vtt_to_ass_sets_encoding_minus_one(self):
+        """Converting RTL SRT/VTT to ASS/SSA enables Encoding=-1 so inline tags preserve RTL order."""
+        for src_fmt in (SubtitleFormat.SRT, SubtitleFormat.VTT):
+            for dst_fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+                rtl_doc = SubtitleDocument(format=src_fmt)
+                rtl_doc.entries.append(
+                    SubtitleEntry(
+                        1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 3, 0),
+                        "سطر <b>جديد</b>",
+                    )
+                )
+                converted_rtl = FormatConverter.convert(rtl_doc, dst_fmt)
+                assert converted_rtl.styles[0].encoding == -1
+                assert converted_rtl.entries[0].text == r"سطر {\b1}جديد{\b0}"
+
+                ltr_doc = SubtitleDocument(format=src_fmt)
+                ltr_doc.entries.append(
+                    SubtitleEntry(
+                        1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 3, 0),
+                        "Hello <b>world</b>",
+                    )
+                )
+                converted_ltr = FormatConverter.convert(ltr_doc, dst_fmt)
+                assert converted_ltr.styles[0].encoding == 1

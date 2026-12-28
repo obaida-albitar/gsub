@@ -15,7 +15,7 @@ and even have three lines!
 
 4
 00:00:08,500 --> 00:00:11,000
-Use Ctrl+N to add new subtitles.
+Use Ctrl+Shift+N to add new subtitles.
 
 5
 00:00:11,500 --> 00:00:14,000

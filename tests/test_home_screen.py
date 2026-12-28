@@ -77,6 +77,18 @@ def test_batch_icon_is_bundled():
     install_icons()
     theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
     assert theme.has_icon("gsub-documents-symbolic")
+    paintable = theme.lookup_icon(
+        "gsub-documents-symbolic",
+        None,
+        16,
+        1,
+        Gtk.TextDirection.LTR,
+        Gtk.IconLookupFlags.NONE,
+    )
+    assert paintable is not None
+    gfile = paintable.get_file()
+    assert gfile is not None
+    assert "gsub-documents-symbolic.svg" in (gfile.get_uri() or "")
 
 
 def test_recent_files_group_visibility_and_activation():

@@ -223,3 +223,51 @@ def test_batch_conversion_counts_clamps_on_converted_work_doc():
     cmd.execute()
     assert len(it.document.entries) == 1
     assert it.document.entries[0].start_time.total_milliseconds == 4500
+
+
+def test_prune_batch_history_prunes_only_removed_files_from_batch_translate_command():
+    from gsub.commands.command import CompositeCommand
+    from gsub.commands.translation_commands import BatchTranslateCommand
+
+    it1 = item(500, 1000, fmt=SubtitleFormat.SRT)
+    it2 = item(500, 1000, fmt=SubtitleFormat.SRT)
+    it1.document.entries[0].text = "Hello one"
+    it2.document.entries[0].text = "Hello two"
+
+    manager = CommandManager()
+    cmd = BatchTranslateCommand(
+        [
+            (it1, {0: "Bonjour un"}, []),
+            (it2, {0: "Bonjour deux"}, []),
+        ]
+    )
+    manager.execute(cmd)
+    assert it1.document.entries[0].text == "Bonjour un"
+    assert it2.document.entries[0].text == "Bonjour deux"
+
+    # Removing it1 preserves BatchTranslateCommand undo history for it2.
+    prune_batch_history(manager, [it1])
+    assert manager.can_undo() is True
+    assert not cmd.references_item(it1)
+    assert cmd.references_item(it2)
+
+    assert manager.undo() is True
+    assert it2.document.entries[0].text == "Hello two"
+    # Removed item is untouched by undo.
+    assert it1.document.entries[0].text == "Bonjour un"
+
+    # Also verify nested CompositeCommand containing BatchTranslateCommand.
+    it3 = item(500, 1000, fmt=SubtitleFormat.SRT)
+    it4 = item(500, 1000, fmt=SubtitleFormat.SRT)
+    nested = BatchTranslateCommand(
+        [(it3, {0: "Hola tres"}, []), (it4, {0: "Hola cuatro"}, [])]
+    )
+    comp = CompositeCommand([nested], "Nested translate")
+    manager.execute(comp)
+    prune_batch_history(manager, [it3])
+    assert manager.can_undo() is True
+    assert not nested.references_item(it3)
+    assert nested.references_item(it4)
+
+    prune_batch_history(manager, [it4])
+    assert nested.changed_count == 0

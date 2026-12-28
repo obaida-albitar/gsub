@@ -82,6 +82,27 @@ template $GsubBatchOperationsPanel : Adw.Bin {
             }
           }
 
+          // --- Translate ---
+          Adw.PreferencesGroup translate_group {
+            title: _("Translate");
+
+            Adw.ActionRow translate_row {
+              title: _("Translate Subtitles…");
+              subtitle: _("Translate selected files using the configured provider");
+              activatable: true;
+
+              [prefix]
+              Image {
+                icon-name: "gsub-translate-symbolic";
+              }
+
+              [suffix]
+              Image {
+                icon-name: "go-next-symbolic";
+              }
+            }
+          }
+
           // --- Resolution ---
           Adw.PreferencesGroup resolution_group {
             title: _("Resolution");
@@ -103,7 +124,6 @@ template $GsubBatchOperationsPanel : Adw.Bin {
               subtitle: _("ASS reference resolution width");
               digits: 0;
               numeric: true;
-              sensitive: false;
               adjustment: Adjustment {
                 lower: 0;
                 upper: 7680;
@@ -118,7 +138,6 @@ template $GsubBatchOperationsPanel : Adw.Bin {
               subtitle: _("ASS reference resolution height");
               digits: 0;
               numeric: true;
-              sensitive: false;
               adjustment: Adjustment {
                 lower: 0;
                 upper: 4320;

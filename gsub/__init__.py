@@ -93,5 +93,5 @@ def bind_locale() -> str | None:
 
 bind_locale()
 
-__version__ = "0.9"
+__version__ = "1.0"
 __author__ = "Gsub Contributors"

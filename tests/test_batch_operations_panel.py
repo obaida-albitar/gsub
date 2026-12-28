@@ -282,6 +282,8 @@ def test_mapped_batch_row_focuses_checkbox_and_keeps_it_interactive(capfd):
         assert window.get_mapped()
         row = next(widget for widget in descendants(file_list.list_view)
                    if isinstance(widget, BatchFileRow))
+        assert isinstance(row, Gtk.Box)
+        assert not isinstance(row, Adw.ActionRow)
         assert row.grab_focus()
         pump()
         assert window.get_focus() is row.check
@@ -296,7 +298,10 @@ def test_mapped_batch_row_focuses_checkbox_and_keeps_it_interactive(capfd):
     finally:
         window.destroy()
         pump()
-    assert "gtk_list_box_row_grab_focus" not in capfd.readouterr().err
+    err = capfd.readouterr().err
+    assert "gtk_list_box_row_grab_focus" not in err
+    assert "Adwaita-WARNING" not in err
+    assert "can only be placed into GtkListBox" not in err
 
 
 def test_batch_file_list_select_all_deselect_all_duplicate_and_signals():
@@ -460,3 +465,170 @@ def test_hidden_ass_tools_do_not_report_active_or_appear_in_summary():
     panel.offset_row.set_value(500)
     assert panel.has_any_operation() is True
     assert panel.get_summary() == ["Time shift: +500ms"]
+
+
+def test_modified_icon_is_valid_in_icon_theme():
+    from gsub.resources import install_icons
+    from gsub.widgets.batch_file_list import BatchFileRow
+
+    install_icons()
+    theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+    row = BatchFileRow()
+    icon_name = row.modified_icon.get_icon_name()
+    assert icon_name == "document-edit-symbolic"
+    assert theme.has_icon(icon_name) is True
+
+
+def test_resolution_rows_are_editable_and_auto_select_on_change():
+    panel = _make_panel()
+    assert panel.res_enable_switch.get_active() is False
+    assert panel.res_width_row.get_sensitive() is True
+    assert panel.res_height_row.get_sensitive() is True
+
+    panel.res_width_row.set_value(1280)
+    assert panel.res_enable_switch.get_active() is True
+    assert panel.has_resolution_change() is True
+
+    # Manual uncheck stays unchecked and height edits re-enable it.
+    panel.res_enable_switch.set_active(False)
+    assert panel.res_enable_switch.get_active() is False
+    panel.res_height_row.set_value(720)
+    assert panel.res_enable_switch.get_active() is True
+
+    # Resetting restores 1920x1080 without re-ticking res_enable_switch.
+    panel.reset()
+    assert int(panel.res_width_row.get_value()) == 1920
+    assert int(panel.res_height_row.get_value()) == 1080
+    assert panel.res_enable_switch.get_active() is False
+    assert panel.has_resolution_change() is False
+
+
+def test_set_resolution_defaults_does_not_enable_resolution_change():
+    panel = _make_panel()
+    assert panel.res_enable_switch.get_active() is False
+
+    panel.set_resolution_defaults(1280, 720)
+    assert int(panel.res_width_row.get_value()) == 1280
+    assert int(panel.res_height_row.get_value()) == 720
+    assert panel.res_enable_switch.get_active() is False
+    assert panel.has_resolution_change() is False
+
+
+def test_panel_spin_typing_and_flush_pending_edits():
+    panel = _make_panel()
+    panel.set_style_props_styles([ASSStyle(name="Default", fontsize=20)])
+
+    panel.offset_row.set_text("500")
+    panel.res_width_row.set_text("1280")
+    panel.style_props.fontsize_row.set_text("32")
+    assert panel.res_enable_switch.get_active() is True
+    assert panel.style_props.fontsize_check.get_active() is True
+
+    panel.flush_pending_edits()
+    assert int(panel.offset_row.get_value()) == 500
+    assert int(panel.res_width_row.get_value()) == 1280
+    assert panel.style_props.get_checked_props()["fontsize"] == 32
+
+    # Unchecking resolution after typing must not be re-enabled by flush.
+    panel.res_height_row.set_text("720")
+    panel.res_enable_switch.set_active(False)
+    panel.flush_pending_edits()
+    assert panel.res_enable_switch.get_active() is False
+
+
+def test_batch_file_list_delete_modifier_guards_and_kp_delete():
+    file_list = _make_file_list(2)
+    file_list._selection.select_item(1, True)
+    clear_requests = []
+    file_list._request_clear_all = lambda: clear_requests.append(True)
+
+    # Remove button tooltip advertises Delete shortcut.
+    assert "(Delete)" in (file_list.remove_button.get_tooltip_text() or "")
+
+    # Alt/Super/Ctrl/Shift variants must be ignored.
+    for state in (
+        Gdk.ModifierType.ALT_MASK,
+        Gdk.ModifierType.SUPER_MASK,
+        Gdk.ModifierType.CONTROL_MASK,
+        Gdk.ModifierType.SHIFT_MASK,
+        Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.ALT_MASK,
+    ):
+        assert file_list._on_key_pressed(None, Gdk.KEY_Delete, 0, state) is False
+    assert file_list.file_count == 2
+    assert clear_requests == []
+
+    # Numpad Delete works identically to Delete.
+    assert file_list._on_key_pressed(None, Gdk.KEY_KP_Delete, 0, 0) is True
+    assert file_list.file_count == 1
+
+    # Ctrl+Shift+KP_Delete requests clear all.
+    assert file_list._on_key_pressed(
+        None,
+        Gdk.KEY_KP_Delete,
+        0,
+        Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK,
+    ) is True
+    assert clear_requests == [True]
+
+
+def test_batch_file_list_clear_all_menu_uses_primary_accel():
+    file_list = _make_file_list(1)
+    model = file_list.context_popover.get_menu_model()
+    accels = {}
+    for idx in range(model.get_n_items()):
+        action = model.get_item_attribute_value(idx, "action", None)
+        accel = model.get_item_attribute_value(idx, "accel", None)
+        if action is not None and accel is not None:
+            accels[action.get_string()] = accel.get_string()
+    assert accels["batch-list.clear-all"] == "<Primary><Shift>Delete"
+
+
+def test_offset_row_live_typing_updates_operations_without_clobbering():
+    panel = _make_panel()
+    emitted = []
+    panel.connect("operations-changed", lambda *a: emitted.append(panel.get_time_shift_ms()))
+
+    assert panel.get_time_shift_ms() == 0
+    assert panel.has_time_shift() is False
+    assert panel.has_any_operation() is False
+
+    # Typing a non-zero offset immediately activates time shift without calling update().
+    panel.offset_row.set_text("500")
+    assert panel.offset_row.get_text() == "500"
+    assert panel.get_time_shift_ms() == 500
+    assert panel.has_time_shift() is True
+    assert panel.has_any_operation() is True
+    assert "Time shift: +500ms" in panel.get_summary()
+    assert emitted[-1] == 500
+
+    # Typing a partial negative sign must not clobber the entry text.
+    panel.offset_row.set_text("-")
+    assert panel.offset_row.get_text() == "-"
+    assert panel.get_time_shift_ms() == 0
+    assert panel.has_time_shift() is False
+    assert panel.has_any_operation() is False
+
+    # Completing the negative offset updates live and commits cleanly on flush.
+    panel.offset_row.set_text("-250")
+    assert panel.offset_row.get_text() == "-250"
+    assert panel.get_time_shift_ms() == -250
+    assert panel.has_time_shift() is True
+    assert "Time shift: -250ms" in panel.get_summary()
+    panel.flush_pending_edits()
+    assert int(panel.offset_row.get_value()) == -250
+    assert panel.get_time_shift_ms() == -250
+
+    # Typing "0" disables time shift immediately.
+    panel.offset_row.set_text("0")
+    assert panel.get_time_shift_ms() == 0
+    assert panel.has_time_shift() is False
+    assert panel.has_any_operation() is False
+
+    # Resetting after an uncommitted typed offset clears both value and text.
+    panel.flush_pending_edits()
+    panel.offset_row.set_text("500")
+    assert panel.has_any_operation() is True
+    panel.reset()
+    assert panel.get_time_shift_ms() == 0
+    assert panel.offset_row.get_text() == "0"
+    assert panel.has_any_operation() is False

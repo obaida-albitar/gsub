@@ -4,24 +4,26 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0+</project_license>
   <name>Gsub</name>
-  <summary>Edit, transform, and proofread SRT, ASS/SSA, and WebVTT subtitles</summary>
+  <summary>Edit, translate, transform, and proofread SRT, ASS/SSA, and WebVTT subtitles</summary>
   <description>
     <p>
       Gsub is a modern subtitle editor for the GNOME desktop, built with GTK 4
-      and libadwaita. It edits, transforms, and proofreads SRT, ASS/SSA, and
-      WebVTT (.vtt) subtitle files, with a libmpv video preview, a precise
-      timeline with an optional audio waveform, and a visual editor for ASS
-      override tags.
+      and libadwaita. It edits, translates, transforms, and proofreads SRT,
+      ASS/SSA, and WebVTT (.vtt) subtitle files, with a libmpv video preview, a
+      precise timeline with an optional audio waveform, a visual editor for ASS
+      override tags, and a built-in subtitle translation workflow.
     </p>
     <p>
       Highlights: byte-exact ASS/SSA and WebVTT round-trip fidelity, undo/redo
-      for every edit, a visual override-tag editor (font, alignment, alpha,
-      colours, position, move, fade, rotations, custom tags), semantic style
-      inputs, a unified Preferences dialog, Home screen with recent files,
-      timeline zoom/snapping/auto-follow, MKV font attachment support, batch
-      format conversion and find/replace across many files, subtitle-track
-      extraction from video files, encoding auto-detection with manual reopen
-      and export, and compatibility and quality checkers with quick fixes.
+      for every edit, markup-preserving subtitle translation with an Original
+      Reference card and batch translation across multiple files, a visual
+      override-tag editor (font, alignment, alpha, colours, position, move,
+      fade, rotations, custom tags), semantic style inputs, a unified
+      Preferences dialog, Home screen with recent files, timeline
+      zoom/snapping/auto-follow, MKV font attachment support, batch format
+      conversion and find/replace across many files, subtitle-track extraction
+      from video files, encoding auto-detection with manual reopen and export,
+      and compatibility and quality checkers with quick fixes.
     </p>
   </description>
   <launchable type="desktop-id">io.github.obaidaalbitar.gsub.desktop</launchable>
@@ -33,23 +35,48 @@
   <content_rating type="oars-1.1"/>
   <screenshots>
     <screenshot type="default">
-      <caption>The home screen</caption>
+      <caption>Home screen with quick-start cards and recent files</caption>
       <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/1.png</image>
     </screenshot>
     <screenshot>
-      <caption>The timeline with an audio waveform and draggable subtitle regions</caption>
-      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/4.png</image>
+      <caption>Editor with live video preview and audio waveform timeline</caption>
+      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/2.png</image>
     </screenshot>
     <screenshot>
       <caption>Visual editing of ASS override tags</caption>
       <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/3.png</image>
     </screenshot>
     <screenshot>
-      <caption>The editor with a live video preview</caption>
-      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/2.png</image>
+      <caption>Persistent Subtitle Quality Check with live fix preview</caption>
+      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/4.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Batch operations across multiple subtitle files</caption>
+      <image>https://raw.githubusercontent.com/obaida-albitar/gsub/main/screenshots/5.png</image>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.0" date="2026-12-28">
+      <description>
+        <p>Built-in subtitle translation with Original Reference comparison and batch translation, automatic ASS RTL layout, inline spell checking, RTL and BiDi helpers, redesigned 5-tab Preferences with Appearance and Reset to Defaults, polished batch operations, reliable keyboard playback control, runtime cleanup, and refreshed screenshots.</p>
+        <ul>
+          <li>Persistent Subtitle Translation panel (Ctrl+Alt+T) with OpenAI-compatible presets (OpenAI, Ollama, LM Studio, OpenRouter, DeepSeek, Custom), Google Gemini, DeepL, LibreTranslate, and Google Translate (Free), markup-preserving placeholder protection, custom instructions, glossary, cue-status filters, and secure keyring API key storage</li>
+          <li>Smart Original Reference card in the editor (Ctrl+Alt+R) with status pills, Copy, Re-translate, Revert, scrollable height clamping, inline hide button, external reference subtitle loading, and Export Translated Copy</li>
+          <li>Batch subtitle translation (Translate Subtitles) with live per-file progress, partial-failure Retry Failed, and multi-file atomic undo/redo</li>
+          <li>Automatic ASS RTL layout (Encoding = -1) for inline override tags on right-to-left text, across tag editing, style changes, format conversion, and RTL translation</li>
+          <li>Inline spell checking in the subtitle editor with markup-aware tokenization, right-click suggestions, personal dictionary, and dictionary language selection</li>
+          <li>RTL and BiDi helpers: Fix RTL Punctuation, Wrap as RTL, Wrap as LTR, Strip BiDi Controls, plus editor Auto/LTR/RTL direction controls and Insert RLM</li>
+          <li>Redesigned Preferences tabs (General, Editor, Playback, Quality, Translation) with Follow System/Light/Dark appearance switching, provider setup with Test Connection, and confirmation-guarded Reset to Defaults</li>
+          <li>Eliminated runtime warnings and migrated deprecated dialogs to Adw.AlertDialog and Adw.AboutDialog</li>
+          <li>Batch operations auto-select a style property or resolution as soon as its value is changed, including while typing</li>
+          <li>Native GNOME-style Batch icon and a valid modified indicator on changed batch files</li>
+          <li>Space now toggles playback regardless of which control has focus, without reopening previously used menus</li>
+          <li>Editor main menu stays compact when recent files have long names</li>
+          <li>Keyboard shortcuts audited: seek keys work from the subtitle list, subtitle size keys work across keyboard layouts, and shortcuts no longer fire behind open dialogs</li>
+          <li>Cleaner Shortcuts dialog, consistent shortcut hints in menus and tooltips, and updated screenshots</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.9" date="2026-12-06">
       <description>
         <p>WebVTT support, unified Preferences, lossless ASS/SSA and encoding fixes, expanded visual tag and timeline tools, and full batch parity.</p>

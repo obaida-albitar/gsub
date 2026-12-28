@@ -866,6 +866,176 @@ class TestEditorPanelTagEditing:
         btn.set_rgba(Gdk.RGBA(1.0, 0.0, 0.5, 0.25))
         assert editor.get_block() == '{\\c&H8000FF&}'
 
+    def test_multi_spin_rows_layout_width_editing_and_removal(self):
+        from gsub.widgets.tag_editor import TagEditorRows
+
+        win = Gtk.Window()
+        group = Adw.PreferencesGroup()
+        win.set_child(group)
+        editor = TagEditorRows(group)
+
+        changed_count = 0
+        def on_changed(_ed):
+            nonlocal changed_count
+            changed_count += 1
+        editor.connect('changed', on_changed)
+
+        editor.load_body('\\move(10,20,300,400,500,1500)\\pos(5000,50)\\fad(150,250)')
+        move_row, pos_row, fad_row = editor.get_rows()
+
+        for row, expected_title, expected_spins, expected_wc in (
+            (move_row, 'Move', 4, 4),
+            (pos_row, 'Position', 2, 4),
+            (fad_row, 'Fade', 2, 5),
+        ):
+            assert isinstance(row, Adw.PreferencesRow)
+            assert not isinstance(row, Adw.ActionRow)
+            assert row.get_activatable() is False
+            assert row.get_title() == expected_title
+            min_w, _nat_w, _, _ = row.measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert min_w <= 340, f"{expected_title} row min width {min_w} > 340"
+            spins = _find_spinbuttons(row)
+            assert len(spins) == expected_spins
+            for spin in spins:
+                assert spin.get_hexpand() is True
+                assert spin.get_width_chars() == expected_wc
+
+        # Editing Move preserves optional trailing t1, t2 args verbatim.
+        move_spins = _find_spinbuttons(move_row)
+        assert [int(s.get_value()) for s in move_spins] == [10, 20, 300, 400]
+        move_spins[2].set_value(350)
+        assert '\\move(10,20,350,400,500,1500)' in editor.get_block()
+
+        # Editing Pos Y preserves clamped/untouched X verbatim.
+        pos_spins = _find_spinbuttons(pos_row)
+        assert pos_spins[0].get_value() == 4096
+        pos_spins[1].set_value(75)
+        assert '\\pos(5000,75)' in editor.get_block()
+
+        # Editing Fade updates In and Out cleanly.
+        fad_spins = _find_spinbuttons(fad_row)
+        fad_spins[0].set_value(300)
+        fad_spins[1].set_value(400)
+        assert '\\fad(300,400)' in editor.get_block()
+
+        # Removing each row via trash button updates the block and emits changed.
+        before = changed_count
+        _find_trash_button(move_row).emit('clicked')
+        assert '\\move(' not in editor.get_block()
+        assert changed_count == before + 1
+
+        _find_trash_button(pos_row).emit('clicked')
+        assert editor.get_block() == '{\\fad(300,400)}'
+
+        _find_trash_button(fad_row).emit('clicked')
+        assert editor.get_block() is None
+        win.destroy()
+
+    def test_alignment_row_grid_vertical_margins(self):
+        from gsub.widgets.style_widgets import AlignmentGrid
+        from gsub.widgets.tag_editor import TagEditorRows
+
+        editor = TagEditorRows(Adw.PreferencesGroup())
+        editor.load_body('\\an5')
+        row = editor.get_rows()[0]
+
+        def _find_grid(widget):
+            if isinstance(widget, AlignmentGrid):
+                return widget
+            child = widget.get_first_child()
+            while child is not None:
+                found = _find_grid(child)
+                if found is not None:
+                    return found
+                child = child.get_next_sibling()
+            return None
+
+        grid = _find_grid(row)
+        assert grid is not None
+        assert grid.get_margin_top() == 6
+        assert grid.get_margin_bottom() == 6
+
+    def test_argless_reset_tags_render_clean_reset_rows(self):
+        from gsub.widgets.tag_editor import TagEditorRows
+
+        def _collect_widgets(widget, cls):
+            found = []
+            if isinstance(widget, cls):
+                found.append(widget)
+            child = widget.get_first_child()
+            while child is not None:
+                found.extend(_collect_widgets(child, cls))
+                child = child.get_next_sibling()
+            return found
+
+        expected = [
+            ('\\c', 'Reset Colour', '\\c'),
+            ('\\1c', 'Reset Primary (1c)', '\\1c'),
+            ('\\2c', 'Reset Secondary (2c)', '\\2c'),
+            ('\\3c', 'Reset Outline (3c)', '\\3c'),
+            ('\\4c', 'Reset Shadow (4c)', '\\4c'),
+            ('\\fn', 'Reset Font', '\\fn'),
+            ('\\fs', 'Reset Size', '\\fs'),
+            ('\\fsp', 'Reset Letter Spacing', '\\fsp'),
+            ('\\bord', 'Reset Border Width', '\\bord'),
+            ('\\shad', 'Reset Shadow Depth', '\\shad'),
+            ('\\alpha', 'Reset Alpha', '\\alpha'),
+            ('\\1a', 'Reset Primary Alpha (1a)', '\\1a'),
+            ('\\2a', 'Reset Secondary Alpha (2a)', '\\2a'),
+            ('\\3a', 'Reset Outline Alpha (3a)', '\\3a'),
+            ('\\4a', 'Reset Shadow Alpha (4a)', '\\4a'),
+            ('\\fscx', 'Reset Scale X', '\\fscx'),
+            ('\\fscy', 'Reset Scale Y', '\\fscy'),
+            ('\\frz', 'Reset Rotation Z', '\\frz'),
+            ('\\frx', 'Reset Rotation X', '\\frx'),
+            ('\\fry', 'Reset Rotation Y', '\\fry'),
+            ('\\blur', 'Reset Blur', '\\blur'),
+        ]
+        body = ''.join(raw for raw, _, _ in expected)
+        editor = TagEditorRows(Adw.PreferencesGroup())
+        editor.load_body(body)
+
+        rows = editor.get_rows()
+        assert len(rows) == len(expected)
+        # Untouched reset tags round-trip byte-for-byte.
+        assert editor.get_block() == '{' + body + '}'
+
+        for row, (_raw, exp_title, exp_sub) in zip(rows, expected):
+            assert isinstance(row, Adw.ActionRow)
+            assert not isinstance(row, (Adw.SpinRow, Adw.ComboRow))
+            assert _collect_widgets(row, Gtk.ColorDialogButton) == []
+            assert row.get_title() == exp_title
+            assert row.get_subtitle() == exp_sub
+            labels = [lbl.get_label() for lbl in _collect_widgets(row, Gtk.Label)]
+            assert 'Style default' in labels
+            assert _find_trash_button(row) is not None
+
+        # Whitespace-only or empty-paren forms also render as reset rows.
+        editor.load_body('\\c()\\fn \\fs()')
+        ws_rows = editor.get_rows()
+        assert [r.get_title() for r in ws_rows] == [
+            'Reset Colour', 'Reset Font', 'Reset Size'
+        ]
+        assert editor.get_block() == '{\\c()\\fn \\fs()}'
+
+        # Removing a reset row via trash button drops it and emits changed.
+        emitted = []
+        editor.connect('changed', lambda _ed: emitted.append(editor.get_block()))
+        _find_trash_button(ws_rows[0]).emit('clicked')
+        assert emitted == ['{\\fn \\fs()}']
+
+        # Explicit-argument tags still build their normal interactive rows.
+        editor.load_body('\\c&H0000FF&\\fs24\\fsp0\\fnArial\\alpha&H80&')
+        normal_rows = editor.get_rows()
+        assert len(_collect_widgets(normal_rows[0], Gtk.ColorDialogButton)) == 1
+        assert isinstance(normal_rows[1], Adw.SpinRow)
+        assert normal_rows[1].get_value() == 24
+        assert isinstance(normal_rows[2], Adw.SpinRow)
+        assert normal_rows[2].get_value() == 0
+        assert isinstance(normal_rows[3], Adw.ComboRow)
+        assert isinstance(normal_rows[4], Adw.SpinRow)
+        assert normal_rows[4].get_value() == 128
+
 
 class TestSubtitleListCleanDisplay:
     def _make_view(self, texts):

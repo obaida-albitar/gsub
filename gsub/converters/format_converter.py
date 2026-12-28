@@ -13,6 +13,7 @@ import re
 from gsub.models import ASSStyle, SubtitleDocument, SubtitleEntry, SubtitleFormat
 from gsub.logger import get_logger
 from gsub.parsers.ass_tags import parse_override_block
+from gsub.parsers.ass_validator import _has_strong_rtl
 
 logger = get_logger(__name__)
 
@@ -273,6 +274,10 @@ class FormatConverter:
                 "PlayResX": "1920",
                 "PlayResY": "1080",
             }
+            has_rtl = any(
+                not entry.text.isascii() and _has_strong_rtl(entry.text)
+                for entry in source.entries
+            )
             default_style = ASSStyle(
                 name="Default",
                 fontname="Arial",
@@ -296,7 +301,7 @@ class FormatConverter:
                 margin_l=10,
                 margin_r=10,
                 margin_v=10,
-                encoding=1,
+                encoding=-1 if has_rtl else 1,
             )
             target.styles = [default_style]
 

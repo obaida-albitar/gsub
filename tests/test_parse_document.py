@@ -96,3 +96,24 @@ Style: Default,Arial,20,&H00FFFFFF,&H00000000,&H00000000,&H00000000,0,0,0,0,100,
         assert isinstance(parse_warnings, list)
         if parse_warnings:
             pass
+
+    @pytest.mark.unit
+    @pytest.mark.parser
+    def test_ass_encoding_minus_one_parses_without_warnings(self):
+        content = """[Script Info]
+Title: RTL
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,22,&H00FFFFFF,&H00000000,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,-1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,مرحبا {\\c&H0000FF&}بالعالم
+"""
+        doc, warnings = parse_subtitle_document(content, ".ass")
+        assert doc is not None
+        assert doc.format == SubtitleFormat.ASS
+        assert doc.styles[0].encoding == -1
+        assert warnings == []

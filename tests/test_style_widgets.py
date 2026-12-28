@@ -21,6 +21,7 @@ try:
         BORDER_STYLE_CHOICES,
         ENCODING_CHOICES,
         AlignmentGrid,
+        ChoiceRow,
         border_style_label,
         encoding_choices_with,
         encoding_label,
@@ -59,6 +60,8 @@ def test_border_style_label_custom_fallback():
 
 
 def test_encoding_labels_known_values():
+    assert encoding_label(-1) == "Unicode / Auto BiDi (libass RTL)"
+    assert (-1, "Unicode / Auto BiDi (libass RTL)") in ENCODING_CHOICES
     assert encoding_label(0) == "ANSI (default)"
     assert encoding_label(1) == "Default"
     assert encoding_label(4) == "Shift JIS"
@@ -72,6 +75,7 @@ def test_encoding_label_custom_fallback():
 
 
 def test_encoding_choices_with_keeps_known_value_untouched():
+    assert encoding_choices_with(-1) == ENCODING_CHOICES
     assert encoding_choices_with(1) == ENCODING_CHOICES
     assert encoding_choices_with(178) == ENCODING_CHOICES
 
@@ -169,3 +173,20 @@ def test_alignment_grid_buttons_have_position_tooltips():
     assert grid._buttons[1].get_tooltip_text() == "Bottom left (1)"
     assert grid._buttons[5].get_tooltip_text() == "Middle center (5)"
     assert grid._buttons[9].get_tooltip_text() == "Top right (9)"
+
+
+@gtkmark
+def test_choice_row_round_trips_encoding_minus_one():
+    combo = Adw.ComboRow()
+    choice = ChoiceRow(combo, ENCODING_CHOICES)
+
+    choice.set_value(-1)
+    assert choice.get_value() == -1
+    assert combo.get_selected_item().get_string() == "Unicode / Auto BiDi (libass RTL)"
+
+    choice.set_value(1)
+    assert choice.get_value() == 1
+
+    choice.set_value(-1)
+    assert choice.get_value() == -1
+    assert combo.get_selected_item().get_string() == "Unicode / Auto BiDi (libass RTL)"

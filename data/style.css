@@ -33,6 +33,13 @@
   min-height: 48px;
 }
 
+/* Batch file list row inside Gtk.ListView (replaces Adw.ActionRow to avoid
+   placing a Gtk.ListBoxRow subclass into GtkListItemWidget). */
+.batch-file-row {
+  padding: 6px 12px;
+  min-height: 50px;
+}
+
 /* Subtitle list row of the entry currently visible in the video preview.
    Same rectangle and corner radius as the clicked (:selected) highlight. */
 .subtitle-list-row.active-playing {
@@ -73,4 +80,101 @@ row:selected .subtitle-list-row.active-playing {
   border-radius: 999px;
   background-color: @accent_bg_color;
   color: @accent_fg_color;
+}
+
+/* Libadwaita styles `row.expander:checked image.expander-row-arrow` with a
+   descendant combinator, so expanding an outer ExpanderRow (such as the
+   Formatting section) also rotates and accents the chevron arrows of
+   collapsed nested ExpanderRows inside it. Reset any collapsed nested
+   ExpanderRow's own header arrow back to its unchecked state. */
+row.expander:checked row.expander:not(:checked) > box > list > row.header image.expander-row-arrow:dir(ltr) {
+  -gtk-icon-transform: rotate(0.5turn);
+  opacity: var(--dim-opacity);
+  color: inherit;
+}
+
+row.expander:checked row.expander:not(:checked) > box > list > row.header image.expander-row-arrow:dir(rtl) {
+  -gtk-icon-transform: rotate(-0.5turn);
+  opacity: var(--dim-opacity);
+  color: inherit;
+}
+
+row.expander:checked row.expander:not(:checked) > box > list > row.header image.expander-row-arrow:disabled {
+  filter: Opacity(var(--disabled-opacity));
+}
+
+/* Unified Text Content card: vertically centered integrated toolbar above
+   the subtitle TextView. */
+.editor-text-toolbar {
+  padding: 6px 10px;
+}
+
+.editor-text-toolbar button {
+  min-height: 26px;
+  min-width: 26px;
+}
+
+.editor-dir-toggle > button {
+  min-height: 26px;
+  min-width: 0;
+  padding: 2px 10px;
+  font-size: 0.85em;
+}
+
+.editor-rlm-btn {
+  min-height: 26px;
+  min-width: 0;
+  padding: 2px 8px;
+  font-size: 0.85em;
+}
+
+/* Read-only Original Reference card displayed above the editable TextView
+   during translation sessions. Recessed surface + compact action header. */
+.reference-text-card {
+  background-color: color-mix(in srgb, var(--card-bg-color) 55%, var(--window-bg-color));
+}
+
+.reference-header {
+  padding: 5px 10px 5px 12px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.reference-header button {
+  min-height: 26px;
+  min-width: 26px;
+  padding: 2px 4px;
+}
+
+.reference-text-body {
+  padding: 10px 14px 12px 14px;
+  line-height: 1.4;
+}
+
+/* Compact translation status pills (Light & Dark native via libadwaita tokens). */
+.translation-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  background-color: color-mix(in srgb, var(--window-fg-color) 10%, transparent);
+  color: color-mix(in srgb, var(--window-fg-color) 80%, transparent);
+}
+
+.translation-pill.translated {
+  background-color: color-mix(in srgb, var(--success-bg-color) 18%, transparent);
+  color: var(--success-color);
+}
+
+.translation-pill.edited {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+  color: var(--accent-color);
+}
+
+.translation-pill.failed {
+  background-color: color-mix(in srgb, var(--error-bg-color) 18%, transparent);
+  color: var(--error-color);
+}
+
+.translation-pill.skipped {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 18%, transparent);
+  color: var(--warning-color);
 }

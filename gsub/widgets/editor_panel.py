@@ -5,6 +5,7 @@ Provides text and timing editing for the selected subtitle entry.
 """
 
 from dataclasses import dataclass
+from typing import Optional
 
 import gi
 
@@ -13,15 +14,18 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
+from gsub.bidi import RLM, detect_text_direction
 from gsub.models import SubtitleEntry, SubtitleFormat, TimeCode
 from gsub.parsers.ass_tags import (  # noqa: E402
     BLOCK_PATTERN,
     parse_override_block,
     split_override_blocks,
+    strip_override_blocks,
 )
 from gsub.quality import QualitySettings, text_metrics
 from gsub.resources import get_translator, template_resource_path
 from gsub.search import _visible_source  # noqa: E402
+from gsub.spellcheck import SpellChecker
 from gsub.widgets.tag_editor import TagEditorRows  # noqa: E402
 
 _ = get_translator()
@@ -66,6 +70,8 @@ _LINE_LEVEL_TAGS = frozenset({
     'clip',
     'iclip',
 })
+
+_REFERENCE_STATUS_CLASSES = ("translated", "edited", "failed", "skipped")
 
 
 def _closing_tags_body(body: str) -> str:
@@ -163,6 +169,35 @@ def map_match_to_editor_span(
     return None
 
 
+class _NaturalWidthLayout(Gtk.BinLayout):
+    """BinLayout requesting at least a target natural width without raising minimum width."""
+
+    def __init__(self, natural_width: int = 500):
+        super().__init__()
+        self._natural_width = natural_width
+
+    def do_measure(self, widget, orientation, for_size):
+        minimum = 0
+        natural = 0
+        min_base = -1
+        nat_base = -1
+        child = widget.get_first_child()
+        while child is not None:
+            if child.should_layout():
+                c_min, c_nat, c_min_b, c_nat_b = child.measure(orientation, for_size)
+                minimum = max(minimum, c_min)
+                natural = max(natural, c_nat)
+                if c_min_b > -1:
+                    min_base = max(min_base, c_min_b)
+                if c_nat_b > -1:
+                    nat_base = max(nat_base, c_nat_b)
+            child = child.get_next_sibling()
+        if orientation == Gtk.Orientation.HORIZONTAL:
+            natural = max(natural, self._natural_width)
+            return minimum, natural, -1, -1
+        return minimum, natural, min_base, nat_base
+
+
 @dataclass
 class _TagGroup:
     """A non-leading {...} block anchored to its offset in the buffer.
@@ -195,16 +230,36 @@ class EditorPanel(Gtk.Box):
         "multi-style-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, str)),
         "multi-metadata-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, object, object, object)),
         "multi-position-changed": (GObject.SignalFlags.RUN_FIRST, None, (object, object, object, object)),
+        "translate-cue-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "revert-cue-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "close-reference-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
     # Template children.
     style_row = Gtk.Template.Child()
     text_expander = Gtk.Template.Child()
+    reference_card = Gtk.Template.Child()
+    reference_title = Gtk.Template.Child()
+    reference_status_pill = Gtk.Template.Child()
+    ref_copy_btn = Gtk.Template.Child()
+    ref_translate_btn = Gtk.Template.Child()
+    ref_revert_btn = Gtk.Template.Child()
+    ref_close_btn = Gtk.Template.Child()
+    reference_scroll = Gtk.Template.Child()
+    reference_text_label = Gtk.Template.Child()
+    text_toolbar = Gtk.Template.Child()
+    text_toolbar_sep = Gtk.Template.Child()
     srt_format_bar = Gtk.Template.Child()
+    bidi_label_box = Gtk.Template.Child()
     srt_bold_btn = Gtk.Template.Child()
     srt_italic_btn = Gtk.Template.Child()
     srt_underline_btn = Gtk.Template.Child()
     srt_color_btn = Gtk.Template.Child()
+    bidi_controls_bar = Gtk.Template.Child()
+    dir_auto_btn = Gtk.Template.Child()
+    dir_ltr_btn = Gtk.Template.Child()
+    dir_rtl_btn = Gtk.Template.Child()
+    insert_rlm_btn = Gtk.Template.Child()
     text_view = Gtk.Template.Child()
     readability_row = Gtk.Template.Child()
     formatting_expander = Gtk.Template.Child()
@@ -264,6 +319,27 @@ class EditorPanel(Gtk.Box):
         self._quality_settings = QualitySettings()
         self._highlight_quality_live = True
 
+        # Inline spellcheck state (lazy-initialized via set_spellcheck_settings).
+        self._spellcheck_enabled = False
+        self._spell_checker: Optional[SpellChecker] = None
+        self._owns_spell_checker = False
+        self._spell_language: Optional[str] = None
+        self._spell_config_dir: Optional[str] = None
+        self._spellcheck_timeout_id = None
+        self._misspelled_spans: list[tuple[int, int, str]] = []
+        self._spell_click_span: Optional[tuple[int, int, str]] = None
+
+        # Editor paragraph direction mode ("auto" | "ltr" | "rtl").
+        self._text_direction_mode = "auto"
+
+        # Original Reference card state (shown during translation sessions).
+        self._reference_raw_text: Optional[str] = None
+        self._reference_display_text: str = ""
+        self._reference_status_css: Optional[str] = None
+        self._reference_busy: bool = False
+        self._reference_can_translate: bool = False
+        self._reference_can_revert: bool = False
+
         # Style dropdown model (ASS/SSA only; the row is hidden by default in
         # the template).
         self.style_model = Gtk.StringList.new([])
@@ -282,6 +358,19 @@ class EditorPanel(Gtk.Box):
         self._match_tag = self.text_buffer.create_tag(
             "search-match",
             background_rgba=Gdk.RGBA(0.95, 0.75, 0.20, 0.45),
+        )
+        self._spell_error_tag = self.text_buffer.create_tag(
+            "spell-error",
+            underline=Pango.Underline.ERROR,
+        )
+        # In GTK4 TextView, Pango auto-dir aligns RTL paragraphs to the right
+        # under Justification.LEFT and inverts them under Justification.RIGHT.
+        # Applying this tag ONLY to lines whose Pango base direction differs
+        # from the target direction keeps Arabic/Hebrew right-aligned without
+        # ever inverting them.
+        self._dir_flip_tag = self.text_buffer.create_tag(
+            "dir-align-flip",
+            justification=Gtk.Justification.RIGHT,
         )
         self._anchor_marks: list[Gtk.TextMark] = []
         self.text_buffer.connect("changed", self._on_text_buffer_changed)
@@ -304,18 +393,35 @@ class EditorPanel(Gtk.Box):
         inline_actions.add_action(action)
         self.text_view.insert_action_group('text-tags', inline_actions)
 
+        spell_actions = Gio.SimpleActionGroup()
+        replace_action = Gio.SimpleAction.new('replace', GLib.VariantType.new('s'))
+        replace_action.connect('activate', self._on_spell_replace)
+        spell_actions.add_action(replace_action)
+        add_word_action = Gio.SimpleAction.new('add-word', None)
+        add_word_action.connect('activate', self._on_spell_add_word)
+        spell_actions.add_action(add_word_action)
+        ignore_word_action = Gio.SimpleAction.new('ignore-word', None)
+        ignore_word_action.connect('activate', self._on_spell_ignore_word)
+        spell_actions.add_action(ignore_word_action)
+        no_sugg_action = Gio.SimpleAction.new('no-suggestions', None)
+        no_sugg_action.set_enabled(False)
+        spell_actions.add_action(no_sugg_action)
+        self.text_view.insert_action_group('spell', spell_actions)
+
         # "Add Formatting Here" is appended for ASS/SSA in
         # set_document_context, once the format is known.
         self._inline_menu = Gio.Menu()
         self.text_view.set_extra_menu(self._inline_menu)
 
-        # The built-in menu pops on right-click by itself; this gesture only
-        # records where, so Add Formatting can target the click position
-        # (popping anything here would contend with the built-in menu again).
+        # The built-in menu pops on right-click in BUBBLE phase; running in
+        # CAPTURE phase (without claiming) lets us record the click offset and
+        # populate spellcheck suggestions in extra-menu BEFORE GTK pops it.
         text_right_click = Gtk.GestureClick.new()
         text_right_click.set_button(3)
+        text_right_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         text_right_click.connect('pressed', self._on_text_right_click)
         self.text_view.add_controller(text_right_click)
+        self.connect("unrealize", EditorPanel._on_unrealize)
 
         # Row count of the leading block's editor; a grown count means a
         # row was added and the group headers must be moved after it.
@@ -455,6 +561,7 @@ class EditorPanel(Gtk.Box):
             self.position_group.set_visible(is_ass)
             self.metadata_group.set_visible(is_ass)
             self.srt_format_bar.set_visible(is_srt_vtt)
+            self._sync_text_toolbar_chrome()
 
             if is_ass and self.current_entry is not None:
                 try:
@@ -486,11 +593,17 @@ class EditorPanel(Gtk.Box):
                         spin.set_value(snapped)
 
             # Context menu: append Add Formatting Here only where tags exist.
-            self._inline_menu.remove_all()
-            if is_ass:
-                self._inline_menu.append(_("Add Formatting Here"), 'text-tags.add')
+            self._spell_click_span = None
+            self._rebuild_inline_menu()
         finally:
             self._updating = prev_updating
+        if self.current_entry is not None:
+            self._apply_text_direction()
+            if self._spellcheck_enabled:
+                self.run_spellcheck_now()
+        if self._reference_raw_text is not None:
+            self._apply_reference_display()
+            self._sync_reference_action_sensitivity()
 
     def set_entry(self, entry: SubtitleEntry, position: int):
         """Set the current entry to edit."""
@@ -498,6 +611,7 @@ class EditorPanel(Gtk.Box):
 
         self._multi_positions = []
         self._inline_click_offset = None
+        self._spell_click_span = None
         self.current_entry = entry
         self.current_position = position
         self._updating = True
@@ -506,6 +620,8 @@ class EditorPanel(Gtk.Box):
             self.text_view.set_sensitive(True)
             self.text_expander.set_sensitive(True)
             self.text_expander.set_subtitle(_("Edit the subtitle text"))
+            self.bidi_controls_bar.set_visible(True)
+            self._sync_text_toolbar_chrome()
             self.timing_group.set_sensitive(True)
 
             # Update style, margins, and ASS metadata (ASS/SSA)
@@ -545,6 +661,7 @@ class EditorPanel(Gtk.Box):
             self.srt_format_bar.set_visible(
                 self._format in (SubtitleFormat.SRT, SubtitleFormat.VTT)
             )
+            self._sync_text_toolbar_chrome()
             self._update_formatting_subtitle()
 
             # Update start time
@@ -561,6 +678,12 @@ class EditorPanel(Gtk.Box):
 
             # Update duration
             self._update_duration()
+            self._rebuild_inline_menu()
+            self._apply_text_direction()
+            if self._spellcheck_enabled:
+                self.run_spellcheck_now()
+            else:
+                self._clear_spellcheck_highlights()
         finally:
             self._updating = False
         self.set_sensitive(True)
@@ -574,6 +697,7 @@ class EditorPanel(Gtk.Box):
 
         self._multi_positions = list(positions)
         self._inline_click_offset = None
+        self._spell_click_span = None
         self.current_entry = None
         self.current_position = -1
         self._updating = True
@@ -584,12 +708,18 @@ class EditorPanel(Gtk.Box):
             self._leading_row_count = 0
             self._clear_tag_groups()
             self._refresh_anchor_highlights()
+            self._clear_spellcheck_highlights()
+            self._clear_direction_tags()
+            self._rebuild_inline_menu()
+            self.clear_reference()
 
             self.text_view.set_sensitive(False)
             self.text_expander.set_sensitive(False)
             self.text_expander.set_subtitle(_("%d subtitles selected") % len(positions))
             self.formatting_expander.set_visible(False)
             self.srt_format_bar.set_visible(False)
+            self.bidi_controls_bar.set_visible(False)
+            self._sync_text_toolbar_chrome()
             self.timing_group.set_sensitive(False)
             self.readability_row.remove_css_class("warning")
             self.readability_row.remove_css_class("error")
@@ -662,6 +792,7 @@ class EditorPanel(Gtk.Box):
         self.current_position = -1
         self._multi_positions = []
         self._inline_click_offset = None
+        self._spell_click_span = None
         self._current_selected_style = None
         self._updating = True
         try:
@@ -669,6 +800,8 @@ class EditorPanel(Gtk.Box):
             self.text_view.set_sensitive(True)
             self.text_expander.set_sensitive(True)
             self.text_expander.set_subtitle(_("Edit the subtitle text"))
+            self.bidi_controls_bar.set_visible(True)
+            self._sync_text_toolbar_chrome()
             self.timing_group.set_sensitive(True)
 
             self.text_buffer.set_text("")
@@ -676,7 +809,11 @@ class EditorPanel(Gtk.Box):
             self._leading_row_count = 0
             self._clear_tag_groups()
             self._refresh_anchor_highlights()
+            self._clear_spellcheck_highlights()
+            self._clear_direction_tags()
+            self._rebuild_inline_menu()
             self.clear_match_highlight()
+            self.clear_reference()
 
             for spin in [
                 self.start_hour,
@@ -705,7 +842,8 @@ class EditorPanel(Gtk.Box):
 
     def _cancel_pending_changes(self):
         for timer_attr in ("_text_change_timeout_id", "_timing_changed_id",
-                           "_position_changed_id", "_metadata_changed_id"):
+                           "_position_changed_id", "_metadata_changed_id",
+                           "_spellcheck_timeout_id"):
             source_id = getattr(self, timer_attr)
             if source_id is not None:
                 GLib.source_remove(source_id)
@@ -754,6 +892,178 @@ class EditorPanel(Gtk.Box):
     def focus_text(self):
         """Focus the text editor."""
         self.text_view.grab_focus()
+
+    # --- Original Reference card (translation sessions) ------------------------
+
+    def _format_reference_display_text(self, raw_text: str) -> str:
+        """Compute clean read-only display text matching EditorPanel conventions."""
+        if not raw_text:
+            return ""
+        if self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+            clean = strip_override_blocks(raw_text)
+            return (
+                clean.replace(r"\N", "\n")
+                .replace(r"\n", "\n")
+                .replace(r"\h", "\u00a0")
+            )
+        return raw_text
+
+    def _reference_copy_text(self) -> str:
+        """Return clean display text when non-blank, else raw original fallback."""
+        if self._reference_display_text and self._reference_display_text.strip():
+            return self._reference_display_text
+        return self._reference_raw_text or ""
+
+    def _apply_reference_display(self) -> None:
+        """Populate reference_text_label text, dim placeholder, and BiDi direction."""
+        if self._reference_raw_text is None:
+            return
+        display = self._format_reference_display_text(self._reference_raw_text)
+        self._reference_display_text = display
+        if display.strip():
+            self.reference_text_label.set_text(display)
+            self.reference_text_label.remove_css_class("dim-label")
+            fmt = self._format or SubtitleFormat.SRT
+            direction = detect_text_direction(self._reference_raw_text, fmt)
+            if direction == "rtl":
+                self.reference_text_label.set_direction(Gtk.TextDirection.RTL)
+            elif direction == "ltr":
+                self.reference_text_label.set_direction(Gtk.TextDirection.LTR)
+            else:
+                self.reference_text_label.set_direction(Gtk.TextDirection.NONE)
+        else:
+            self.reference_text_label.set_text(_("(Empty)"))
+            self.reference_text_label.add_css_class("dim-label")
+            self.reference_text_label.set_direction(Gtk.TextDirection.NONE)
+
+    def _sync_reference_action_sensitivity(self) -> None:
+        """Update reference card button sensitivity from active state and busy flag."""
+        has_ref = self._reference_raw_text is not None
+        busy = self._reference_busy
+        self.ref_copy_btn.set_sensitive(has_ref and bool(self._reference_copy_text()))
+        self.ref_translate_btn.set_sensitive(
+            has_ref and not busy and self._reference_can_translate
+        )
+        self.ref_revert_btn.set_sensitive(
+            has_ref and not busy and self._reference_can_revert
+        )
+
+    def _reset_reference_scroll(self) -> None:
+        """Reset vertical scroll position of the reference card to the top."""
+        vadj = self.reference_scroll.get_vadjustment()
+        if vadj is not None:
+            vadj.set_value(0.0)
+
+    def set_reference_text(
+        self,
+        original_text: Optional[str],
+        *,
+        title: Optional[str] = None,
+        status: Optional[str] = None,
+        status_css: Optional[str] = None,
+        error_message: Optional[str] = None,
+        can_translate: bool = True,
+        can_revert: bool = True,
+    ) -> None:
+        """Show or hide the read-only Original Reference card above the editor."""
+        prev_raw_text = self._reference_raw_text
+        if self._reference_status_css:
+            self.reference_status_pill.remove_css_class(self._reference_status_css)
+            self._reference_status_css = None
+        for cls in _REFERENCE_STATUS_CLASSES:
+            self.reference_status_pill.remove_css_class(cls)
+
+        if original_text is None:
+            self._reference_raw_text = None
+            self._reference_display_text = ""
+            self._reference_can_translate = False
+            self._reference_can_revert = False
+            self.reference_card.set_visible(False)
+            self.reference_title.set_text(_("Original Reference"))
+            self.reference_text_label.set_text("")
+            self.reference_text_label.remove_css_class("dim-label")
+            self.reference_text_label.set_direction(Gtk.TextDirection.NONE)
+            self._reset_reference_scroll()
+            self.reference_status_pill.set_text("")
+            self.reference_status_pill.set_tooltip_text("")
+            self.reference_status_pill.set_visible(False)
+            self._sync_reference_action_sensitivity()
+            return
+
+        self._reference_raw_text = original_text
+        self._reference_can_translate = bool(can_translate)
+        self._reference_can_revert = bool(can_revert)
+
+        self.reference_title.set_text(title if title else _("Original Reference"))
+        self._apply_reference_display()
+        if original_text != prev_raw_text:
+            self._reset_reference_scroll()
+
+        if status:
+            self.reference_status_pill.set_text(status)
+            if status_css:
+                self.reference_status_pill.add_css_class(status_css)
+                self._reference_status_css = status_css
+            self.reference_status_pill.set_tooltip_text(error_message or "")
+            self.reference_status_pill.set_visible(True)
+        else:
+            self.reference_status_pill.set_text("")
+            self.reference_status_pill.set_tooltip_text(error_message or "")
+            self.reference_status_pill.set_visible(False)
+
+        self._sync_reference_action_sensitivity()
+        self.reference_card.set_visible(True)
+
+    def clear_reference(self) -> None:
+        """Hide the Original Reference card and clear stored reference state."""
+        self.set_reference_text(None)
+
+    def get_reference_text(self) -> Optional[str]:
+        """Return the stored raw original reference text, or ``None`` if hidden."""
+        return self._reference_raw_text
+
+    def set_reference_busy(self, busy: bool) -> None:
+        """Disable translate/revert reference actions while a translation job runs."""
+        self._reference_busy = bool(busy)
+        self._sync_reference_action_sensitivity()
+
+    @Gtk.Template.Callback()
+    def on_ref_copy(self, _button):
+        """Copy clean display reference text (or raw fallback) safely to clipboard."""
+        text = self._reference_copy_text()
+        if not text:
+            return
+        try:
+            display = self.get_display()
+            if display is None:
+                display = Gdk.Display.get_default()
+            if display is None:
+                return
+            clipboard = self.get_clipboard()
+            if clipboard is None:
+                return
+            clipboard.set(text)
+        except Exception:
+            return
+
+    @Gtk.Template.Callback()
+    def on_ref_translate(self, _button):
+        """Request translation for the currently selected subtitle cue."""
+        if self._reference_busy or not self._reference_can_translate:
+            return
+        self.emit("translate-cue-requested")
+
+    @Gtk.Template.Callback()
+    def on_ref_revert(self, _button):
+        """Request reverting the currently selected subtitle cue to its original."""
+        if self._reference_busy or not self._reference_can_revert:
+            return
+        self.emit("revert-cue-requested")
+
+    @Gtk.Template.Callback()
+    def on_ref_close(self, _button):
+        """Request hiding the Original Reference card."""
+        self.emit("close-reference-requested")
 
     def _on_style_selected(self, *args):
         if self._updating:
@@ -962,6 +1272,8 @@ class EditorPanel(Gtk.Box):
         # insert-text/delete-range handlers that only shift offsets.
         self._refresh_tag_group_headers()
         self._refresh_anchor_highlights()
+        self._apply_text_direction()
+        self._schedule_spellcheck()
         self._queue_text_change()
 
     def _load_tagged_text(self, text: str):
@@ -1009,14 +1321,27 @@ class EditorPanel(Gtk.Box):
                 continue
             offset = min(group.offset, len(text))
             line_no = text.count('\n', 0, offset) + 1
+            line_start = text.rfind('\n', 0, offset) + 1
             line_end = text.find('\n', offset)
             if line_end == -1:
                 line_end = len(text)
             snippet = text[offset:line_end].strip()
             if len(snippet) > 40:
                 snippet = snippet[:40].rstrip() + '…'
+            if snippet:
+                subtitle = snippet
+            elif offset == line_end and line_start < line_end:
+                subtitle = _("(end of line)")
+            elif line_start == line_end:
+                subtitle = _("(empty line)")
+            else:
+                subtitle = (
+                    _("(end of line)")
+                    if text[line_start:offset].strip()
+                    else _("(empty line)")
+                )
             group.header.set_title(_("Line %d tags") % line_no)
-            group.header.set_subtitle(snippet or _("(empty line)"))
+            group.header.set_subtitle(subtitle)
 
     def _clear_tag_groups(self):
         """Drop every per-line tag group's header and rows from the panel."""
@@ -1160,22 +1485,378 @@ class EditorPanel(Gtk.Box):
         else:
             self.formatting_expander.set_subtitle(_("%d tags") % count)
 
+    # --- Inline Spell Checking & BiDi Direction --------------------------------
+
+    def _on_unrealize(self, *_args):
+        self.cleanup()
+
+    def cleanup(self) -> None:
+        """Cancel pending debounce timers and release owned spell-checker resources."""
+        self._cancel_pending_changes()
+        if self._owns_spell_checker and self._spell_checker is not None:
+            self._spell_checker.close()
+            self._spell_checker = None
+            self._owns_spell_checker = False
+            self._spell_language = None
+
+    def set_spellcheck_settings(
+        self,
+        *,
+        enabled: bool,
+        language: str = "auto",
+        config_dir: Optional[str] = None,
+        checker: Optional[SpellChecker] = None,
+    ) -> None:
+        """Configure inline spell checking (called by preferences wiring or tests)."""
+        enabled_bool = bool(enabled)
+        norm_language = (language or "auto").strip() or "auto"
+        if (
+            checker is None
+            and enabled_bool == self._spellcheck_enabled
+            and (
+                not enabled_bool
+                or (
+                    self._spell_checker is not None
+                    and norm_language == self._spell_language
+                    and config_dir == self._spell_config_dir
+                )
+            )
+        ):
+            return
+
+        self._spellcheck_enabled = enabled_bool
+        if checker is not None:
+            if self._owns_spell_checker and self._spell_checker is not None and self._spell_checker is not checker:
+                self._spell_checker.close()
+            self._spell_checker = checker
+            self._owns_spell_checker = False
+            self._spell_config_dir = config_dir
+            self._spell_language = getattr(checker, "_requested_language", norm_language)
+        elif self._spellcheck_enabled:
+            if self._spell_checker is None or config_dir != self._spell_config_dir:
+                if self._owns_spell_checker and self._spell_checker is not None:
+                    self._spell_checker.close()
+                self._spell_checker = SpellChecker(language=norm_language, config_dir=config_dir)
+                self._owns_spell_checker = True
+                self._spell_config_dir = config_dir
+                self._spell_language = norm_language
+            elif norm_language != self._spell_language:
+                self._spell_checker.set_language(norm_language)
+                self._spell_language = norm_language
+
+        self._spell_click_span = None
+        if not self._spellcheck_enabled or self._spell_checker is None or not self._spell_checker.is_available:
+            if self._spellcheck_timeout_id is not None:
+                GLib.source_remove(self._spellcheck_timeout_id)
+                self._spellcheck_timeout_id = None
+            self._clear_spellcheck_highlights()
+            self._rebuild_inline_menu()
+            return
+
+        if self.current_entry is not None:
+            self.run_spellcheck_now()
+
+    def _clear_spellcheck_highlights(self) -> None:
+        start_it, end_it = self.text_buffer.get_bounds()
+        self.text_buffer.remove_tag(self._spell_error_tag, start_it, end_it)
+        self._misspelled_spans = []
+
+    def _schedule_spellcheck(self) -> None:
+        if self._spellcheck_timeout_id is not None:
+            GLib.source_remove(self._spellcheck_timeout_id)
+            self._spellcheck_timeout_id = None
+        if (
+            not self._spellcheck_enabled
+            or self._spell_checker is None
+            or not self._spell_checker.is_available
+        ):
+            self._clear_spellcheck_highlights()
+            return
+        self._spellcheck_timeout_id = GLib.timeout_add(250, self._on_spellcheck_timeout)
+
+    def _on_spellcheck_timeout(self) -> bool:
+        self._spellcheck_timeout_id = None
+        self.run_spellcheck_now()
+        return False
+
+    def run_spellcheck_now(self) -> list[tuple[int, int, str]]:
+        """Run spell check immediately on the current text buffer and update error tags."""
+        if self._spellcheck_timeout_id is not None:
+            GLib.source_remove(self._spellcheck_timeout_id)
+            self._spellcheck_timeout_id = None
+        self._clear_spellcheck_highlights()
+        if (
+            not self._spellcheck_enabled
+            or self._spell_checker is None
+            or not self._spell_checker.is_available
+        ):
+            return []
+        start_it, end_it = self.text_buffer.get_bounds()
+        text = self.text_buffer.get_text(start_it, end_it, False)
+        if not text:
+            return []
+        fmt = self._format or SubtitleFormat.SRT
+        spans = self._spell_checker.find_misspelled(text, fmt)
+        self._misspelled_spans = spans
+        char_count = self.text_buffer.get_char_count()
+        for s, e, _word in spans:
+            if 0 <= s < e <= char_count:
+                self.text_buffer.apply_tag(
+                    self._spell_error_tag,
+                    self.text_buffer.get_iter_at_offset(s),
+                    self.text_buffer.get_iter_at_offset(e),
+                )
+        return list(spans)
+
+    def _rebuild_inline_menu(
+        self,
+        spell_word: Optional[str] = None,
+        suggestions: Optional[list[str]] = None,
+    ) -> None:
+        """Rebuild text-view extra-menu without breaking ASS Add Formatting or idle state."""
+        self._inline_menu.remove_all()
+        is_ass = self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA)
+        if spell_word:
+            sugg_section = Gio.Menu()
+            if suggestions:
+                for suggestion in suggestions[:5]:
+                    item = Gio.MenuItem.new(suggestion, None)
+                    item.set_action_and_target_value(
+                        "spell.replace", GLib.Variant.new_string(suggestion)
+                    )
+                    sugg_section.append_item(item)
+            else:
+                sugg_section.append(_("(No suggestions)"), "spell.no-suggestions")
+            self._inline_menu.append_section(None, sugg_section)
+
+            dict_section = Gio.Menu()
+            dict_section.append(
+                _('Add "%s" to Dictionary') % spell_word, "spell.add-word"
+            )
+            dict_section.append(_('Ignore "%s"') % spell_word, "spell.ignore-word")
+            self._inline_menu.append_section(None, dict_section)
+
+            if is_ass:
+                fmt_section = Gio.Menu()
+                fmt_section.append(_("Add Formatting Here"), "text-tags.add")
+                self._inline_menu.append_section(None, fmt_section)
+        elif is_ass:
+            self._inline_menu.append(_("Add Formatting Here"), "text-tags.add")
+
+    def _prepare_context_menu_at_offset(
+        self, offset: int, *, over_text: bool = True
+    ) -> None:
+        """Populate extra-menu for a right-click at buffer character ``offset``."""
+        if self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+            self._inline_click_offset = offset
+
+        if self._spellcheck_timeout_id is not None:
+            self.run_spellcheck_now()
+
+        hit: Optional[tuple[int, int, str]] = None
+        if (
+            self._spellcheck_enabled
+            and self._spell_checker is not None
+            and self._spell_checker.is_available
+        ):
+            for start, end, word in self._misspelled_spans:
+                if start <= offset < end or (over_text and start <= offset <= end):
+                    hit = (start, end, word)
+                    break
+
+        if hit is not None:
+            self._spell_click_span = hit
+            suggestions = self._spell_checker.suggest(hit[2], limit=5)
+            self._rebuild_inline_menu(spell_word=hit[2], suggestions=suggestions)
+        else:
+            self._spell_click_span = None
+            self._rebuild_inline_menu()
+
+    def _on_spell_replace(self, _action, param):
+        """Replace the right-clicked misspelled word with the chosen suggestion."""
+        if self._spell_click_span is None or param is None:
+            return
+        start, end, expected_word = self._spell_click_span
+        self._spell_click_span = None
+        replacement = param.get_string()
+        buf = self.text_buffer
+        char_count = buf.get_char_count()
+        if start < 0 or end > char_count or start >= end:
+            self._rebuild_inline_menu()
+            return
+        s_it = buf.get_iter_at_offset(start)
+        e_it = buf.get_iter_at_offset(end)
+        if buf.get_text(s_it, e_it, False) != expected_word:
+            self._rebuild_inline_menu()
+            return
+        buf.begin_user_action()
+        buf.insert(e_it, replacement)
+        buf.delete(buf.get_iter_at_offset(start), buf.get_iter_at_offset(end))
+        buf.end_user_action()
+        self._rebuild_inline_menu()
+        self.run_spellcheck_now()
+
+    def _on_spell_add_word(self, _action, _param):
+        """Persist the right-clicked misspelled word to the user dictionary."""
+        if self._spell_click_span is None or self._spell_checker is None:
+            return
+        word = self._spell_click_span[2]
+        self._spell_click_span = None
+        self._spell_checker.add_to_dictionary(word)
+        self._rebuild_inline_menu()
+        self.run_spellcheck_now()
+
+    def _on_spell_ignore_word(self, _action, _param):
+        """Ignore the right-clicked misspelled word for the current session."""
+        if self._spell_click_span is None or self._spell_checker is None:
+            return
+        word = self._spell_click_span[2]
+        self._spell_click_span = None
+        self._spell_checker.ignore_word(word)
+        self._rebuild_inline_menu()
+        self.run_spellcheck_now()
+
+    def _sync_text_toolbar_chrome(self) -> None:
+        """Keep the integrated text toolbar, separator, and Direction label in sync."""
+        show_srt = self.srt_format_bar.get_visible()
+        show_bidi = self.bidi_controls_bar.get_visible()
+        show_toolbar = show_srt or show_bidi
+        self.text_toolbar.set_visible(show_toolbar)
+        self.text_toolbar_sep.set_visible(show_toolbar)
+        self.bidi_label_box.set_visible(show_bidi and not show_srt)
+
+    def get_text_direction_mode(self) -> str:
+        """Return active editor text direction mode: ``'auto'``, ``'ltr'``, or ``'rtl'``."""
+        return self._text_direction_mode
+
+    def set_text_direction_mode(self, mode: str) -> None:
+        """Set editor text direction mode (``'auto'``, ``'ltr'``, or ``'rtl'``)."""
+        if mode not in ("auto", "ltr", "rtl"):
+            raise ValueError(f"Unsupported text direction mode: {mode!r}")
+        self._text_direction_mode = mode
+        btn_map = {
+            "auto": self.dir_auto_btn,
+            "ltr": self.dir_ltr_btn,
+            "rtl": self.dir_rtl_btn,
+        }
+        target_btn = btn_map[mode]
+        if not target_btn.get_active():
+            prev = self._updating
+            self._updating = True
+            try:
+                target_btn.set_active(True)
+            finally:
+                self._updating = prev
+        self._apply_text_direction()
+
+    @Gtk.Template.Callback()
+    def on_dir_auto_toggled(self, button):
+        if not self._updating and button.get_active():
+            self._text_direction_mode = "auto"
+            self._apply_text_direction()
+
+    @Gtk.Template.Callback()
+    def on_dir_ltr_toggled(self, button):
+        if not self._updating and button.get_active():
+            self._text_direction_mode = "ltr"
+            self._apply_text_direction()
+
+    @Gtk.Template.Callback()
+    def on_dir_rtl_toggled(self, button):
+        if not self._updating and button.get_active():
+            self._text_direction_mode = "rtl"
+            self._apply_text_direction()
+
+    @Gtk.Template.Callback()
+    def on_insert_rlm(self, _button):
+        """Insert a Unicode Right-to-Left Mark (U+200F) at the cursor position."""
+        if self.current_position < 0 or not self.text_view.get_sensitive():
+            return
+        buf = self.text_buffer
+        ins = buf.get_iter_at_mark(buf.get_insert())
+        buf.begin_user_action()
+        buf.insert(ins, RLM)
+        buf.end_user_action()
+
+    def _clear_direction_tags(self) -> None:
+        start_it, end_it = self.text_buffer.get_bounds()
+        self.text_buffer.remove_tag(self._dir_flip_tag, start_it, end_it)
+
+    def _apply_text_direction(self) -> None:
+        """Apply per-paragraph visual alignment matching the active direction mode.
+
+        GTK4 ``Gtk.TextView`` always resolves per-paragraph Pango auto-dir and
+        interprets ``Justification.LEFT`` as paragraph start (right edge for RTL,
+        left edge for LTR) and ``Justification.RIGHT`` as the opposite edge.
+        We keep ``Justification.LEFT`` on the view and apply ``_dir_flip_tag``
+        ONLY to lines whose Pango base direction differs from the target so
+        Arabic/Hebrew lines are never inverted while SRT-tagged or neutral
+        lines align cleanly.
+        """
+        buf = self.text_buffer
+        start_it, end_it = buf.get_bounds()
+        buf.remove_tag(self._dir_flip_tag, start_it, end_it)
+        self.text_view.set_justification(Gtk.Justification.LEFT)
+
+        mode = self._text_direction_mode
+        text = buf.get_text(start_it, end_it, False)
+        fmt = self._format or SubtitleFormat.SRT
+
+        if mode == "rtl":
+            self.text_view.set_direction(Gtk.TextDirection.RTL)
+            cue_dir = "rtl"
+        elif mode == "ltr":
+            self.text_view.set_direction(Gtk.TextDirection.LTR)
+            cue_dir = "ltr"
+        else:
+            cue_dir = detect_text_direction(text, fmt)
+            self.text_view.set_direction(
+                Gtk.TextDirection.RTL if cue_dir == "rtl" else Gtk.TextDirection.NONE
+            )
+
+        if not text:
+            return
+
+        offset = 0
+        for line in text.split("\n"):
+            line_len = len(line)
+            if line_len > 0:
+                pango_is_rtl = Pango.find_base_dir(line, -1) == Pango.Direction.RTL
+                if mode == "rtl":
+                    want_rtl = True
+                elif mode == "ltr":
+                    want_rtl = False
+                else:
+                    vis_dir = detect_text_direction(line, fmt)
+                    if vis_dir == "rtl":
+                        want_rtl = True
+                    elif vis_dir == "ltr":
+                        want_rtl = False
+                    else:
+                        want_rtl = cue_dir == "rtl"
+
+                if want_rtl != pango_is_rtl:
+                    buf.apply_tag(
+                        self._dir_flip_tag,
+                        buf.get_iter_at_offset(offset),
+                        buf.get_iter_at_offset(offset + line_len),
+                    )
+            offset += line_len + 1
+
     # --- Adding formatting blocks (right-click) --------------------------------
 
     def _on_text_right_click(self, gesture, n_press, x, y):
-        """Record the right-click position for Add Formatting Here.
+        """Record the right-click offset and update dynamic extra-menu items.
 
-        The context menu itself is the text view's built-in one (with our
-        extra-menu items); this only remembers where it was opened so a
-        formatting block can be inserted at the click when nothing is
-        selected.
+        Runs in CAPTURE phase (without claiming) ahead of Gtk.TextView's own
+        BUBBLE-phase right-click gesture so spellcheck suggestions and ASS
+        Add Formatting Here reflect the clicked location before the menu opens.
         """
-        if self._format in (SubtitleFormat.ASS, SubtitleFormat.SSA):
-            buffer_x, buffer_y = self.text_view.window_to_buffer_coords(
-                Gtk.TextWindowType.WIDGET, x, y)
-            _over_line, iter_at = self.text_view.get_iter_at_location(
-                buffer_x, buffer_y)
-            self._inline_click_offset = iter_at.get_offset()
+        buffer_x, buffer_y = self.text_view.window_to_buffer_coords(
+            Gtk.TextWindowType.WIDGET, int(x), int(y)
+        )
+        over_text, iter_at = self.text_view.get_iter_at_location(buffer_x, buffer_y)
+        self._prepare_context_menu_at_offset(iter_at.get_offset(), over_text=bool(over_text))
 
     def _on_inline_add_tags(self, action, param):
         """Open the add-formatting dialog at the click, selection start, or cursor."""
@@ -1198,23 +1879,30 @@ class EditorPanel(Gtk.Box):
             return None
         return self._insert_tag_group(offset, None)
 
-    def _open_inline_tag_editor(self, offset: int):
+    def _open_inline_tag_editor(self, offset: int) -> Adw.Dialog:
         """Open the dialog adding a formatting block at ``offset``.
 
-        When text is selected starting at ``offset``, offers span-wrapping mode
-        inserting matching closing/reset tags at selection end.
+        When text is selected starting at ``offset`` and text follows the
+        selection within the cue, offers span-wrapping mode inserting matching
+        closing/reset tags at selection end.
         """
         selection_end = None
         if self.text_buffer.get_has_selection():
             sel_start, sel_end = self.text_buffer.get_selection_bounds()
-            if sel_start.get_offset() == offset and sel_end.get_offset() > offset:
+            if (
+                sel_start.get_offset() == offset
+                and sel_end.get_offset() > offset
+                and sel_end.get_offset() < self.text_buffer.get_char_count()
+            ):
                 selection_end = sel_end.get_offset()
 
         target_group = self._inline_add_target(offset)
         closing_group_box: list[_TagGroup | None] = [None]
 
-        dialog = Adw.Dialog(title=_("Add Formatting"))
-        dialog.set_content_width(420)
+        dialog = Adw.Dialog(
+            title=_("Add Formatting"),
+            follows_content_size=True,
+        )
 
         header = Adw.HeaderBar()
         header.set_title_widget(Adw.WindowTitle(
@@ -1227,12 +1915,19 @@ class EditorPanel(Gtk.Box):
         add_button = Gtk.MenuButton(
             icon_name='list-add-symbolic',
             valign=Gtk.Align.CENTER,
-            tooltip_text=_('Add tag'))
+            tooltip_text=_('Add tag'),
+            focus_on_click=False)
         add_button.add_css_class('flat')
         header.pack_start(add_button)
 
-        editor_group = Adw.PreferencesGroup()
-        page = Adw.PreferencesPage()
+        content_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=24,
+            margin_top=24,
+            margin_bottom=24,
+            margin_start=12,
+            margin_end=12,
+        )
 
         wrap_switch = None
         if selection_end is not None:
@@ -1243,13 +1938,33 @@ class EditorPanel(Gtk.Box):
                 active=True,
             )
             wrap_group.add(wrap_switch)
-            page.add(wrap_group)
+            content_box.append(wrap_group)
 
-        page.add(editor_group)
+        editor_group = Adw.PreferencesGroup()
+        content_box.append(editor_group)
+
+        clamp = Adw.Clamp(
+            maximum_size=600,
+            tightening_threshold=400,
+            child=content_box,
+        )
+        scrolled = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            propagate_natural_height=True,
+            vexpand=True,
+            min_content_height=240,
+            max_content_height=560,
+            child=clamp,
+        )
+
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
-        toolbar.set_content(page)
-        dialog.set_child(toolbar)
+        toolbar.set_content(scrolled)
+
+        wrapper = Adw.Bin(child=toolbar)
+        wrapper.set_layout_manager(_NaturalWidthLayout(500))
+        dialog.set_child(wrapper)
 
         editor = TagEditorRows(editor_group)
         editor.setup_add_button(add_button)
@@ -1258,9 +1973,10 @@ class EditorPanel(Gtk.Box):
             self._sync_inline_add(editor, target_group)
             if selection_end is not None and wrap_switch is not None:
                 block = editor.get_block()
+                has_trailing = selection_end < self.text_buffer.get_char_count()
                 close_body = (
                     _closing_tags_body(block[1:-1])
-                    if (block and wrap_switch.get_active())
+                    if (block and wrap_switch.get_active() and has_trailing)
                     else ''
                 )
                 cg = closing_group_box[0]
@@ -1285,6 +2001,7 @@ class EditorPanel(Gtk.Box):
                 editor.get_block() is None
                 or cg.editor.get_block() is None
                 or (wrap_switch is not None and not wrap_switch.get_active())
+                or selection_end >= self.text_buffer.get_char_count()
             ):
                 self._prune_tag_group(cg)
                 closing_group_box[0] = None
@@ -1297,6 +2014,7 @@ class EditorPanel(Gtk.Box):
             wrap_switch.connect('notify::active', sync_all)
         dialog.connect('closed', finish_all)
         dialog.present(self.get_root() or self)
+        return dialog
 
     def _sync_inline_add(self, editor: TagEditorRows, target_group):
         """Mirror the add-dialog's tags into its panel target; recompose.
@@ -1347,7 +2065,8 @@ class EditorPanel(Gtk.Box):
         add_button = Gtk.MenuButton(
             icon_name='list-add-symbolic',
             valign=Gtk.Align.CENTER,
-            tooltip_text=_('Add tag'))
+            tooltip_text=_('Add tag'),
+            focus_on_click=False)
         add_button.add_css_class('flat')
         header.add_suffix(add_button)
         self.formatting_expander.add_row(header)

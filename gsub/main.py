@@ -23,7 +23,13 @@ Adw.init()
 
 # Register the compiled gresource bundle before importing the window, since the
 # window's Gtk.Template references resource paths that must exist at import time.
-from gsub.resources import register_resources, install_icons, install_style_provider
+from gsub.preferences import load_preferences
+from gsub.resources import (
+    apply_color_scheme,
+    install_icons,
+    install_style_provider,
+    register_resources,
+)
 
 register_resources()
 
@@ -41,11 +47,12 @@ class GsubApplication(Adw.Application):
         self.window = None
 
     def do_startup(self):
-        """Load the application stylesheet and icons once the display is available."""
+        """Load the stylesheet, icons, and saved color scheme once the display exists."""
         Adw.Application.do_startup(self)
         # Style provider needs a default display, which exists by do_startup.
         install_style_provider()
         install_icons()
+        apply_color_scheme(load_preferences().color_scheme)
 
     def do_activate(self):
         """Called when the application is activated."""

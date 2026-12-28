@@ -2,6 +2,8 @@
 Batch operations panel for applying changes to multiple subtitle files.
 """
 
+from contextlib import contextmanager
+import math
 from typing import Optional
 
 import gi
@@ -33,6 +35,7 @@ class BatchOperationsPanel(Adw.Bin):
     - Time shift (offset in ms)
     - Target format conversion (SRT / ASS / SSA / WebVTT)
     - Batch Find & Replace trigger
+    - Batch Translate trigger
     - Resolution (PlayResX/PlayResY for ASS)
     - Batch style assignment (ASS/SSA)
     - Style properties (font size, font, colours, layout for ASS styles)
@@ -43,6 +46,7 @@ class BatchOperationsPanel(Adw.Bin):
     __gsignals__ = {
         'operations-changed': (GObject.SignalFlags.RUN_FIRST, None, ()),
         'find-replace-requested': (GObject.SignalFlags.RUN_FIRST, None, ()),
+        'translate-requested': (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
     groups_box = Gtk.Template.Child()
@@ -52,6 +56,8 @@ class BatchOperationsPanel(Adw.Bin):
     target_format_row = Gtk.Template.Child()
     find_replace_group = Gtk.Template.Child()
     find_replace_row = Gtk.Template.Child()
+    translate_group = Gtk.Template.Child()
+    translate_row = Gtk.Template.Child()
     resolution_group = Gtk.Template.Child()
     res_enable_row = Gtk.Template.Child()
     res_enable_switch = Gtk.Template.Child()
@@ -66,6 +72,8 @@ class BatchOperationsPanel(Adw.Bin):
 
         self._assign_style_options: list[str] = []
         self._updating_assign = False
+        self._loading_resolution_depth = 0
+        self._last_time_shift_ms = 0
 
         self.target_format_row.set_model(
             Gtk.StringList.new([label for _fmt, label in _TARGET_FORMAT_CHOICES])
@@ -77,13 +85,38 @@ class BatchOperationsPanel(Adw.Bin):
         self.groups_box.append(self.style_props)
 
         self.res_enable_row.set_activatable_widget(self.res_enable_switch)
-        if int(self.res_width_row.get_value()) == 0:
-            self.res_width_row.set_value(1920)
-        if int(self.res_height_row.get_value()) == 0:
-            self.res_height_row.set_value(1080)
+        with self._resolution_loading_guard():
+            if int(self.res_width_row.get_value()) == 0:
+                self.res_width_row.set_value(1920)
+            if int(self.res_height_row.get_value()) == 0:
+                self.res_height_row.set_value(1080)
 
         self._build_presets()
         self._connect_signals()
+
+    @contextmanager
+    def _resolution_loading_guard(self):
+        self._loading_resolution_depth += 1
+        try:
+            yield
+        finally:
+            self._loading_resolution_depth = max(0, self._loading_resolution_depth - 1)
+
+    @property
+    def _loading_resolution(self) -> bool:
+        return self._loading_resolution_depth > 0
+
+    @staticmethod
+    def _parse_spin_text(row: Adw.SpinRow) -> Optional[float]:
+        """Parse a SpinRow's editable text as a finite float, or None."""
+        text = (row.get_text() or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) else None
 
     def set_ass_tools_visible(self, visible):
         visible = bool(visible)
@@ -112,17 +145,61 @@ class BatchOperationsPanel(Adw.Bin):
             if value > 0:
                 button.add_css_class("suggested-action")
             button.connect('clicked', lambda b, v=value: self.offset_row.set_value(
-                self.offset_row.get_value() + v
+                self.get_time_shift_ms() + v
             ))
             self.presets_box.append(button)
 
     def _connect_signals(self):
-        self.offset_row.connect('notify::value', lambda *a: self.emit('operations-changed'))
+        self.offset_row.connect('notify::value', self._on_offset_changed)
+        self.offset_row.connect('changed', self._on_offset_changed)
         self.target_format_row.connect('notify::selected', lambda *a: self.emit('operations-changed'))
-        self.res_width_row.connect('notify::value', lambda *a: self.emit('operations-changed'))
-        self.res_height_row.connect('notify::value', lambda *a: self.emit('operations-changed'))
+        self.res_width_row.connect('notify::value', self._on_res_value_changed)
+        self.res_height_row.connect('notify::value', self._on_res_value_changed)
+        self.res_width_row.connect('changed', self._on_res_text_changed)
+        self.res_height_row.connect('changed', self._on_res_text_changed)
         self.res_enable_switch.connect('toggled', self._on_res_enable_toggled)
         self.assign_style_row.connect('notify::selected', self._on_assign_style_selected)
+        self.translate_row.connect('activated', lambda *_: self.emit('translate-requested'))
+
+    def _on_offset_changed(self, *_args):
+        current = self.get_time_shift_ms()
+        if current != self._last_time_shift_ms:
+            self._last_time_shift_ms = current
+            self.emit('operations-changed')
+
+    def _on_res_value_changed(self, *_args):
+        if self._loading_resolution:
+            return
+        if not self.res_enable_switch.get_active():
+            self.res_enable_switch.set_active(True)
+            return
+        self.emit('operations-changed')
+
+    def _on_res_text_changed(self, row: Adw.SpinRow):
+        if self._loading_resolution:
+            return
+        parsed = self._parse_spin_text(row)
+        if parsed is None:
+            return
+        if abs(parsed - float(row.get_value())) > 1e-9:
+            if not self.res_enable_switch.get_active():
+                self.res_enable_switch.set_active(True)
+
+    def set_resolution_defaults(self, width: int, height: int) -> None:
+        """Prefill resolution SpinRows without ticking Change Resolution."""
+        with self._resolution_loading_guard():
+            self.res_width_row.set_value(int(width))
+            self.res_height_row.set_value(int(height))
+
+    def flush_pending_edits(self) -> None:
+        """Commit pending typed values in numeric SpinRows before applying."""
+        if self._parse_spin_text(self.offset_row) is not None:
+            self.offset_row.update()
+        with self._resolution_loading_guard():
+            for row in (self.res_width_row, self.res_height_row):
+                if self._parse_spin_text(row) is not None:
+                    row.update()
+        self.style_props.flush_pending_edits()
 
     def _on_assign_style_selected(self, *_args):
         if not self._updating_assign:
@@ -161,10 +238,8 @@ class BatchOperationsPanel(Adw.Bin):
         self.set_assign_style_options([s.name for s in styles_list if getattr(s, 'name', None)])
 
     def _on_res_enable_toggled(self, switch):
-        enabled = switch.get_active()
-        self.res_width_row.set_sensitive(enabled)
-        self.res_height_row.set_sensitive(enabled)
-        self.emit('operations-changed')
+        if not self._loading_resolution:
+            self.emit('operations-changed')
 
     def get_target_format(self) -> Optional[SubtitleFormat]:
         """Return the selected target format, or ``None`` to keep original."""
@@ -182,9 +257,19 @@ class BatchOperationsPanel(Adw.Bin):
             return self._assign_style_options[idx - 1]
         return None
 
+    def get_time_shift_ms(self) -> int:
+        """Return the time shift offset in ms, including uncommitted typed text."""
+        parsed = self._parse_spin_text(self.offset_row)
+        if parsed is not None:
+            adj = self.offset_row.get_adjustment()
+            if adj is not None:
+                parsed = max(adj.get_lower(), min(adj.get_upper(), parsed))
+            return int(round(parsed))
+        return int(self.offset_row.get_value())
+
     def has_time_shift(self) -> bool:
         """Check if a non-zero time shift offset is set."""
-        return int(self.offset_row.get_value()) != 0
+        return self.get_time_shift_ms() != 0
 
     def has_target_format_change(self) -> bool:
         """Check if a target format conversion is selected."""
@@ -220,7 +305,7 @@ class BatchOperationsPanel(Adw.Bin):
         """Get a human-readable summary of configured operations."""
         lines = []
         if self.has_time_shift():
-            offset = int(self.offset_row.get_value())
+            offset = self.get_time_shift_ms()
             sign = "+" if offset >= 0 else ""
             lines.append(f"Time shift: {sign}{offset}ms")
         target_fmt = self.get_target_format()
@@ -243,9 +328,14 @@ class BatchOperationsPanel(Adw.Bin):
     def reset(self):
         """Reset all operations to defaults."""
         self.offset_row.set_value(0)
+        if self.offset_row.get_text() != "0":
+            self.offset_row.set_text("0")
+        self._last_time_shift_ms = 0
         self.target_format_row.set_selected(0)
-        self.res_enable_switch.set_active(False)
-        self.res_width_row.set_value(1920)
-        self.res_height_row.set_value(1080)
+        with self._resolution_loading_guard():
+            self.res_enable_switch.set_active(False)
+            self.res_width_row.set_value(1920)
+            self.res_height_row.set_value(1080)
         self.assign_style_row.set_selected(0)
         self.style_props.reset()
+        self.emit('operations-changed')

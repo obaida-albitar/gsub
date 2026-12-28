@@ -109,7 +109,7 @@ template $GsubVideoPlayer : Gtk.Box {
 
       Button skip_back_button {
         icon-name: "media-seek-backward-symbolic";
-        tooltip-text: _("Skip backward 5 seconds");
+        tooltip-text: _("Skip backward 5 seconds (Shift+Left)");
         clicked => $on_skip_back();
       }
 
@@ -133,7 +133,7 @@ template $GsubVideoPlayer : Gtk.Box {
 
       Button skip_forward_button {
         icon-name: "media-seek-forward-symbolic";
-        tooltip-text: _("Skip forward 5 seconds");
+        tooltip-text: _("Skip forward 5 seconds (Shift+Right)");
         clicked => $on_skip_forward();
       }
     }

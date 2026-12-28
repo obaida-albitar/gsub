@@ -542,6 +542,19 @@ class TestV9EditorPanelFeatures:
         panel.clear()
         assert panel._inline_click_offset is None
 
+    def test_add_tag_menu_buttons_disable_focus_on_click_and_stay_focusable(self):
+        panel = _panel(SubtitleFormat.ASS, ["Default"])
+        panel.set_entry(_entry(text="line1\n{\\b1}line2"), 0)
+
+        buttons = [panel.add_tag_button] + [group.add_button for group in panel._tag_groups]
+        assert len(buttons) == 2
+        for btn in buttons:
+            assert btn.get_focus_on_click() is False
+            child = btn.get_first_child()
+            assert child is not None
+            assert child.get_focus_on_click() is False
+            assert child.get_focusable() is True
+
 
 @pytest.mark.unit
 class TestClosingTagsBody:
@@ -661,3 +674,652 @@ class TestMapMatchToEditorSpan:
             raw, SubtitleFormat.SRT, "visible", s_jerry, s_jerry + len("Jerry!")
         )
         assert raw[span_jerry[0]:span_jerry[1]] == "Jerry</b>!"
+
+
+class _StubSpellBackend:
+    """Minimal deterministic backend for EditorPanel GTK spellcheck tests."""
+
+    def __init__(self, languages=None):
+        self._languages = list(languages) if languages is not None else ["en_US"]
+        self._words = {"hello", "world", "good", "say", "to", "me"}
+        self._suggestions = {"helo": ["hello", "halo"], "wrld": ["world"]}
+        self._lang = None
+        self.list_calls = 0
+        self.select_calls = 0
+        self.closed = 0
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    def list_languages(self) -> list[str]:
+        self.list_calls += 1
+        return list(self._languages)
+
+    def dict_exists(self, lang: str) -> bool:
+        return lang in self._languages
+
+    def select_language(self, lang: str) -> bool:
+        self.select_calls += 1
+        self._lang = lang if lang in self._languages else None
+        return self._lang is not None
+
+    def check(self, word: str) -> bool:
+        return word.lower() in self._words
+
+    def suggest(self, word: str, limit: int = 5) -> list[str]:
+        return self._suggestions.get(word, [])[:limit]
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def _collect_menu_actions(menu):
+    """Flatten a Gio.Menu (including nested sections) into (label, action, target)."""
+    items = []
+    for i in range(menu.get_n_items()):
+        section = menu.get_item_link(i, "section")
+        if section is not None:
+            items.extend(_collect_menu_actions(section))
+            continue
+        label_v = menu.get_item_attribute_value(i, "label", GLib.VariantType("s"))
+        act_v = menu.get_item_attribute_value(i, "action", GLib.VariantType("s"))
+        tgt_v = menu.get_item_attribute_value(i, "target", GLib.VariantType("s"))
+        items.append((
+            label_v.get_string() if label_v else None,
+            act_v.get_string() if act_v else None,
+            tgt_v.get_string() if tgt_v else None,
+        ))
+    return items
+
+
+@pytest.mark.integration
+class TestEditorPanelSpellcheckAndBidi:
+    def test_spellcheck_underlines_context_menu_replace_shifts_ass_tags(self, tmp_path):
+        from gsub.spellcheck import SpellChecker
+
+        checker = SpellChecker(
+            language="en_US", config_dir=str(tmp_path), backend=_StubSpellBackend()
+        )
+        panel = _panel(SubtitleFormat.ASS, ["Default"])
+        panel.set_spellcheck_settings(enabled=True, checker=checker)
+        panel.set_entry(_entry(text="helo {\\i1}wrld{\\i0}"), 0)
+
+        spans = panel.run_spellcheck_now()
+        assert [(s, e, w) for s, e, w in spans] == [(0, 4, "helo"), (5, 9, "wrld")]
+        # Verify error tag applied to "helo".
+        it0 = panel.text_buffer.get_iter_at_offset(1)
+        assert it0.has_tag(panel._spell_error_tag) is True
+
+        # At idle, extra-menu still exposes ONLY text-tags.add (preserves ASS invariant).
+        idle_menu = panel.text_view.get_extra_menu()
+        assert idle_menu.get_n_items() == 1
+
+        # Right-click over "helo" (offset 2) populates suggestions + Add/Ignore + Add Formatting.
+        panel._prepare_context_menu_at_offset(2, over_text=True)
+        flat = _collect_menu_actions(panel.text_view.get_extra_menu())
+        actions = [a for _l, a, _t in flat]
+        assert "spell.replace" in actions
+        assert "spell.add-word" in actions
+        assert "spell.ignore-word" in actions
+        assert "text-tags.add" in actions
+
+        # Activating replacement replaces "helo" -> "hello" and shifts the mid-line {\i1} offset!
+        panel.text_view.activate_action("spell.replace", GLib.Variant.new_string("hello"))
+        assert panel._compose_text() == "hello {\\i1}wrld{\\i0}"
+        assert panel._tag_groups[0].offset == 6  # shifted from 5 -> 6!
+        assert [(s, e, w) for s, e, w in panel._misspelled_spans] == [(6, 10, "wrld")]
+
+        # Buffer undo restores both the original text and the mid-line tag offsets.
+        panel.text_buffer.undo()
+        assert panel._compose_text() == "helo {\\i1}wrld{\\i0}"
+        assert [g.offset for g in panel._tag_groups] == [5, 9]
+        panel.text_buffer.redo()
+        assert panel._compose_text() == "hello {\\i1}wrld{\\i0}"
+
+        # Ignore "wrld" removes its underline.
+        panel.run_spellcheck_now()
+        panel._prepare_context_menu_at_offset(7, over_text=True)
+        panel.text_view.activate_action("spell.ignore-word", None)
+        assert panel._misspelled_spans == []
+
+    def test_spellcheck_replace_preserves_midline_ass_override_tags(self, tmp_path):
+        from gsub.commands.subtitle_commands import EditTextCommand
+        from gsub.models import SubtitleDocument
+        from gsub.spellcheck import SpellChecker
+
+        checker = SpellChecker(
+            language="en_US", config_dir=str(tmp_path), backend=_StubSpellBackend()
+        )
+        panel = _panel(SubtitleFormat.ASS, ["Default"])
+        panel.set_spellcheck_settings(enabled=True, checker=checker)
+
+        # Case 1: Opening mid-line tag immediately before misspelled word.
+        orig1 = "{\\i1}Helo {\\b1}wrld"
+        doc1 = SubtitleDocument(format=SubtitleFormat.ASS, entries=[_entry(text=orig1)])
+        panel.set_entry(doc1.entries[0], 0)
+        panel.run_spellcheck_now()
+        # Clean buffer: "Helo wrld"; "wrld" is at offsets 5..9 with {\b1} at offset 5.
+        panel._prepare_context_menu_at_offset(6, over_text=True)
+        panel.text_view.activate_action("spell.replace", GLib.Variant.new_string("world"))
+        assert panel._compose_text() == "{\\i1}Helo {\\b1}world"
+        assert [g.offset for g in panel._tag_groups] == [5]
+
+        # App-level undo restores exact original text + override tags.
+        cmd1 = EditTextCommand(doc1, 0, panel._compose_text())
+        cmd1.execute()
+        assert doc1.entries[0].text == "{\\i1}Helo {\\b1}world"
+        cmd1.undo()
+        assert doc1.entries[0].text == orig1
+
+        # Case 2: Misspelled word wrapped by opening and closing mid-line tags.
+        orig2 = "Say {\\i1}helo{\\i0} to me"
+        doc2 = SubtitleDocument(format=SubtitleFormat.ASS, entries=[_entry(text=orig2)])
+        panel.set_entry(doc2.entries[0], 0)
+        panel.run_spellcheck_now()
+        # Clean buffer: "Say helo to me"; "helo" is 4..8, {\i1} at 4, {\i0} at 8.
+        panel._prepare_context_menu_at_offset(5, over_text=True)
+        panel.text_view.activate_action("spell.replace", GLib.Variant.new_string("hello"))
+        assert panel._compose_text() == "Say {\\i1}hello{\\i0} to me"
+        assert [g.offset for g in panel._tag_groups] == [4, 9]
+
+        cmd2 = EditTextCommand(doc2, 0, panel._compose_text())
+        cmd2.execute()
+        assert doc2.entries[0].text == "Say {\\i1}hello{\\i0} to me"
+        cmd2.undo()
+        assert doc2.entries[0].text == orig2
+
+    def test_spellcheck_right_click_flushes_pending_debounce(self, tmp_path):
+        from gsub.spellcheck import SpellChecker
+
+        checker = SpellChecker(
+            language="en_US", config_dir=str(tmp_path), backend=_StubSpellBackend()
+        )
+        panel = _panel(SubtitleFormat.SRT)
+        panel.set_spellcheck_settings(enabled=True, checker=checker)
+        panel.set_entry(_entry(text="hello world"), 0)
+        assert panel._misspelled_spans == []
+
+        # Edit buffer without waiting for the 250 ms spellcheck debounce.
+        panel.text_buffer.set_text("hello wrld")
+        assert panel._spellcheck_timeout_id is not None
+        assert panel._misspelled_spans == []
+
+        # Right-clicking over "wrld" immediately flushes the pending timer and populates suggestions.
+        panel._prepare_context_menu_at_offset(7, over_text=True)
+        assert panel._spellcheck_timeout_id is None
+        assert panel._misspelled_spans == [(6, 10, "wrld")]
+        flat = _collect_menu_actions(panel.text_view.get_extra_menu())
+        assert ("world", "spell.replace", "world") in flat
+
+        panel.text_view.activate_action("spell.replace", GLib.Variant.new_string("world"))
+        start, end = panel.text_buffer.get_bounds()
+        assert panel.text_buffer.get_text(start, end, False) == "hello world"
+
+    def test_set_spellcheck_settings_skips_redundant_reinit_and_cache_clear(
+        self, tmp_path, monkeypatch
+    ):
+        from gsub.spellcheck import SpellChecker
+        from gsub.widgets import editor_panel as editor_panel_mod
+
+        backend = _StubSpellBackend(languages=["en_US", "fr_FR"])
+        created = []
+
+        def fake_checker(language="auto", config_dir=None):
+            sc = SpellChecker(language=language, config_dir=config_dir, backend=backend)
+            sc._owns_backend = True
+            created.append(sc)
+            return sc
+
+        monkeypatch.setattr(editor_panel_mod, "SpellChecker", fake_checker)
+
+        panel = _panel(SubtitleFormat.SRT)
+        cfg = str(tmp_path)
+
+        # Repeated disabled calls are a no-op and never initialize Enchant.
+        panel.set_spellcheck_settings(enabled=False, language="en_US", config_dir=cfg)
+        assert created == []
+        assert backend.list_calls == 0
+
+        # Enabling initializes once and populates cache on check.
+        panel.set_spellcheck_settings(enabled=True, language="en_US", config_dir=cfg)
+        panel.set_entry(_entry(text="hello wrld"), 0)
+        panel.run_spellcheck_now()
+        assert len(created) == 1
+        assert backend.list_calls == 1
+        assert backend.select_calls == 1
+        assert "hello" in created[0]._cache
+
+        # Unchanged calls (e.g. unrelated preference edits) skip re-enumeration and keep cache.
+        panel.set_spellcheck_settings(enabled=True, language="en_US", config_dir=cfg)
+        panel.set_spellcheck_settings(enabled=True, language=" en_US ", config_dir=cfg)
+        assert len(created) == 1
+        assert backend.list_calls == 1
+        assert backend.select_calls == 1
+        assert "hello" in created[0]._cache
+
+        # Toggling off and back on with same language/config keeps cache without re-listing.
+        panel.set_spellcheck_settings(enabled=False, language="en_US", config_dir=cfg)
+        panel.set_spellcheck_settings(enabled=True, language="en_US", config_dir=cfg)
+        assert len(created) == 1
+        assert backend.list_calls == 1
+        assert "hello" in created[0]._cache
+
+        # Actually changing language re-resolves via set_language.
+        panel.set_spellcheck_settings(enabled=True, language="fr_FR", config_dir=cfg)
+        assert len(created) == 1
+        assert backend.list_calls == 2
+        assert created[0].active_language == "fr_FR"
+
+        panel.cleanup()
+        assert backend.closed == 1
+
+    def test_unrealize_and_cleanup_cancel_timers_and_close_owned_checker(
+        self, tmp_path, monkeypatch
+    ):
+        from gsub.spellcheck import SpellChecker
+        from gsub.widgets import editor_panel as editor_panel_mod
+        from gsub.widgets.editor_panel import EditorPanel
+
+        backend = _StubSpellBackend()
+
+        def fake_checker(language="auto", config_dir=None):
+            sc = SpellChecker(language=language, config_dir=config_dir, backend=backend)
+            sc._owns_backend = True
+            return sc
+
+        monkeypatch.setattr(editor_panel_mod, "SpellChecker", fake_checker)
+
+        win = Gtk.Window()
+        panel = EditorPanel()
+        win.set_child(panel)
+        panel.set_document_context(SubtitleFormat.SRT, [])
+        panel.set_spellcheck_settings(enabled=True, language="en_US", config_dir=str(tmp_path))
+        panel.set_entry(_entry(text="hello"), 0)
+
+        win.present()
+        ctx = GLib.MainContext.default()
+        for _ in range(10):
+            ctx.iteration(False)
+
+        # Schedule both text-change and spellcheck timers before tearing down the window.
+        panel.text_buffer.set_text("hello wrld")
+        assert panel._spellcheck_timeout_id is not None
+        assert panel._text_change_timeout_id is not None
+
+        win.destroy()
+        for _ in range(5):
+            ctx.iteration(False)
+
+        assert panel._spellcheck_timeout_id is None
+        assert panel._text_change_timeout_id is None
+        assert panel._spell_checker is None
+        assert backend.closed == 1
+
+        # Idempotent direct cleanup call is safe.
+        panel.cleanup()
+        assert backend.closed == 1
+
+    def test_spellcheck_add_to_dictionary_persists(self, tmp_path):
+        from gsub.spellcheck import SpellChecker
+
+        cfg = str(tmp_path / "cfg")
+        checker = SpellChecker(language="en_US", config_dir=cfg, backend=_StubSpellBackend())
+        panel = _panel(SubtitleFormat.SRT)
+        panel.set_spellcheck_settings(enabled=True, checker=checker)
+        panel.set_entry(_entry(text="<i>helo</i> good"), 0)
+
+        assert panel.run_spellcheck_now() == [(3, 7, "helo")]
+        panel._prepare_context_menu_at_offset(4, over_text=True)
+        panel.text_view.activate_action("spell.add-word", None)
+        assert panel._misspelled_spans == []
+        assert checker.check_word("helo") is True
+
+    def test_rtl_direction_alignment_never_inverts_arabic_and_handles_srt_tags(self):
+        from gsub.widgets.editor_panel import EditorPanel
+
+        win = Gtk.Window()
+        win.set_default_size(500, 300)
+        panel = EditorPanel()
+        win.set_child(panel)
+        panel.set_document_context(SubtitleFormat.SRT, [])
+        panel.set_entry(
+            _entry(text="مرحبا بالعالم!\n<i>مرحبا بالعالم!</i>\n123..."), 0
+        )
+        win.present()
+        ctx = GLib.MainContext.default()
+        for _ in range(15):
+            ctx.iteration(False)
+
+        buf = panel.text_buffer
+        tv = panel.text_view
+        lines = ["مرحبا بالعالم!", "<i>مرحبا بالعالم!</i>", "123..."]
+        offsets = [0, len(lines[0]) + 1, len(lines[0]) + 1 + len(lines[1]) + 1]
+
+        def line_max_x(idx):
+            off = offsets[idx]
+            return max(
+                tv.get_iter_location(buf.get_iter_at_offset(off + k)).x
+                for k in range(len(lines[idx]) + 1)
+            )
+
+        # Auto mode: pure Arabic AND SRT-tagged Arabic right-align (not inverted!).
+        assert panel.get_text_direction_mode() == "auto"
+        assert not buf.get_iter_at_offset(offsets[0]).has_tag(panel._dir_flip_tag)
+        assert buf.get_iter_at_offset(offsets[1]).has_tag(panel._dir_flip_tag)
+        assert line_max_x(0) > 200
+        assert line_max_x(1) > 200
+
+        # Forced RTL mode: all 3 lines align right; Arabic still NOT inverted!
+        panel.set_text_direction_mode("rtl")
+        for _ in range(10):
+            ctx.iteration(False)
+        assert panel.dir_rtl_btn.get_active() is True
+        assert not buf.get_iter_at_offset(offsets[0]).has_tag(panel._dir_flip_tag)
+        assert buf.get_iter_at_offset(offsets[1]).has_tag(panel._dir_flip_tag)
+        assert buf.get_iter_at_offset(offsets[2]).has_tag(panel._dir_flip_tag)
+        assert line_max_x(0) > 200
+        assert line_max_x(1) > 200
+        assert line_max_x(2) > 200
+
+        # Forced LTR mode: pure Arabic gets flipped to left alignment.
+        panel.set_text_direction_mode("ltr")
+        for _ in range(10):
+            ctx.iteration(False)
+        assert panel.dir_ltr_btn.get_active() is True
+        assert buf.get_iter_at_offset(offsets[0]).has_tag(panel._dir_flip_tag)
+        assert not buf.get_iter_at_offset(offsets[1]).has_tag(panel._dir_flip_tag)
+        win.destroy()
+
+    def test_insert_rlm_button_inserts_u200f_at_cursor(self):
+        panel = _panel(SubtitleFormat.SRT)
+        panel.set_entry(_entry(text="مرحبا!"), 0)
+        buf = panel.text_buffer
+        buf.place_cursor(buf.get_end_iter())
+        panel.on_insert_rlm(None)
+        s, e = buf.get_bounds()
+        assert buf.get_text(s, e, False) == "مرحبا!\u200f"
+
+    def test_unified_text_toolbar_chrome_syncs_across_formats_and_multi_select(self):
+        # ASS: Direction caption shown on left, SRT format bar hidden.
+        panel = _panel(SubtitleFormat.ASS, styles=["Default"])
+        e1 = _entry(text="Hello")
+        e2 = _entry(text="World")
+        panel.set_entry(e1, 0)
+        assert panel.text_toolbar.get_visible() is True
+        assert panel.text_toolbar_sep.get_visible() is True
+        assert panel.srt_format_bar.get_visible() is False
+        assert panel.bidi_controls_bar.get_visible() is True
+        assert panel.bidi_label_box.get_visible() is True
+
+        # Multi-select: entire integrated toolbar + separator hide cleanly.
+        panel.set_multi_entries([e1, e2], [0, 1])
+        assert panel.text_toolbar.get_visible() is False
+        assert panel.text_toolbar_sep.get_visible() is False
+        assert panel.bidi_label_box.get_visible() is False
+
+        # SRT: SRT format bar replaces the Direction caption on the left.
+        panel.set_document_context(SubtitleFormat.SRT, [])
+        panel.set_entry(e1, 0)
+        assert panel.text_toolbar.get_visible() is True
+        assert panel.text_toolbar_sep.get_visible() is True
+        assert panel.srt_format_bar.get_visible() is True
+        assert panel.bidi_controls_bar.get_visible() is True
+        assert panel.bidi_label_box.get_visible() is False
+
+    def test_nested_expander_row_arrow_css_resets_collapsed_children(self):
+        from pathlib import Path
+
+        css = (Path(__file__).resolve().parent.parent / "data" / "style.css").read_text(
+            encoding="utf-8"
+        )
+        assert (
+            "row.expander:checked row.expander:not(:checked) > box > list > row.header "
+            "image.expander-row-arrow:dir(ltr)"
+        ) in css
+        assert (
+            "row.expander:checked row.expander:not(:checked) > box > list > row.header "
+            "image.expander-row-arrow:dir(rtl)"
+        ) in css
+        assert "-gtk-icon-transform: rotate(0.5turn);" in css
+        assert "-gtk-icon-transform: rotate(-0.5turn);" in css
+
+
+@pytest.mark.integration
+class TestInlineTagDialogAndHeaders:
+    @staticmethod
+    def _find_descendant(widget, predicate):
+        if predicate(widget):
+            return widget
+        child = widget.get_first_child()
+        while child is not None:
+            found = TestInlineTagDialogAndHeaders._find_descendant(child, predicate)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    @staticmethod
+    def _pump(ms=80):
+        import time
+
+        ctx = GLib.MainContext.default()
+        deadline = time.monotonic() + ms / 1000.0
+        while time.monotonic() < deadline:
+            while ctx.iteration(False):
+                pass
+            time.sleep(0.01)
+
+    def test_inline_tag_dialog_follows_content_size_grows_and_caps(self):
+        from gsub.widgets.editor_panel import EditorPanel
+
+        win = Adw.Window()
+        win.set_default_size(1200, 800)
+        panel = EditorPanel()
+        win.set_content(panel)
+        panel.set_document_context(SubtitleFormat.ASS, ["Default"])
+        panel.set_entry(_entry(text="hello world"), 0)
+        win.present()
+        self._pump(80)
+
+        dialog = panel._open_inline_tag_editor(0)
+        try:
+            assert isinstance(dialog, Adw.Dialog)
+            assert dialog.get_follows_content_size() is True
+
+            wrapper = dialog.get_child()
+            assert isinstance(wrapper, Adw.Bin)
+
+            # Natural width >= 500 without inflating minimum width.
+            min_w, nat_w, _, _ = wrapper.measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert nat_w >= 500
+            assert min_w < 500
+
+            scrolled = self._find_descendant(
+                wrapper, lambda w: isinstance(w, Gtk.ScrolledWindow)
+            )
+            assert scrolled is not None
+            assert scrolled.get_propagate_natural_height() is True
+            assert scrolled.get_min_content_height() == 240
+            assert scrolled.get_max_content_height() == 560
+
+            add_btn = self._find_descendant(
+                wrapper,
+                lambda w: (
+                    isinstance(w, Gtk.MenuButton)
+                    and w.get_icon_name() == "list-add-symbolic"
+                ),
+            )
+            assert add_btn is not None
+
+            def measure_height():
+                self._pump(60)
+                _min_h, nat_h, _, _ = wrapper.measure(Gtk.Orientation.VERTICAL, nat_w)
+                _s_min, s_nat, _, _ = scrolled.measure(Gtk.Orientation.VERTICAL, nat_w)
+                return nat_h, s_nat
+
+            h0, s0 = measure_height()
+            assert s0 == 240
+
+            # Add tags across 0 -> 1 -> 3 -> 6 -> 12 and verify dynamic growth and cap.
+            tag_actions = [
+                "tag-add.bold",
+                "tag-add.move",
+                "tag-add.position",
+                "tag-add.italic",
+                "tag-add.size",
+                "tag-add.blur",
+                "tag-add.underline",
+                "tag-add.strikeout",
+                "tag-add.border-width",
+                "tag-add.shadow-depth",
+                "tag-add.scale-x",
+                "tag-add.scale-y",
+            ]
+            heights = {0: (h0, s0)}
+            for idx, action_name in enumerate(tag_actions, start=1):
+                add_btn.activate_action(action_name, None)
+                if idx in (1, 3, 6, 12):
+                    heights[idx] = measure_height()
+
+            assert heights[0][0] <= heights[1][0]
+            assert heights[1][0] < heights[3][0]
+            assert heights[3][0] < heights[6][0]
+            assert heights[6][0] < heights[12][0]
+            # At 12 tags, ScrolledWindow caps natural height at max_content_height (560).
+            assert heights[12][1] == 560
+
+            # Adding even more tags does not grow past the cap.
+            add_btn.activate_action("tag-add.rot-z", None)
+            add_btn.activate_action("tag-add.rot-x", None)
+            h14, s14 = measure_height()
+            assert s14 == 560
+            assert h14 == heights[12][0]
+        finally:
+            dialog.close()
+            self._pump(40)
+            win.destroy()
+
+    def test_wrap_selection_skips_end_of_cue_and_wraps_mid_cue_and_line1(self):
+        from gsub.widgets.editor_panel import EditorPanel
+
+        win = Adw.Window()
+        win.set_default_size(1000, 700)
+        panel = EditorPanel()
+        win.set_content(panel)
+        panel.set_document_context(SubtitleFormat.ASS, ["Default"])
+        win.present()
+        self._pump(60)
+
+        def find_add_button(dlg):
+            return self._find_descendant(
+                dlg.get_child(),
+                lambda w: (
+                    isinstance(w, Gtk.MenuButton)
+                    and w.get_icon_name() == "list-add-symbolic"
+                ),
+            )
+
+        def find_wrap_switch(dlg):
+            return self._find_descendant(
+                dlg.get_child(),
+                lambda w: isinstance(w, Adw.SwitchRow) and w.get_title() == "Wrap selection",
+            )
+
+        try:
+            # 1. Mid-cue selection wraps with closing/reset tag and renders reset row cleanly.
+            panel.set_entry(_entry(text="hello world"), 0)
+            buf = panel.text_buffer
+            buf.select_range(buf.get_iter_at_offset(0), buf.get_iter_at_offset(5))
+            dlg = panel._open_inline_tag_editor(0)
+            wrap_sw = find_wrap_switch(dlg)
+            assert wrap_sw is not None and wrap_sw.get_active() is True
+            find_add_button(dlg).activate_action("tag-add.primary-color", None)
+            assert panel._compose_text() == "{\\c&HFFFFFF&}hello{\\c} world"
+            assert len(panel._tag_groups) == 1
+            closing = panel._tag_groups[0]
+            assert closing.header.get_title() == "Line 1 tags"
+            assert closing.header.get_subtitle() == "world"
+            assert closing.editor.get_rows()[0].get_title() == "Reset Colour"
+
+            # Toggling Wrap selection off removes the closing tag; back on restores it.
+            wrap_sw.set_active(False)
+            assert panel._compose_text() == "{\\c&HFFFFFF&}hello world"
+            assert panel._tag_groups == []
+            wrap_sw.set_active(True)
+            assert panel._compose_text() == "{\\c&HFFFFFF&}hello{\\c} world"
+            dlg.close()
+            self._pump(40)
+
+            # 2. Selection ending at end of cue skips redundant closing tag entirely.
+            panel.set_entry(_entry(text="hello world"), 0)
+            buf.select_range(buf.get_iter_at_offset(6), buf.get_iter_at_offset(11))
+            dlg = panel._open_inline_tag_editor(6)
+            assert find_wrap_switch(dlg) is None
+            find_add_button(dlg).activate_action("tag-add.bold", None)
+            assert panel._compose_text() == "hello {\\b1}world"
+            assert len(panel._tag_groups) == 1
+            assert panel._tag_groups[0].offset == 6
+            dlg.close()
+            self._pump(40)
+
+            # 3. Selection ending at end of line 1 on a multi-line cue DOES wrap so line 2
+            #    doesn't inherit formatting, and labels the closing group "(end of line)".
+            panel.set_entry(_entry(text="line one\nline two"), 0)
+            buf.select_range(buf.get_iter_at_offset(0), buf.get_iter_at_offset(8))
+            dlg = panel._open_inline_tag_editor(0)
+            assert find_wrap_switch(dlg) is not None
+            find_add_button(dlg).activate_action("tag-add.bold", None)
+            assert panel._compose_text() == "{\\b1}line one{\\b0}\nline two"
+            assert len(panel._tag_groups) == 1
+            assert panel._tag_groups[0].offset == 8
+            assert panel._tag_groups[0].header.get_title() == "Line 1 tags"
+            assert panel._tag_groups[0].header.get_subtitle() == "(end of line)"
+            dlg.close()
+            self._pump(40)
+
+            # 4. Selection ending at end of line 2 (end of cue) skips closing tag.
+            panel.set_entry(_entry(text="line one\nline two"), 0)
+            buf.select_range(buf.get_iter_at_offset(9), buf.get_iter_at_offset(17))
+            dlg = panel._open_inline_tag_editor(9)
+            assert find_wrap_switch(dlg) is None
+            find_add_button(dlg).activate_action("tag-add.italic", None)
+            assert panel._compose_text() == "line one\n{\\i1}line two"
+            assert len(panel._tag_groups) == 1
+            dlg.close()
+            self._pump(40)
+        finally:
+            win.destroy()
+
+    def test_tag_group_header_distinguishes_end_of_line_from_empty_line(self):
+        panel = _panel(SubtitleFormat.ASS, ["Default"])
+
+        # Genuinely empty line 2 -> "(empty line)".
+        panel.set_entry(_entry(text="line1\n{\\b1}\nline3"), 0)
+        assert len(panel._tag_groups) == 1
+        assert panel._tag_groups[0].header.get_title() == "Line 2 tags"
+        assert panel._tag_groups[0].header.get_subtitle() == "(empty line)"
+
+        # Tag anchored at end of non-empty line 1 (multi-line) -> "(end of line)".
+        panel.set_entry(_entry(text="{\\b1}line1{\\b0}\nline2"), 0)
+        assert len(panel._tag_groups) == 1
+        assert panel._tag_groups[0].header.get_title() == "Line 1 tags"
+        assert panel._tag_groups[0].header.get_subtitle() == "(end of line)"
+
+        # Mid-line tag shows following snippet; deleting trailing text makes it "(end of line)".
+        panel.set_entry(_entry(text="{\\b1}hello{\\b0} world"), 0)
+        assert len(panel._tag_groups) == 1
+        assert panel._tag_groups[0].header.get_title() == "Line 1 tags"
+        assert panel._tag_groups[0].header.get_subtitle() == "world"
+
+        buf = panel.text_buffer
+        buf.delete(buf.get_iter_at_offset(5), buf.get_end_iter())
+        assert panel._tag_groups[0].header.get_subtitle() == "(end of line)"
+
+        # Deleting the remaining line text turns "(end of line)" into "(empty line)".
+        buf.delete(buf.get_start_iter(), buf.get_end_iter())
+        assert panel._tag_groups[0].header.get_subtitle() == "(empty line)"
+
+        # Typing on the empty line shifts the anchor to end of the non-empty line.
+        buf.insert(buf.get_start_iter(), "typed")
+        assert panel._tag_groups[0].header.get_subtitle() == "(end of line)"

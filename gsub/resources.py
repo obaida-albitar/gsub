@@ -19,7 +19,7 @@ gi.require_version("Adw", "1")
 gi.require_version("Gio", "2.0")
 gi.require_version("Gdk", "4.0")
 
-from gi.repository import Gio, Gtk, Gdk  # noqa: E402
+from gi.repository import Adw, Gio, Gtk, Gdk  # noqa: E402
 from gsub import get_translation  # noqa: E402
 
 
@@ -147,3 +147,21 @@ def install_icons(display=None) -> None:
     if target is not None:
         theme = Gtk.IconTheme.get_for_display(target)
         theme.add_resource_path(f"{RESOURCE_BASE_PATH}/icons")
+
+
+_COLOR_SCHEME_MAP = {
+    "system": Adw.ColorScheme.DEFAULT,
+    "light": Adw.ColorScheme.FORCE_LIGHT,
+    "dark": Adw.ColorScheme.FORCE_DARK,
+}
+
+
+def apply_color_scheme(scheme: str) -> None:
+    """Apply ``"system"``, ``"light"``, or ``"dark"`` to Libadwaita's StyleManager."""
+    if Gdk.Display.get_default() is None:
+        return
+    manager = Adw.StyleManager.get_default()
+    if manager is None:
+        return
+    key = scheme.strip().lower() if isinstance(scheme, str) else "system"
+    manager.set_color_scheme(_COLOR_SCHEME_MAP.get(key, Adw.ColorScheme.DEFAULT))

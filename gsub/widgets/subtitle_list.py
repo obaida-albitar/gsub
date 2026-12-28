@@ -22,7 +22,9 @@ from gi.repository import Gtk, GObject, Gio, Gdk, GLib
 from gsub.models import SubtitleDocument, SubtitleFormat
 from gsub.parsers.ass_tags import parse_override_block
 from gsub.quality import visible_text as _visible_text
-from gsub.resources import template_resource_path
+from gsub.resources import get_translator, template_resource_path
+
+_ = get_translator()
 
 logger = logging.getLogger(__name__)
 
@@ -681,7 +683,9 @@ class SubtitleListView(Gtk.Box):
 
         edit_section = Gio.Menu()
         edit_section.append("Duplicate", "win.duplicate-entry")
-        edit_section.append("Remove", "win.remove-entry")
+        remove_item = Gio.MenuItem.new("Remove", "win.remove-entry")
+        remove_item.set_attribute_value("accel", GLib.Variant.new_string("Delete"))
+        edit_section.append_item(remove_item)
         edit_section.append("Split at Cursor", "win.split-entry")
         edit_section.append("Merge Selected Subtitles", "win.merge-entries")
         edit_section.append("Rebalance Text", "win.rebalance-text")
@@ -691,6 +695,10 @@ class SubtitleListView(Gtk.Box):
         move_section.append("Move Up", "win.move-up")
         move_section.append("Move Down", "win.move-down")
         self.context_menu.append_section(None, move_section)
+
+        translate_section = Gio.Menu()
+        translate_section.append(_("Translate Selected…"), "win.translate-selected")
+        self.context_menu.append_section(None, translate_section)
 
         # Only show ASS-only items when applicable
         try:

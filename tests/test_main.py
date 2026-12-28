@@ -91,6 +91,22 @@ def app(monkeypatch):
 
 @pytest.mark.unit
 class TestActivate:
+    def test_startup_applies_saved_color_scheme(self, monkeypatch):
+        from gsub.preferences import AppPreferences
+
+        applied = []
+        monkeypatch.setattr(main_module.Adw.Application, "do_startup", lambda _self: None)
+        monkeypatch.setattr(main_module, "install_style_provider", lambda: None)
+        monkeypatch.setattr(main_module, "install_icons", lambda: None)
+        monkeypatch.setattr(
+            main_module, "load_preferences", lambda: AppPreferences(color_scheme="dark")
+        )
+        monkeypatch.setattr(main_module, "apply_color_scheme", applied.append)
+
+        application = GsubApplication()
+        application.do_startup()
+        assert applied == ["dark"]
+
     def test_activate_creates_and_presents_window_once(self, app):
         app.do_activate()
 

@@ -599,3 +599,335 @@ class TestNewValidatorChecksAndSrt:
         # Same decimal string is still invalid in ASS v4+.
         ass_doc = make_doc(styles=[ASSStyle(name="Default", primary_color="16777215")])
         assert any(i.code == "color.unknown_format" for i in validate_document(ass_doc))
+
+
+@pytest.mark.unit
+@pytest.mark.parser
+class TestValidatorRtlInlineEncoding:
+    """Detection and caching for RTL text with mid-line visual override tags."""
+
+    def test_arabic_midline_color_flagged_when_encoding_not_minus_one(self):
+        for enc in (1, 0, 178):
+            doc = make_doc(
+                entries_text=[r"مرحبا {\c&H0000FF&}بالعالم"],
+                styles=[ASSStyle(name="Default", encoding=enc)],
+            )
+            issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+            assert len(issues) == 1
+            iss = issues[0]
+            assert iss.location == "Style 'Default'"
+            assert iss.entry_index == 1
+            assert iss.fix == {"kind": "encoding", "style": "Default", "encoding": -1}
+            assert "-1" in iss.message
+            assert iss.suggestion and "-1" in iss.suggestion
+
+    def test_hebrew_and_various_midline_visual_tags_flagged(self):
+        samples = [
+            r"שלום {\c&H00FF00&}עולם",
+            r"שלום {\b1}עולם{\b0}",
+            r"مرحبا {\fs32}بكم",
+            r"{\c&H00FF00&}أهلا{\c} وسهلا",
+            r"مرحبا {\t(0,500,\c&H0000FF&)}بكم",
+            r"مرحبا {\r}بكم",
+            r"مرحبا {\bord4}بكم",
+            r"مرحبا {\alpha&H80&}بكم",
+        ]
+        for text in samples:
+            doc = make_doc(entries_text=[text], styles=[ASSStyle(name="Default", encoding=1)])
+            issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+            assert len(issues) == 1, f"Expected rtl_inline_encoding for {text!r}"
+
+    def test_not_flagged_for_plain_rtl_leading_only_ltr_or_encoding_minus_one(self):
+        # Plain RTL without override tags.
+        doc_plain = make_doc(entries_text=["مرحبا بالعالم", "שלום עולם"])
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_plain))
+
+        # Leading-only tags, whole-line paired tags, multi-line leading tags,
+        # punctuation-prefixed styled lines, comments, and layout-only tags.
+        safe_rtl = [
+            r"{\c&H0000FF&}مرحبا بالعالم",
+            r"{\b1}مرحبا بالعالم{\b0}",
+            r"{\an8}{\c&H0000FF&}مرحبا بالعالم",
+            "{\\fs30}سطر أول\n{\\fs22}سطر ثاني",
+            r"- {\i1}مرحبا بالعالم{\i0}",
+            r"({\c&H00FFFF&}موسيقى هادئة{\c})",
+            r"مرحبا {comment only}بالعالم",
+            r"مرحبا {\an8}بالعالم",
+            r"{\p1}m 0 0 l 10 10{\p0}مرحبا بالعالم",
+        ]
+        doc_safe = make_doc(entries_text=safe_rtl, styles=[ASSStyle(name="Default", encoding=1)])
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_safe))
+
+        # English / non-ASCII LTR with mid-line tags (including stray RLM or Arabic comment).
+        ltr_samples = [
+            r"Hello {\c&H0000FF&}world",
+            r"Café {\b1}naïve{\b0}",
+            r"Hello {\c&H0000FF&}world {مرحبا}",
+            "Hello \u200f{\\c&H0000FF&}world",
+        ]
+        doc_ltr = make_doc(entries_text=ltr_samples, styles=[ASSStyle(name="Default", encoding=1)])
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_ltr))
+
+        # RTL with mid-line tags when style already has Encoding = -1.
+        doc_ok = make_doc(
+            entries_text=[r"مرحبا {\c&H0000FF&}بالعالم", r"שלום {\b1}עולם{\b0}"],
+            styles=[ASSStyle(name="Default", encoding=-1)],
+        )
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_ok))
+
+    def test_leading_fe_minus_one_suppresses_unless_reset_by_r(self):
+        # Leading \fe-1 suppresses the warning even when style.encoding == 1.
+        doc_fe = make_doc(
+            entries_text=[
+                r"{\fe-1}مرحبا {\c&H0000FF&}بالعالم",
+                "{\\fe-1}سطر أول\nمرحبا {\\c&H0000FF&}بالعالم",
+            ],
+            styles=[ASSStyle(name="Default", encoding=1)],
+        )
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_fe))
+
+        # Resetting \fe-1 mid-line with \r brings back style.encoding != -1 -> flagged.
+        doc_reset = make_doc(
+            entries_text=[r"{\fe-1}مرحبا {\r}بالعالم"],
+            styles=[ASSStyle(name="Default", encoding=1)],
+        )
+        assert any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_reset))
+
+        # Resetting to a named style whose encoding is -1 keeps whole-text layout -> not flagged.
+        doc_reset_ok = make_doc(
+            entries_text=[r"{\fe-1}مرحبا {\rRTLStyle}بالعالم"],
+            styles=[ASSStyle(name="Default", encoding=1), ASSStyle(name="RTLStyle", encoding=-1)],
+        )
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc_reset_ok))
+
+    def test_one_issue_per_style_pointing_to_first_affected_cue_and_default_fallback(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.ASS,
+            styles=[
+                ASSStyle(name="Default", encoding=1),
+                ASSStyle(name="Arabic", encoding=178),
+                ASSStyle(name="FixedRTL", encoding=-1),
+            ],
+            entries=[
+                SubtitleEntry(1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0), "مرحبا", style="Default"),
+                SubtitleEntry(2, TimeCode(0, 0, 2, 0), TimeCode(0, 0, 3, 0), r"أهلا {\c&H0000FF&}وسهلا", style=None),
+                SubtitleEntry(3, TimeCode(0, 0, 3, 0), TimeCode(0, 0, 4, 0), r"שלום {\b1}עולם", style="Arabic"),
+                SubtitleEntry(4, TimeCode(0, 0, 4, 0), TimeCode(0, 0, 5, 0), r"كلمة {\fs30}ثانية", style="Default"),
+                SubtitleEntry(5, TimeCode(0, 0, 5, 0), TimeCode(0, 0, 6, 0), r"نص {\c&H00FF00&}سليم", style="FixedRTL"),
+            ],
+        )
+        issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+        assert [(i.fix["style"], i.entry_index) for i in issues] == [
+            ("Default", 2),
+            ("Arabic", 3),
+        ]
+        assert "1 more" in issues[0].message
+
+    def test_cache_invalidates_when_style_encoding_changes(self):
+        doc = make_doc(
+            entries_text=[r"مرحبا {\c&H0000FF&}بالعالم"],
+            styles=[ASSStyle(name="Default", encoding=1)],
+        )
+        assert any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc))
+
+        doc.styles[0].encoding = -1
+        assert not any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc))
+
+        doc.styles[0].encoding = 1
+        assert any(i.code == "text.rtl_inline_encoding" for i in validate_document(doc))
+
+    def test_ssa_document_flagged_for_rtl_midline_tags(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.SSA,
+            styles=[ASSStyle(name="Default", encoding=1)],
+            entries=[
+                SubtitleEntry(
+                    1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                    r"مرحبا {\c&H0000FF&}بالعالم", style="Default",
+                ),
+            ],
+        )
+        issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+        assert len(issues) == 1
+        assert issues[0].fix == {"kind": "encoding", "style": "Default", "encoding": -1}
+
+    def test_empty_styles_doc_flagged_for_rtl_midline_tags(self):
+        doc = SubtitleDocument(
+            format=SubtitleFormat.ASS,
+            styles=[],
+            entries=[
+                SubtitleEntry(
+                    1, TimeCode(0, 0, 1, 0), TimeCode(0, 0, 2, 0),
+                    r"سطر {\fscx200}جديد{\fscx100}", style="Default",
+                ),
+            ],
+        )
+        issues = [i for i in validate_document(doc) if i.code == "text.rtl_inline_encoding"]
+        assert len(issues) == 1
+        assert issues[0].fix == {"kind": "encoding", "style": "Default", "encoding": -1}
+
+    def test_find_styles_needing_rtl_encoding_covers_midline_reset_and_punctuation(self):
+        from gsub.parsers.ass_validator import find_styles_needing_rtl_encoding
+
+        styles = [
+            ASSStyle(name="Default", encoding=1),
+            ASSStyle(name="RTL", encoding=-1),
+            ASSStyle(name="Other", encoding=178),
+        ]
+
+        # Exact user case: second Arabic word tagged (with or without end-of-line reset).
+        assert find_styles_needing_rtl_encoding(
+            r"سطر {\fscx200}جديد", "Default", styles, include_punctuation=True
+        ) == ["Default"]
+        assert find_styles_needing_rtl_encoding(
+            r"سطر {\fscx200}جديد{\fscx100}", "Default", styles, include_punctuation=True
+        ) == ["Default"]
+        # First word tagged and mid-word tagged.
+        assert find_styles_needing_rtl_encoding(
+            r"{\fscx200}سطر{\fscx100} جديد", "Default", styles, include_punctuation=True
+        ) == ["Default"]
+        assert find_styles_needing_rtl_encoding(
+            r"م{\c&H0000FF&}رح{\c}با", "Default", styles, include_punctuation=True
+        ) == ["Default"]
+        # Mid-line \rOther resets from RTL (-1) into Other (178): targets Other only.
+        assert find_styles_needing_rtl_encoding(
+            r"سطر {\rOther}جديد", "RTL", styles, include_punctuation=True
+        ) == ["Other"]
+        # Punctuation boundary splits caught when include_punctuation=True, ignored when False.
+        assert find_styles_needing_rtl_encoding(
+            r"- {\i1}سطر جديد{\i0}", "Default", styles, include_punctuation=False
+        ) == []
+        assert find_styles_needing_rtl_encoding(
+            r"- {\i1}سطر جديد{\i0}", "Default", styles, include_punctuation=True
+        ) == ["Default"]
+        assert find_styles_needing_rtl_encoding(
+            r"{\b1}سطر جديد{\b0}!", "Default", styles, include_punctuation=True
+        ) == ["Default"]
+        # Empty styles list falls back to entry style / Default.
+        assert find_styles_needing_rtl_encoding(
+            r"سطر {\fscx200}جديد", None, [], include_punctuation=True
+        ) == ["Default"]
+        # Safe cases return empty list.
+        assert find_styles_needing_rtl_encoding(
+            r"سطر {\fscx200}جديد{\fscx100}", "RTL", styles, include_punctuation=True
+        ) == []
+        assert find_styles_needing_rtl_encoding(
+            r"{\fe-1}سطر {\fscx200}جديد", "Default", styles, include_punctuation=True
+        ) == []
+        assert find_styles_needing_rtl_encoding(
+            r"Hello {\fscx200}world{\fscx100}", "Default", styles, include_punctuation=True
+        ) == []
+        assert find_styles_needing_rtl_encoding(
+            "سطر جديد", "Default", styles, include_punctuation=True
+        ) == []
+        assert find_styles_needing_rtl_encoding(
+            r"{\fscx200}سطر جديد", "Default", styles, include_punctuation=True
+        ) == []
+
+    def test_libass_renders_rtl_second_word_tag_in_correct_order_with_encoding_minus_one(self):
+        """End-to-end libass check: 'سطر {\\fscx200}جديد{\\fscx100}' places 'سطر' to the right of 'جديد'."""
+        import ctypes
+        import ctypes.util
+        from gsub.parsers.ass_parser import ASSParser
+
+        lib_path = ctypes.util.find_library("ass")
+        if not lib_path:
+            pytest.skip("libass not available")
+
+        libass = ctypes.CDLL(lib_path)
+
+        class _AssImage(ctypes.Structure):
+            pass
+
+        _AssImage._fields_ = [
+            ("w", ctypes.c_int),
+            ("h", ctypes.c_int),
+            ("stride", ctypes.c_int),
+            ("bitmap", ctypes.POINTER(ctypes.c_ubyte)),
+            ("color", ctypes.c_uint32),
+            ("dst_x", ctypes.c_int),
+            ("dst_y", ctypes.c_int),
+            ("next", ctypes.POINTER(_AssImage)),
+            ("type", ctypes.c_int),
+        ]
+
+        libass.ass_library_init.restype = ctypes.c_void_p
+        libass.ass_renderer_init.argtypes = [ctypes.c_void_p]
+        libass.ass_renderer_init.restype = ctypes.c_void_p
+        libass.ass_set_storage_size.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        libass.ass_set_frame_size.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        libass.ass_set_fonts.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+        ]
+        libass.ass_read_memory.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
+        ]
+        libass.ass_read_memory.restype = ctypes.c_void_p
+        libass.ass_render_frame.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_longlong, ctypes.POINTER(ctypes.c_int),
+        ]
+        libass.ass_render_frame.restype = ctypes.POINTER(_AssImage)
+        libass.ass_free_track.argtypes = [ctypes.c_void_p]
+        libass.ass_renderer_done.argtypes = [ctypes.c_void_p]
+        libass.ass_library_done.argtypes = [ctypes.c_void_p]
+
+        def word_centers(encoding: int):
+            doc = SubtitleDocument(
+                format=SubtitleFormat.ASS,
+                metadata={"PlayResX": "800", "PlayResY": "200"},
+                styles=[
+                    ASSStyle(
+                        name="Default",
+                        fontname="DejaVu Sans",
+                        fontsize=60,
+                        outline=0.0,
+                        shadow=0.0,
+                        alignment=5,
+                        encoding=encoding,
+                    )
+                ],
+                entries=[
+                    SubtitleEntry(
+                        1,
+                        TimeCode(0, 0, 0, 0),
+                        TimeCode(0, 0, 10, 0),
+                        r"سطر {\fscx200}جديد{\fscx100}",
+                        style="Default",
+                    )
+                ],
+            )
+            data = ASSParser.serialize(doc).encode("utf-8")
+            lib = libass.ass_library_init()
+            ren = libass.ass_renderer_init(lib)
+            try:
+                libass.ass_set_storage_size(ren, 800, 200)
+                libass.ass_set_frame_size(ren, 800, 200)
+                libass.ass_set_fonts(ren, None, b"sans-serif", 1, None, 1)
+                track = libass.ass_read_memory(lib, data, len(data), None)
+                try:
+                    changed = ctypes.c_int(0)
+                    img_ptr = libass.ass_render_frame(ren, track, 1000, ctypes.byref(changed))
+                    centers = []
+                    cur = img_ptr
+                    while cur:
+                        im = cur.contents
+                        centers.append((im.dst_x + im.w / 2.0, im.w))
+                        cur = im.next
+                    return centers
+                finally:
+                    libass.ass_free_track(track)
+            finally:
+                libass.ass_renderer_done(ren)
+                libass.ass_library_done(lib)
+
+        # Two separate runs: first is "سطر" (narrower), second is stretched "جديد" (wider).
+        runs_enc1 = word_centers(1)
+        runs_enc_m1 = word_centers(-1)
+        assert len(runs_enc1) == 2 and len(runs_enc_m1) == 2
+        # With Encoding = 1, libass reverses RTL runs: "سطر" is to the LEFT of "جديد".
+        assert runs_enc1[0][0] < runs_enc1[1][0]
+        # With Encoding = -1, libass keeps RTL order: "سطر" is to the RIGHT of "جديد".
+        assert runs_enc_m1[0][0] > runs_enc_m1[1][0]
+        # And the stretched second word ("جديد") keeps its wider scaled width.
+        assert runs_enc_m1[1][1] > runs_enc_m1[0][1]

@@ -108,6 +108,75 @@ def test_semantic_widget_changes_update_style_copy():
     assert style.encoding == 0
 
 
+def test_encoding_minus_one_loads_and_applies_without_clamping():
+    from gsub.commands import CommandManager
+    from gsub.widgets.dialogs import ASSStylesDialog
+
+    # 1. Loading a style with encoding=-1 selects the standard RTL label (not custom).
+    dlg_loaded = _make_dialog_for_style(ASSStyle(name="Default", encoding=-1))
+    assert dlg_loaded._encoding_choice.get_value() == -1
+    assert (
+        dlg_loaded.style_encoding.get_selected_item().get_string()
+        == "Unicode / Auto BiDi (libass RTL)"
+    )
+
+    # 2. Selecting -1 and applying persists encoding=-1 onto the document (undoable).
+    doc = SubtitleDocument(format=SubtitleFormat.ASS, styles=[ASSStyle(name="Default", encoding=1)])
+
+    class _FakeEditor:
+        def set_document_context(self, _fmt, _names):
+            pass
+
+    class _FakeList:
+        def refresh(self, preserve_selection=False):
+            pass
+
+    class _FakeParent:
+        def __init__(self, d):
+            self.document = d
+            self.command_manager = CommandManager()
+            self.editor_panel = _FakeEditor()
+            self.subtitle_list = _FakeList()
+            self.toasts = []
+
+        def _update_editor_after_change(self):
+            pass
+
+        def _update_title(self):
+            pass
+
+        def _document_mutated(self):
+            pass
+
+        def _refresh_video_preview(self):
+            pass
+
+        def _show_toast(self, msg):
+            self.toasts.append(msg)
+
+    parent = _FakeParent(doc)
+    dlg = ASSStylesDialog(parent)
+    dlg._encoding_choice.set_value(-1)
+    assert dlg._styles[0].encoding == -1
+    dlg.on_apply(None)
+
+    assert doc.styles[0].encoding == -1
+    parent.command_manager.undo()
+    assert doc.styles[0].encoding == 1
+
+
+def test_add_style_inherits_rtl_encoding_when_document_uses_minus_one():
+    dlg_rtl = _make_dialog_for_style(ASSStyle(name="Default", encoding=-1))
+    dlg_rtl.on_add_style(None)
+    assert len(dlg_rtl._styles) == 2
+    assert dlg_rtl._styles[1].encoding == -1
+
+    dlg_ltr = _make_dialog_for_style(ASSStyle(name="Default", encoding=1))
+    dlg_ltr.on_add_style(None)
+    assert len(dlg_ltr._styles) == 2
+    assert dlg_ltr._styles[1].encoding == 1
+
+
 def test_duplicate_style_inline_errors_and_high_limits():
     dlg = _make_dialog_for_style(ASSStyle(name="Default", fontsize=500, scale_x=1500.0))
     assert int(dlg.style_fontsize.get_value()) == 500

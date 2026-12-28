@@ -104,8 +104,12 @@ class SRTParser:
             timecode_line = f"{entry.start_time} --> {entry.end_time}"
             lines.append(timecode_line)
             
-            # Text
-            lines.append(entry.text)
+            # Text (normalize line endings and collapse blank lines so strict
+            # SRT parsers/players never split a single cue mid-text)
+            cue_text = (entry.text or "").replace('\r\n', '\n').replace('\r', '\n')
+            cue_text = re.sub(r'\n(?:[ \t]*\n)+', '\n', cue_text)
+            cue_text = re.sub(r'^(?:[ \t]*\n)+|(?:\n[ \t]*)+$', '', cue_text)
+            lines.append(cue_text)
             
             # Blank line separator
             lines.append('')

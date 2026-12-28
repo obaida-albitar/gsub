@@ -858,3 +858,18 @@ class TestV9SubtitleListEnhancements:
 
         assert emissions == [[2]]
         assert view.get_selected_positions() == [2]
+
+    def test_context_menu_remove_item_declares_delete_accel(self):
+        from gi.repository import Gio
+
+        view, _doc = _make_view(["first"])
+        edit_section = view.context_menu.get_item_link(1, Gio.MENU_LINK_SECTION)
+        assert edit_section is not None
+        remove_accel = None
+        for i in range(edit_section.get_n_items()):
+            action = edit_section.get_item_attribute_value(i, "action", None)
+            if action is not None and action.get_string() == "win.remove-entry":
+                accel = edit_section.get_item_attribute_value(i, "accel", None)
+                remove_accel = accel.get_string() if accel is not None else None
+                break
+        assert remove_accel == "Delete"

@@ -5,6 +5,39 @@ All notable changes to Gsub are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0] - 2026-12-28
+
+### Added
+- **Subtitle translation workflow (`Ctrl+Alt+T`)**: added a persistent **Translation** panel beside the editor with support for **OpenAI-Compatible** endpoints (presets for OpenAI, Ollama, LM Studio, OpenRouter, DeepSeek, and Custom Endpoint), **Google Gemini**, **DeepL** (Free & Pro API with XML tag preservation and formality control), **LibreTranslate**, and **Google Translate (Free)**. Includes XML-safe markup protection (ASS `{...}` override blocks, `\N`/`\n`/`\h`, SRT HTML tags, and WebVTT `<v>`/`<c>`/`<lang>`/timestamp tags), multi-line checkbox selection and **Translate Selected…**, cue-status filters, live progress and cancellation, **Retry Failed**, custom instructions, `source = target` glossary, skip `Comment:` lines, RTL polish, a **Preferences → Translation** tab with **Test Connection**, secure API key storage via `libsecret` (with `0600` fallback `secrets.json` and env var overrides, never written to `config.json`), and `--share=network` in the Flatpak manifest.
+- **Smart Original Reference card & translated export**: added a read-only per-cue **Original Reference** card in the editor panel for translated/edited/failed/skipped cues (or all matched cues when an external reference subtitle is loaded) with status pills, **Copy Original Text**, **Translate This Subtitle** (single-cue re-translate), **Revert to Original**, scrollable height clamping on long cues, and an inline **×** hide button (recoverable anytime via the Translation panel toggle, Editor menu, or `Ctrl+Alt+R`), alongside **Load Reference Subtitle…**, **Clear Reference**, and **Export Translated Copy…**.
+- **Batch subtitle translation**: added **Translate Subtitles…** in Batch Operations (`BatchTranslateDialog`) with live per-file progress, a missing-key **Configure…** shortcut, partial-failure **Retry Failed**, and multi-file atomic undo/redo (`BatchTranslateCommand`).
+- **Automatic ASS RTL layout (`Encoding = -1`)**: automatically enables `Encoding = -1` on ASS styles (undoably) when editing mid-line tags on RTL cues, switching tagged RTL cues to another style, converting RTL SRT/VTT documents to ASS/SSA, initializing/adding new ASS/SSA styles, or translating into RTL target languages, with Compatibility validation for empty-styles RTL inline-tag documents.
+- **Inline spell checking**: live misspelling underlines in the subtitle text editor via `libenchant-2` / Hunspell dictionaries (with markup-aware tokenization skipping ASS `{...}` blocks, `\N`/`\n`/`\h` escapes, SRT/VTT HTML tags, URLs, and emails), right-click replacement suggestions, persistent **Add to Dictionary** (`user_dictionary.txt`), session **Ignore**, and Preferences controls to toggle spell checking or choose a dictionary language (`Automatic` or any installed dictionary).
+- **RTL / BiDi subtitle helpers**: formatting-aware **Fix RTL Punctuation**, **Wrap as RTL**, **Wrap as LTR**, and **Strip BiDi Controls** actions in the **Transform Text → RTL / BiDi** submenu (undoable via `TransformTextCommand`), plus per-paragraph **Auto / LTR / RTL** direction toggles and an **Insert RLM** (`U+200F`) button in the editor toolbar.
+- **Preferences Appearance & Reset to Defaults**: added an **Appearance** color scheme selector (**Follow System**, **Light**, **Dark**) applied at startup and live, plus a confirmation-guarded **Reset to Defaults** action on the **General** tab.
+- **Batch property auto-selection**: changing any of the 22 style properties (Text, Colours, Layout) or the target style list in Batch Operations now ticks its checkbox automatically, including while typing into spin rows; unticking manually still works.
+- **Editable batch resolution**: Width/Height are always editable and enable **Change Resolution** automatically when edited.
+- **Live typing in batch Time Shift**: typing an offset immediately enables **Apply…**; pending typed values are committed before applying.
+- Shortcut hints in tooltips for skip back/forward (`Shift+Left`/`Shift+Right`), Add Files (`Ctrl+Shift+A`), and Remove file (`Delete`), plus a `Delete` hint on the subtitle list **Remove** menu item.
+
+### Changed
+- **Preferences dialog tabs**: organized Preferences into 5 concise tabs (**General**, **Editor**, **Playback**, **Quality**, and **Translation**) and widened default content width (`760 px`) so all tabs fit cleanly without ellipsizing.
+- **Runtime & deprecation cleanup**: migrated `Adw.MessageDialog` to `Adw.AlertDialog`, `Adw.AboutWindow` to `Adw.AboutDialog`, `Gtk.CssProvider.load_from_data` to `load_from_string`, and replaced `Adw.ActionRow` inside batch `Gtk.ListView` rows with a styled `Gtk.Box` to eliminate `Adwaita-WARNING` output.
+- Redrew the Batch icon (`gsub-documents-symbolic`) in native GNOME/Adwaita symbolic style to match the other header icons.
+- Space, Left/Right, `,`/`.`, and subtitle size keys are handled in the capture phase when a video is loaded, so they work no matter which control has focus (text inputs, sliders, open menus, and dialogs are respected).
+- Menu buttons no longer grab focus on click, so pressing Space after using a menu no longer reopens it (Tab navigation is unchanged).
+- Accelerators canonicalized to `<Primary>`; `Ctrl+J` renamed to **Jump to Selected Subtitle** to match its behavior.
+- Shortcuts dialog shows timeline mouse gestures as readable text instead of raw keysyms or "No Shortcut" placeholders.
+- Refreshed README and AppStream screenshots (Home, Editor with video and waveform, visual tag editing, Quality Check, Batch Operations).
+
+### Fixed
+- Missing icon shown next to modified files in the batch file list after applying a change.
+- Editor main menu becoming very wide after opening files with long names (recent file labels are now middle-truncated, Unicode/CJK aware).
+- Left/Right seek keys swallowed by the subtitle list; subtitle size keys (`+`/`=`/`-`/`0`) unreachable after clicking the video or timeline, and wrongly triggered with `Ctrl`/`Alt`.
+- Window shortcuts (`Delete`, undo/redo, etc.) firing on the main window behind an open dialog.
+- `Alt+Delete` removing batch files; `Delete`/`Ctrl+Shift+Delete` now work anywhere in the Batch view and support the keypad.
+- Stale `Ctrl+N` hint in `examples/sample.srt`.
+
 ## [0.9] - 2026-12-06
 
 ### Added

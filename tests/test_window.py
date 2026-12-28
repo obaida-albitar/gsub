@@ -232,6 +232,9 @@ def window():
     def _error(message):
         errors.append(message)
         real_error(message)
+        visible = win.get_visible_dialog()
+        if isinstance(visible, Adw.AlertDialog):
+            visible.force_close()
 
     win._show_error = _error
     win.errors = errors
@@ -315,7 +318,10 @@ class TestWindowConstruction:
         assert window.batch_add_button.get_parent() is batch_files
         assert window.batch_add_button.get_icon_name() == "list-add-symbolic"
         assert not window.batch_add_button.get_label()
-        assert window.batch_add_button.get_tooltip_text() == "Add subtitle files to the batch"
+        assert (
+            window.batch_add_button.get_tooltip_text()
+            == "Add subtitle files to the batch (Ctrl+Shift+A)"
+        )
 
         for undo, redo, header in (
             (window.undo_button, window.redo_button, editor),
@@ -1142,15 +1148,22 @@ class TestWindowKeyLookup:
             "win.seek-nudge-back", "win.seek-nudge-forward",
             "win.seek-nudge-back-large", "win.seek-nudge-forward-large",
             "win.remove-entry"}
+        shift = int(Gdk.ModifierType.SHIFT_MASK)
         assert set(table) == {
             (Gdk.keyval_from_name("space"), 0),
+            (Gdk.keyval_from_name("KP_Space"), 0),
             (Gdk.keyval_from_name("period"), 0),
             (Gdk.keyval_from_name("comma"), 0),
             (Gdk.keyval_from_name("Left"), 0),
+            (Gdk.keyval_from_name("KP_Left"), 0),
             (Gdk.keyval_from_name("Right"), 0),
-            (Gdk.keyval_from_name("Left"), int(Gdk.ModifierType.SHIFT_MASK)),
-            (Gdk.keyval_from_name("Right"), int(Gdk.ModifierType.SHIFT_MASK)),
+            (Gdk.keyval_from_name("KP_Right"), 0),
+            (Gdk.keyval_from_name("Left"), shift),
+            (Gdk.keyval_from_name("KP_Left"), shift),
+            (Gdk.keyval_from_name("Right"), shift),
+            (Gdk.keyval_from_name("KP_Right"), shift),
             (Gdk.keyval_from_name("Delete"), 0),
+            (Gdk.keyval_from_name("KP_Delete"), 0),
         }
 
 
@@ -2574,8 +2587,10 @@ class TestM5WindowIntegration:
 
         orig_player = window.video_player
         window.video_player = FullPlayer()
+        style_manager = Adw.StyleManager.get_default()
         try:
             updated = AppPreferences(
+                color_scheme="dark",
                 default_volume=0.45,
                 player_muted=True,
                 default_waveform_enabled=True,
@@ -2584,14 +2599,44 @@ class TestM5WindowIntegration:
                 quality_settings=QualitySettings(max_cps=18.0),
             )
             window._apply_preferences(updated, sync_player_prefs=True)
+            assert style_manager.get_color_scheme() == Adw.ColorScheme.FORCE_DARK
             assert ("cache", 350) in recorded
             assert ("volume", 0.45, True) in recorded
             assert ("waveform", True) in recorded
             assert ("scale", 1.3) in recorded
             assert q_panel.settings.max_cps == 18.0
         finally:
+            style_manager.set_color_scheme(Adw.ColorScheme.DEFAULT)
             window.video_player = orig_player
             window._close_document_dialogs()
+
+    def test_error_and_about_use_modern_adw_dialogs(self, window, monkeypatch):
+        from gsub import __version__
+
+        presented = []
+
+        def record_present(dlg, parent=None):
+            presented.append((dlg, parent))
+
+        monkeypatch.setattr(Adw.AlertDialog, "present", record_present)
+        monkeypatch.setattr(Adw.AboutDialog, "present", record_present)
+
+        GsubWindow._show_error(window, "Something failed")
+        assert len(presented) == 1
+        err_dlg, err_parent = presented[0]
+        assert isinstance(err_dlg, Adw.AlertDialog)
+        assert err_parent is window
+        assert err_dlg.get_heading() == "Something failed"
+        assert err_dlg.get_default_response() == "ok"
+        assert err_dlg.get_close_response() == "ok"
+
+        window._on_about(None, None)
+        assert len(presented) == 2
+        about_dlg, about_parent = presented[1]
+        assert isinstance(about_dlg, Adw.AboutDialog)
+        assert about_parent is window
+        assert about_dlg.get_application_name() == "Gsub"
+        assert about_dlg.get_version() == __version__
 
     def test_clean_subtitle_html_preserves_br_as_newlines(self, window, tmp_path):
         srt_file = tmp_path / "br.srt"
@@ -2635,7 +2680,7 @@ class TestV09ReviewRegressions:
         prompts = []
 
         class FakePrompt:
-            def __init__(self, parent, title, body):
+            def __init__(self, title, body):
                 self.title = title
                 self.body = body
                 self.handlers = []
@@ -2656,15 +2701,15 @@ class TestV09ReviewRegressions:
             def connect(self, _sig, handler):
                 self.handlers.append(handler)
 
-            def present(self):
-                pass
+            def present(self, parent=None):
+                self.parent = parent
 
             def respond(self, resp):
                 for h in self.handlers:
                     h(self, resp)
 
         monkeypatch.setattr(window_module, "_EncodingPickerDialog", RecordingPicker)
-        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+        monkeypatch.setattr(save_workflow.Adw.AlertDialog, "new", FakePrompt)
 
         def unsaved_prompts():
             return [p for p in prompts if p.title == "Unsaved Changes"]
@@ -3059,14 +3104,14 @@ class TestV09ReviewRegressions:
             def connect(self, _sig, handler):
                 self.handlers.append(handler)
 
-            def present(self):
+            def present(self, *_a):
                 pass
 
             def respond(self, resp):
                 for h in self.handlers:
                     h(self, resp)
 
-        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+        monkeypatch.setattr(save_workflow.Adw.AlertDialog, "new", FakePrompt)
         try:
             window._extract_and_load_subtitle_now(1)
             assert len(prompts) == 1
@@ -3191,14 +3236,14 @@ class TestV09ReviewRegressions:
             def connect(self, _sig, handler):
                 self.handlers.append(handler)
 
-            def present(self):
+            def present(self, *_a):
                 pass
 
             def respond(self, resp):
                 for h in self.handlers:
                     h(self, resp)
 
-        monkeypatch.setattr(save_workflow.Adw.MessageDialog, "new", FakePrompt)
+        monkeypatch.setattr(save_workflow.Adw.AlertDialog, "new", FakePrompt)
         sub_gfile = Gio.File.new_for_path(str(tmp_path / "new.srt"))
         (tmp_path / "new.srt").write_text(SRT_CONTENT, encoding="utf-8")
         vid_gfile = Gio.File.new_for_path(str(tmp_path / "clip.mp4"))
@@ -3352,3 +3397,748 @@ class TestV09ReviewRegressions:
         assert window.lookup_action("replace").get_enabled() is False
         window.batch_file_list.clear()
         window._navigate_to_editor()
+
+
+class TestRecentMenuWidthAndTruncation:
+    """Long filenames in Recent Files must not inflate the Editor main menu."""
+
+    def test_format_recent_menu_label_preserves_short_and_middle_truncates_long(self):
+        fmt = window_module._format_recent_menu_label
+        width = window_module._display_width
+
+        # Short filenames stay completely untouched.
+        assert fmt("/tmp/my_movie_ep01.srt") == "my_movie_ep01.srt"
+        assert fmt("/tmp/sample.ass") == "sample.ass"
+
+        # Long Latin filename preserves extension and stays within display width.
+        long_latin = (
+            "/videos/[SubsPlease] Really Long Anime Series Title Season 2 - 12 "
+            "(1080p) [A1B2C3D4].ass"
+        )
+        truncated = fmt(long_latin, max_width=36)
+        assert truncated.endswith(".ass")
+        assert "…" in truncated
+        assert width(truncated) <= 36
+
+        # Wide CJK filenames count 2 columns per character.
+        long_cjk = "/videos/" + "日本語字幕ファイル名テスト" * 4 + ".srt"
+        truncated_cjk = fmt(long_cjk, max_width=36)
+        assert truncated_cjk.endswith(".srt")
+        assert "…" in truncated_cjk
+        assert width(truncated_cjk) <= 36
+
+        # Extensionless long filename still truncates cleanly.
+        no_ext = "/tmp/" + "x" * 80
+        truncated_no_ext = fmt(no_ext, max_width=36)
+        assert "…" in truncated_no_ext
+        assert width(truncated_no_ext) <= 36
+
+    def test_take_suffix_width_and_label_never_leave_orphaned_combining_marks(self):
+        import unicodedata
+
+        take_suffix = window_module._take_suffix_width
+        fmt = window_module._format_recent_menu_label
+
+        # Directly slicing NFD decomposed characters must drop orphaned leading marks.
+        assert take_suffix("e\u0301x", 1) == "x"
+        assert take_suffix("a\u0301\u0327b", 1) == "b"
+        assert take_suffix("e\u0301x", 2) == "e\u0301x"
+        assert take_suffix("\u0301", 1) == ""
+
+        # Middle-truncating a long NFD filename across various budgets never leaves
+        # a combining mark immediately after the ellipsis.
+        nfd_name = "/tmp/" + ("Cafe\u0301_Re\u0301sume\u0301_" * 5) + "ep01.srt"
+        for max_w in range(10, 38):
+            truncated = fmt(nfd_name, max_width=max_w)
+            assert "…" in truncated
+            after = truncated.split("…", 1)[1]
+            if after:
+                assert unicodedata.combining(after[0]) == 0, (
+                    f"Orphaned combining mark after ellipsis for max_width={max_w}: {truncated!r}"
+                )
+
+    def test_editor_popover_menu_width_stays_bounded_with_long_recent_filename(
+        self, window, tmp_path
+    ):
+        from gsub.preferences import clear_recent_files
+
+        clear_recent_files(config_dir=window._get_config_dir())
+        window._refresh_recent_files()
+        long_name = (
+            "[SubsPlease] Extremely Long Subtitle Release Title Season 3 Episode 24 "
+            "(1080p BluRay x265 10bit) [DEADBEEF1234].srt"
+        )
+        path = tmp_path / long_name
+        path.write_text(SRT_CONTENT, encoding="utf-8")
+
+        window.present()
+        window._open_file_now(Gio.File.new_for_path(str(path)))
+        _pump()
+
+        window.menu_button.popup()
+        for _ in range(20):
+            GLib.MainContext.default().iteration(False)
+        pop = window.menu_button.get_popover()
+        content = pop.get_first_child()
+        _min_w, nat_w, _, _ = content.measure(Gtk.Orientation.HORIZONTAL, -1)
+        alloc_w = pop.get_width()
+        window.menu_button.popdown()
+        _pump()
+        clear_recent_files(config_dir=window._get_config_dir())
+        window._refresh_recent_files()
+
+        # Previously a ~115-char filename inflated nat_w past 800px; bounded now.
+        assert nat_w < 380, f"PopoverMenu content natural width too wide: {nat_w}"
+        assert alloc_w < 420, f"PopoverMenu allocated width too wide: {alloc_w}"
+
+
+@pytest.mark.integration
+class TestCaptureTransportAndFocusGuards:
+    """Capture-phase Space/seek/scale handling and modal/popover/editable guards."""
+
+    def test_menu_buttons_disable_focus_on_click_but_remain_focusable(self, window):
+        for btn in (
+            window.menu_button,
+            window.styles_button,
+            window.tools_button,
+            window.new_fmt_button,
+        ):
+            assert btn.get_focus_on_click() is False
+            child = btn.get_first_child()
+            assert child is not None
+            assert child.get_focus_on_click() is False
+            assert child.get_focusable() is True
+
+    def test_capture_space_and_arrows_work_on_menubutton_button_and_listview(
+        self, window, tmp_path
+    ):
+        _open(window, tmp_path, "cap.srt", SRT_CONTENT)
+        _select(window, 0)
+        window.present()
+        window.current_video_file = "/movies/example.mkv"
+        window._update_document_actions()
+        _pump()
+
+        shift = int(Gdk.ModifierType.SHIFT_MASK)
+        targets = (
+            window.menu_button.get_first_child(),
+            window.save_button,
+            window.subtitle_list.list_view,
+        )
+        try:
+            for widget in targets:
+                widget.grab_focus()
+                _pump()
+                window.video_player.calls.clear()
+
+                assert window._on_window_key_capture(
+                    None, Gdk.KEY_space, 0, 0
+                ) is True
+                assert window._on_window_key_capture(
+                    None, Gdk.KEY_KP_Space, 0, 0
+                ) is True
+                assert window._on_window_key_capture(
+                    None, Gdk.KEY_Right, 0, 0
+                ) is True
+                assert window._on_window_key_capture(
+                    None, Gdk.KEY_KP_Left, 0, shift
+                ) is True
+                assert window._on_window_key_capture(
+                    None, Gdk.KEY_period, 0, 0
+                ) is True
+                assert window._on_window_key_capture(
+                    None, Gdk.KEY_comma, 0, 0
+                ) is True
+                assert len(window.video_player.named("toggle_play_pause")) == 2
+                assert len(window.video_player.named("seek")) == 2
+                assert window.video_player.named("frame_step") == [False, True]
+        finally:
+            window.current_video_file = None
+            window._update_document_actions()
+
+    def test_capture_yields_to_all_text_editable_widgets(self, window, tmp_path):
+        _open(window, tmp_path, "edit_focus.ass", ASS_CONTENT)
+        _select(window, 0)
+        window.present()
+        window.current_video_file = "/movies/example.mkv"
+        window._update_document_actions()
+        window.subtitle_list.set_search_visible(True)
+        _pump()
+
+        editable_widgets = (
+            window.editor_panel.text_view,
+            window.editor_panel.actor_row,
+            window.editor_panel.start_hour,
+            window.editor_panel.layer_spin,
+            window.subtitle_list.search_entry,
+        )
+        try:
+            for widget in editable_widgets:
+                widget.grab_focus()
+                _pump()
+                focus = window.get_focus()
+                assert window_module._is_editable_focus(focus) is True, (
+                    f"{type(widget).__name__} focus {type(focus).__name__} should be editable"
+                )
+                window.video_player.calls.clear()
+                for kv in (
+                    Gdk.KEY_space,
+                    Gdk.KEY_Left,
+                    Gdk.KEY_Right,
+                    Gdk.KEY_period,
+                    Gdk.KEY_comma,
+                    Gdk.KEY_plus,
+                    Gdk.KEY_0,
+                ):
+                    assert window._on_window_key_capture(None, kv, 0, 0) is False
+                assert window._on_window_key_pressed(
+                    None, Gdk.KEY_Delete, 0, 0
+                ) is False
+                assert window.video_player.calls == []
+        finally:
+            window.subtitle_list.set_search_visible(False)
+            window.current_video_file = None
+            window._update_document_actions()
+
+    def test_capture_yields_without_video_and_on_non_editor_views(self, window, tmp_path):
+        _open(window, tmp_path, "novid.srt", SRT_CONTENT)
+        _select(window, 0)
+        window.present()
+        window.save_button.grab_focus()
+        _pump()
+
+        # Without a video loaded, CAPTURE yields so focused buttons can still use Space.
+        window.current_video_file = None
+        window._update_document_actions()
+        assert window._on_window_key_capture(None, Gdk.KEY_space, 0, 0) is False
+
+        # With a video loaded, Home/Batch/Compatibility views must not hijack Space.
+        window.current_video_file = "/movies/example.mkv"
+        window._update_document_actions()
+        try:
+            window._navigate_to_home()
+            assert window._on_window_key_capture(None, Gdk.KEY_space, 0, 0) is False
+            window._navigate_to_batch()
+            assert window._on_window_key_capture(None, Gdk.KEY_space, 0, 0) is False
+            window._navigate_to_editor()
+            window._on_compat_toggle(window.compat_btn)
+            assert window._on_window_key_capture(None, Gdk.KEY_space, 0, 0) is False
+            window._on_compat_toggle(window.compat_btn)
+        finally:
+            window.current_video_file = None
+            window._navigate_to_editor()
+            window._update_document_actions()
+
+    def test_capture_and_bubble_yield_to_open_popover_and_adw_dialog(
+        self, window, tmp_path
+    ):
+        _open(window, tmp_path, "modal.srt", SRT_CONTENT)
+        _select(window, 0)
+        window.present()
+        window.current_video_file = "/movies/example.mkv"
+        # Push one edit so undo is enabled before presenting the dialog.
+        window._on_text_changed(None, 0, "Edited line")
+        window._update_document_actions()
+        window._update_undo_redo_buttons()
+        assert window.lookup_action("undo").get_enabled() is True
+        assert window.lookup_action("remove-entry").get_enabled() is True
+
+        # 1. Open main menu popover -> capture & bubble yield.
+        window.menu_button.popup()
+        _pump()
+        try:
+            assert window._has_open_dialog_or_popover() is True
+            assert window._on_window_key_capture(None, Gdk.KEY_space, 0, 0) is False
+            assert window._on_window_key_pressed(None, Gdk.KEY_Delete, 0, 0) is False
+        finally:
+            window.menu_button.popdown()
+            _pump()
+
+        # 2. Open Adw.Dialog -> capture, bubble Delete, and win.* actions are blocked.
+        dlg = Adw.Dialog(title="Modal Check")
+        dlg_btn = Gtk.Button(label="Inside")
+        dlg.set_child(dlg_btn)
+        dlg.present(window)
+        for _ in range(15):
+            GLib.MainContext.default().iteration(False)
+        try:
+            assert window.get_visible_dialog() is dlg
+            assert window._on_window_key_capture(None, Gdk.KEY_space, 0, 0) is False
+            assert window._on_window_key_pressed(None, Gdk.KEY_Delete, 0, 0) is False
+            assert window.lookup_action("undo").get_enabled() is False
+            assert window.lookup_action("duplicate-entry").get_enabled() is False
+            assert window.lookup_action("save").get_enabled() is False
+            assert len(window.document.entries) == 3
+        finally:
+            dlg.force_close()
+            for _ in range(15):
+                GLib.MainContext.default().iteration(False)
+            window.current_video_file = None
+            window._update_document_actions()
+            window._update_undo_redo_buttons()
+
+        # Closing the dialog restores actions cleanly.
+        assert window.get_visible_dialog() is None
+        assert window.lookup_action("undo").get_enabled() is True
+        assert window.lookup_action("remove-entry").get_enabled() is True
+
+    def test_capture_yields_arrows_to_scale_but_keeps_space(self, window, tmp_path, monkeypatch):
+        _open(window, tmp_path, "scale.srt", SRT_CONTENT)
+        window.current_video_file = "/movies/example.mkv"
+        window._update_document_actions()
+        scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL)
+        monkeypatch.setattr(window, "get_focus", lambda: scale)
+        window.video_player.calls.clear()
+        try:
+            assert window._on_window_key_capture(None, Gdk.KEY_Left, 0, 0) is False
+            assert window._on_window_key_capture(None, Gdk.KEY_Right, 0, 0) is False
+            assert window._on_window_key_capture(None, Gdk.KEY_plus, 0, 0) is False
+            assert window._on_window_key_capture(None, Gdk.KEY_space, 0, 0) is True
+            assert window.video_player.named("toggle_play_pause") == [()]
+        finally:
+            window.current_video_file = None
+            window._update_document_actions()
+
+    def test_capture_dispatches_subtitle_scale_keys_from_editor(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open(window, tmp_path, "zoom.srt", SRT_CONTENT)
+        _select(window, 0)
+        window.present()
+        window.subtitle_list.list_view.grab_focus()
+        window.current_video_file = "/movies/example.mkv"
+        window._update_document_actions()
+        _pump()
+
+        handled_calls = []
+
+        def fake_scale(keyval, state):
+            if keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_minus, Gdk.KEY_0):
+                mods = int(state) & int(Gtk.accelerator_get_default_mod_mask())
+                if mods == 0 or (keyval == Gdk.KEY_plus and mods == int(Gdk.ModifierType.SHIFT_MASK)):
+                    handled_calls.append((keyval, state))
+                    return True
+            return False
+
+        monkeypatch.setattr(
+            window.video_player, "handle_subtitle_scale_key", fake_scale, raising=False
+        )
+        try:
+            assert window._on_window_key_capture(
+                None, Gdk.KEY_plus, 0, int(Gdk.ModifierType.SHIFT_MASK)
+            ) is True
+            assert window._on_window_key_capture(None, Gdk.KEY_minus, 0, 0) is True
+            assert window._on_window_key_capture(None, Gdk.KEY_0, 0, 0) is True
+            assert window._on_window_key_capture(
+                None, Gdk.KEY_0, 0, int(Gdk.ModifierType.CONTROL_MASK)
+            ) is False
+            assert len(handled_calls) == 3
+        finally:
+            window.current_video_file = None
+            window._update_document_actions()
+
+    def test_batch_view_window_delete_fallback_and_modifier_guard(
+        self, window, tmp_path, monkeypatch
+    ):
+        window.batch_file_list.clear()
+        f1 = tmp_path / "b1.srt"
+        f2 = tmp_path / "b2.srt"
+        f1.write_text(SRT_CONTENT, encoding="utf-8")
+        f2.write_text(SRT_CONTENT, encoding="utf-8")
+        window._add_batch_files([
+            Gio.File.new_for_path(str(f1)),
+            Gio.File.new_for_path(str(f2)),
+        ])
+        window._navigate_to_batch()
+        window.present()
+        # Focus outside BatchFileList.list_view (e.g. a non-editable header button).
+        window.batch_add_button.grab_focus()
+        _pump()
+
+        try:
+            # Alt+Delete must be ignored.
+            assert window._on_window_key_pressed(
+                None, Gdk.KEY_Delete, 0, int(Gdk.ModifierType.ALT_MASK)
+            ) is False
+            assert window.batch_file_list.file_count == 2
+
+            # Plain KP_Delete removes selected file.
+            assert window._on_window_key_pressed(None, Gdk.KEY_KP_Delete, 0, 0) is True
+            assert window.batch_file_list.file_count == 1
+
+            # Editable focus in BatchOperationsPanel must NOT remove batch files.
+            monkeypatch.setattr(window, "get_focus", lambda: Gtk.Entry())
+            assert window._on_window_key_pressed(None, Gdk.KEY_Delete, 0, 0) is False
+            assert window.batch_file_list.file_count == 1
+            monkeypatch.undo()
+
+            # Ctrl+Shift+Delete clears remaining batch files.
+            ctrl_shift = int(
+                Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+            )
+            assert window._on_window_key_pressed(
+                None, Gdk.KEY_Delete, 0, ctrl_shift
+            ) is True
+            assert window.batch_file_list.file_count == 0
+        finally:
+            window.batch_file_list.clear()
+            window._navigate_to_editor()
+
+    def test_batch_integration_hooks_called_when_present(self, window, tmp_path, monkeypatch):
+        res_calls = []
+        flush_calls = []
+        monkeypatch.setattr(
+            window.batch_operations,
+            "set_resolution_defaults",
+            lambda w, h: res_calls.append((w, h)),
+        )
+        monkeypatch.setattr(
+            window.batch_operations,
+            "flush_pending_edits",
+            lambda: flush_calls.append(True),
+        )
+        window.batch_file_list.clear()
+        f = tmp_path / "hook.ass"
+        f.write_text(ASS_CONTENT, encoding="utf-8")
+        window._add_batch_files([Gio.File.new_for_path(str(f))])
+        assert res_calls
+
+        # Live typing into offset_row enables Apply… immediately.
+        window.batch_operations.reset()
+        window._update_batch_action_buttons()
+        assert window.batch_apply_btn.get_sensitive() is False
+        window.batch_operations.offset_row.set_text("500")
+        assert window.batch_apply_btn.get_sensitive() is True
+
+        window._on_batch_apply()
+        assert flush_calls
+        if (dlg := window.get_visible_dialog()) is not None:
+            dlg.force_close()
+            for _ in range(15):
+                GLib.MainContext.default().iteration(False)
+        window.batch_operations.reset()
+        window.batch_file_list.clear()
+        window._navigate_to_editor()
+
+    def test_apply_preferences_forwards_spellcheck_settings(self, window, monkeypatch):
+        from gsub.preferences import AppPreferences
+
+        calls = []
+        orig = window.editor_panel.set_spellcheck_settings
+
+        def spy(*, enabled, language="auto", config_dir=None, checker=None):
+            calls.append((enabled, language, config_dir))
+            return orig(
+                enabled=enabled,
+                language=language,
+                config_dir=config_dir,
+                checker=checker,
+            )
+
+        monkeypatch.setattr(window.editor_panel, "set_spellcheck_settings", spy)
+        try:
+            window._apply_preferences(
+                AppPreferences(spellcheck_enabled=False, spellcheck_language="en_GB"),
+                sync_player_prefs=False,
+            )
+            assert calls[-1] == (False, "en_GB", window._get_config_dir())
+            assert window.editor_panel._spellcheck_enabled is False
+
+            window._apply_preferences(
+                AppPreferences(spellcheck_enabled=True, spellcheck_language="auto"),
+                sync_player_prefs=False,
+            )
+            assert calls[-1] == (True, "auto", window._get_config_dir())
+            assert window.editor_panel._spellcheck_enabled is True
+        finally:
+            monkeypatch.undo()
+            window._apply_preferences(AppPreferences(), sync_player_prefs=False)
+
+    def test_rtl_bidi_transform_menu_gating_and_undo_redo(self, window, tmp_path):
+        bidi_actions = (
+            "fix-rtl-punctuation",
+            "wrap-rtl",
+            "wrap-ltr",
+            "strip-bidi",
+        )
+
+        # 1. Verify Transform Text submenu exposes the titled "RTL / BiDi" section.
+        tools_menu = window.tools_button.get_menu_model()
+        assert tools_menu is not None
+
+        def find_submenu(menu, target_label):
+            for i in range(menu.get_n_items()):
+                label = menu.get_item_attribute_value(
+                    i, Gio.MENU_ATTRIBUTE_LABEL, None
+                )
+                sub = menu.get_item_link(i, Gio.MENU_LINK_SUBMENU)
+                if sub is not None:
+                    if label is not None and label.get_string() == target_label:
+                        return sub
+                    nested = find_submenu(sub, target_label)
+                    if nested is not None:
+                        return nested
+                sec = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+                if sec is not None:
+                    nested = find_submenu(sec, target_label)
+                    if nested is not None:
+                        return nested
+            return None
+
+        transform_menu = find_submenu(tools_menu, "Transform Text")
+        assert transform_menu is not None
+
+        bidi_section = None
+        for i in range(transform_menu.get_n_items()):
+            lbl = transform_menu.get_item_attribute_value(
+                i, Gio.MENU_ATTRIBUTE_LABEL, None
+            )
+            sec = transform_menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+            if sec is not None and lbl is not None and lbl.get_string() == "RTL / BiDi":
+                bidi_section = sec
+                break
+        assert bidi_section is not None
+
+        menu_items = []
+        for i in range(bidi_section.get_n_items()):
+            lbl = bidi_section.get_item_attribute_value(
+                i, Gio.MENU_ATTRIBUTE_LABEL, None
+            ).get_string()
+            act = bidi_section.get_item_attribute_value(
+                i, Gio.MENU_ATTRIBUTE_ACTION, None
+            ).get_string()
+            menu_items.append((lbl, act))
+        assert menu_items == [
+            ("Fix RTL Punctuation", "win.fix-rtl-punctuation"),
+            ("Wrap as RTL", "win.wrap-rtl"),
+            ("Wrap as LTR", "win.wrap-ltr"),
+            ("Strip BiDi Controls", "win.strip-bidi"),
+        ]
+
+        # 2. Sensitivity gating across empty doc, populated Editor, Home, Batch,
+        #    Compatibility, and open Adw.Dialog.
+        window._create_new_document(SubtitleFormat.SRT)
+        assert len(window.document.entries) == 0
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is False
+
+        rtl_srt = (
+            "1\n00:00:01,000 --> 00:00:03,000\n<i>.مرحبا</i>\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\nHello world\n"
+        )
+        _open(window, tmp_path, "bidi.srt", rtl_srt)
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is True
+
+        window._navigate_to_home()
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is False
+
+        window._navigate_to_batch()
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is False
+
+        window._navigate_to_editor()
+        window._on_compat_toggle(window.compat_btn)
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is False
+        window._on_compat_toggle(window.compat_btn)
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is True
+
+        dlg = Adw.Dialog(title="Blocking Dialog")
+        dlg.set_child(Gtk.Box())
+        window.present()
+        dlg.present(window)
+        for _ in range(15):
+            GLib.MainContext.default().iteration(False)
+        try:
+            assert window.get_visible_dialog() is dlg
+            for name in bidi_actions:
+                assert window.lookup_action(name).get_enabled() is False
+        finally:
+            dlg.force_close()
+            for _ in range(15):
+                GLib.MainContext.default().iteration(False)
+        assert window.get_visible_dialog() is None
+        for name in bidi_actions:
+            assert window.lookup_action(name).get_enabled() is True
+
+        # 3. Execute all 4 RTL/BiDi transforms via actions + verify Undo/Redo.
+        _select(window, 0)
+        window.activate_action("win.fix-rtl-punctuation", None)
+        fixed = window.document.entries[0].text
+        assert fixed == "<i>مرحبا.\u200f</i>"
+        assert window.document.entries[1].text == "Hello world"
+
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == "<i>.مرحبا</i>"
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == fixed
+
+        window.activate_action("win.wrap-rtl", None)
+        wrapped_rtl = window.document.entries[0].text
+        assert wrapped_rtl == "<i>\u202bمرحبا.\u200f\u202c</i>"
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == fixed
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == wrapped_rtl
+
+        window.activate_action("win.wrap-ltr", None)
+        wrapped_ltr = window.document.entries[0].text
+        assert wrapped_ltr == "<i>\u202aمرحبا.\u200f\u202c</i>"
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == wrapped_rtl
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == wrapped_ltr
+
+        window.activate_action("win.strip-bidi", None)
+        stripped = window.document.entries[0].text
+        assert stripped == "<i>مرحبا.</i>"
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == wrapped_ltr
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == stripped
+
+    def test_rtl_inline_encoding_compat_fix_and_fix_all_are_undoable(self, window, tmp_path):
+        rtl_ass = """[Script Info]
+Title: RTL Compat Test
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: HebrewStyle,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,177
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,مرحبا بالعالم
+Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,مرحبا {\\c&H0000FF&}بالعالم
+Dialogue: 0,0:00:04.00,0:00:06.00,HebrewStyle,,0,0,0,,שלום {\\b1}עולם{\\b0}
+Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,{\\blur(25)}English blur
+"""
+        _open(window, tmp_path, "rtl_inline.ass", rtl_ass)
+        rtl_issues = [
+            i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
+        ]
+        assert [(i.fix["style"], i.entry_index) for i in rtl_issues] == [
+            ("Default", 2),
+            ("HebrewStyle", 3),
+        ]
+
+        # 1-click Fix on a single style updates only that style and is undoable.
+        window._apply_compat_fix(rtl_issues[0])
+        assert window.document.get_style_by_name("Default").encoding == -1
+        assert window.document.get_style_by_name("HebrewStyle").encoding == 177
+        remaining = [
+            i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
+        ]
+        assert [i.fix["style"] for i in remaining] == ["HebrewStyle"]
+
+        # Undo restores Default.encoding = 1 and re-surfaces both RTL issues.
+        window._on_undo(None, None)
+        assert window.document.get_style_by_name("Default").encoding == 1
+        assert len([
+            i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
+        ]) == 2
+
+        # Fix All updates both affected styles + blur in one undo step.
+        window._apply_all_compat_fixes()
+        assert window.document.get_style_by_name("Default").encoding == -1
+        assert window.document.get_style_by_name("HebrewStyle").encoding == -1
+        assert "\\blur(10)" in window.document.entries[3].text
+        assert not any(i.fix for i in window.compat_issues)
+
+        # Single Undo restores both styles and the blur text.
+        window._on_undo(None, None)
+        assert window.document.get_style_by_name("Default").encoding == 1
+        assert window.document.get_style_by_name("HebrewStyle").encoding == 177
+        assert "\\blur(25)" in window.document.entries[3].text
+        assert len([
+            i for i in window.compat_issues if i.code == "text.rtl_inline_encoding"
+        ]) == 2
+
+    def test_new_ass_and_ssa_documents_initialize_default_style_with_rtl_encoding(self, window):
+        for fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA):
+            window._create_new_document(fmt)
+            _pump()
+            assert len(window.document.styles) == 1
+            style = window.document.get_style_by_name("Default")
+            assert style is not None
+            assert style.fontname == window._preferences.default_font
+            assert style.fontsize == window._preferences.default_fontsize
+            assert style.encoding == -1
+
+    def test_adding_inline_tag_on_rtl_word_auto_enables_encoding_minus_one_undoably(
+        self, window, tmp_path
+    ):
+        rtl_ass = """[Script Info]
+Title: RTL Auto Fix Test
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: AltArabic,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,178
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,سطر جديد
+Dialogue: 0,0:00:06.00,0:00:10.00,Default,,0,0,0,,Hello world
+"""
+        _open(window, tmp_path, "rtl_auto.ass", rtl_ass)
+        assert window.document.get_style_by_name("Default").encoding == 1
+        assert window.document.get_style_by_name("AltArabic").encoding == 178
+
+        # Editing an LTR cue with mid-line tags must NOT change Default.encoding.
+        window._on_text_changed(None, 1, r"Hello {\fscx200}world{\fscx100}")
+        assert window.document.get_style_by_name("Default").encoding == 1
+
+        # Adding a mid-line tag to the second Arabic word automatically sets Default.encoding = -1.
+        window.toasts.clear()
+        window._on_text_changed(None, 0, r"سطر {\fscx200}جديد{\fscx100}")
+        assert window.document.entries[0].text == r"سطر {\fscx200}جديد{\fscx100}"
+        assert window.document.get_style_by_name("Default").encoding == -1
+        assert window.document.get_style_by_name("AltArabic").encoding == 178
+        assert any("Encoding = -1" in t for t in window.toasts)
+        assert not any(
+            i.code == "text.rtl_inline_encoding" for i in window.compat_issues
+        )
+
+        # Further tag value edits don't emit duplicate toasts because encoding is already -1.
+        window.toasts.clear()
+        window._on_text_changed(None, 0, r"سطر {\fscx250}جديد{\fscx100}")
+        assert not any("Encoding = -1" in t for t in window.toasts)
+
+        # Undo undoes the second edit, then undoes both the first tag edit and encoding=-1 together.
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == r"سطر {\fscx200}جديد{\fscx100}"
+        assert window.document.get_style_by_name("Default").encoding == -1
+
+        window._on_undo(None, None)
+        assert window.document.entries[0].text == "سطر جديد"
+        assert window.document.get_style_by_name("Default").encoding == 1
+
+        # Redo restores both the tag and encoding=-1.
+        window._on_redo(None, None)
+        assert window.document.entries[0].text == r"سطر {\fscx200}جديد{\fscx100}"
+        assert window.document.get_style_by_name("Default").encoding == -1
+
+        # Switching that tagged RTL cue to AltArabic (encoding=178) also enables encoding=-1 undoably.
+        window._on_style_changed(None, 0, "AltArabic")
+        assert window.document.entries[0].style == "AltArabic"
+        assert window.document.get_style_by_name("AltArabic").encoding == -1
+
+        window._on_undo(None, None)
+        assert window.document.entries[0].style == "Default"
+        assert window.document.get_style_by_name("AltArabic").encoding == 178
+
+        # Multi-style change onto AltArabic also enables encoding=-1 undoably.
+        window._on_multi_style_changed(None, [0, 1], "AltArabic")
+        assert window.document.get_style_by_name("AltArabic").encoding == -1
+        window._on_undo(None, None)
+        assert window.document.get_style_by_name("AltArabic").encoding == 178

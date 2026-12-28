@@ -1,28 +1,56 @@
 using Gtk 4.0;
-using Adw 1;
 
-template $GsubBatchFileRow : Adw.ActionRow {
-  use-markup: false;
+template $GsubBatchFileRow : Gtk.Box {
+  orientation: horizontal;
+  spacing: 12;
+  styles ["batch-file-row"]
 
-  [prefix]
   CheckButton check {
     valign: center;
   }
 
-  [suffix]
-  Label format_label {
-    styles ["badge"]
+  Box {
+    orientation: vertical;
+    valign: center;
+    hexpand: true;
+    spacing: 2;
+
+    Label title_label {
+      xalign: 0;
+      ellipsize: end;
+      single-line-mode: true;
+      use-markup: false;
+    }
+
+    Label subtitle_label {
+      xalign: 0;
+      ellipsize: middle;
+      single-line-mode: true;
+      use-markup: false;
+      styles ["dim-label", "caption"]
+    }
   }
 
-  [suffix]
-  Label count_label {
-    styles ["dim-label"]
-  }
+  Box {
+    orientation: horizontal;
+    valign: center;
+    spacing: 8;
 
-  [suffix]
-  Image modified_icon {
-    icon-name: "document-saved-symbolic";
-    tooltip-text: _("Modified");
-    visible: false;
+    Label format_label {
+      valign: center;
+      styles ["badge"]
+    }
+
+    Label count_label {
+      valign: center;
+      styles ["dim-label"]
+    }
+
+    Image modified_icon {
+      valign: center;
+      icon-name: "document-edit-symbolic";
+      tooltip-text: _("Modified");
+      visible: false;
+    }
   }
 }
