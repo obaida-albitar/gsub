@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import threading
+import weakref
 from typing import Callable, Iterable, Optional
 
 import gi
@@ -202,6 +203,7 @@ class TranslationPanel(Gtk.Box):
 
     __gsignals__ = {"closed": (GObject.SignalFlags.RUN_FIRST, None, ())}
     RENDER_LIMIT = 200
+    SETTINGS_DEBOUNCE_MS = 350
 
     def __init__(
         self,
@@ -283,6 +285,9 @@ class TranslationPanel(Gtk.Box):
         self._updating_settings: bool = False
         self._syncing_reference_toggle: bool = False
         self._applying: bool = False
+        self._destroyed: bool = False
+        self._settings_debounce_id: int = 0
+        self._parent_signal_ids: list[int] = []
         self._running: bool = False
         self._cancelling: bool = False
         self._cancel_event: Optional[threading.Event] = None
@@ -290,6 +295,20 @@ class TranslationPanel(Gtk.Box):
         self._active_run_id: int = 0
 
         self.add_css_class("background")
+        self.connect("destroy", TranslationPanel._on_destroy)
+        self.connect("unrealize", TranslationPanel._on_destroy)
+        if isinstance(parent_window, Gtk.Window):
+            panel_ref = weakref.ref(self)
+
+            def _on_parent_teardown(*_args) -> None:
+                panel = panel_ref()
+                if panel is not None:
+                    panel._on_destroy()
+
+            for sig_name in ("destroy", "unrealize"):
+                self._parent_signal_ids.append(
+                    parent_window.connect(sig_name, _on_parent_teardown)
+                )
         self._build_ui()
         self._apply_settings_to_widgets()
         self.refresh()
@@ -436,7 +455,10 @@ class TranslationPanel(Gtk.Box):
         # Languages row: Source, Swap, Target
         lang_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.source_lang_dropdown = _make_ellipsized_dropdown(
-            [name for _code, name in SOURCE_LANGUAGES],
+            [
+                _("Auto-detect") if code == "auto" else name
+                for code, name in SOURCE_LANGUAGES
+            ],
             tooltip=_("Source language"),
             enable_search=True,
         )
@@ -499,7 +521,7 @@ class TranslationPanel(Gtk.Box):
             right_margin=8,
         )
         self.instructions_textview.get_buffer().connect(
-            "changed", self._on_settings_widget_changed
+            "changed", self._on_text_settings_changed
         )
         instructions_scroll = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
@@ -529,7 +551,7 @@ class TranslationPanel(Gtk.Box):
             right_margin=8,
         )
         self.glossary_textview.get_buffer().connect(
-            "changed", self._on_settings_widget_changed
+            "changed", self._on_text_settings_changed
         )
         glossary_scroll = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
@@ -721,7 +743,28 @@ class TranslationPanel(Gtk.Box):
         if current != text:
             buf.set_text(text)
 
+    @staticmethod
+    def _ensure_language_in_dropdown(
+        code: str,
+        codes: list[str],
+        dropdown: Gtk.DropDown,
+        *,
+        fallback: str,
+    ) -> int:
+        """Select or dynamically append ``code`` (matching case-insensitively)."""
+        cleaned = (code or fallback).strip() or fallback
+        lowered = cleaned.lower()
+        for idx, existing in enumerate(codes):
+            if existing.lower() == lowered:
+                return idx
+        codes.append(cleaned)
+        model = dropdown.get_model()
+        if isinstance(model, Gtk.StringList):
+            model.append(get_language_name(cleaned))
+        return len(codes) - 1
+
     def _apply_settings_to_widgets(self) -> None:
+        self._cancel_settings_debounce()
         self._updating_settings = True
         try:
             if self.settings.provider in self._provider_ids:
@@ -729,19 +772,21 @@ class TranslationPanel(Gtk.Box):
                     self._provider_ids.index(self.settings.provider)
                 )
 
-            if self.settings.source_language in self._source_codes:
-                self.source_lang_dropdown.set_selected(
-                    self._source_codes.index(self.settings.source_language)
-                )
-            else:
-                self.source_lang_dropdown.set_selected(0)
+            src_idx = self._ensure_language_in_dropdown(
+                self.settings.source_language,
+                self._source_codes,
+                self.source_lang_dropdown,
+                fallback="auto",
+            )
+            self.source_lang_dropdown.set_selected(src_idx)
 
-            if self.settings.target_language in self._target_codes:
-                self.target_lang_dropdown.set_selected(
-                    self._target_codes.index(self.settings.target_language)
-                )
-            else:
-                self.target_lang_dropdown.set_selected(0)
+            tgt_idx = self._ensure_language_in_dropdown(
+                self.settings.target_language,
+                self._target_codes,
+                self.target_lang_dropdown,
+                fallback="en",
+            )
+            self.target_lang_dropdown.set_selected(tgt_idx)
 
             if self.settings.deepl_formality in self._formality_ids:
                 self.formality_dropdown.set_selected(
@@ -760,13 +805,14 @@ class TranslationPanel(Gtk.Box):
         finally:
             self._updating_settings = False
 
-    def _update_provider_specific_ui(self) -> None:
+    def _update_provider_specific_ui(self, *, refresh_api_key: bool = True) -> None:
         is_deepl = self.settings.provider == "deepl"
         self.formality_row.set_visible(is_deepl)
         self.swap_languages_button.set_sensitive(
-            not self._running and self.settings.source_language != "auto"
+            not self._running and self.settings.source_language.lower() != "auto"
         )
-        self._update_api_key_notice()
+        if refresh_api_key:
+            self._update_api_key_notice()
 
     def _update_api_key_notice(self) -> None:
         provider = get_provider(self.settings.provider)
@@ -792,11 +838,15 @@ class TranslationPanel(Gtk.Box):
 
         src_idx = self.source_lang_dropdown.get_selected()
         if 0 <= src_idx < len(self._source_codes):
-            data["source_language"] = self._source_codes[src_idx]
+            selected_src = self._source_codes[src_idx]
+            if selected_src.lower() != self.settings.source_language.lower():
+                data["source_language"] = selected_src
 
         tgt_idx = self.target_lang_dropdown.get_selected()
         if 0 <= tgt_idx < len(self._target_codes):
-            data["target_language"] = self._target_codes[tgt_idx]
+            selected_tgt = self._target_codes[tgt_idx]
+            if selected_tgt.lower() != self.settings.target_language.lower():
+                data["target_language"] = selected_tgt
 
         form_idx = self.formality_dropdown.get_selected()
         if 0 <= form_idx < len(self._formality_ids):
@@ -808,33 +858,89 @@ class TranslationPanel(Gtk.Box):
         data["apply_rtl_polish"] = self.rtl_polish_check.get_active()
         return TranslationSettings.from_dict(data)
 
-    def _commit_settings(self, updated: TranslationSettings) -> None:
+    def _cancel_settings_debounce(self) -> None:
+        if self._settings_debounce_id:
+            GLib.source_remove(self._settings_debounce_id)
+            self._settings_debounce_id = 0
+
+    def _on_text_settings_changed(self, *_args) -> None:
+        if self._updating_settings or self._destroyed:
+            return
+        self._cancel_settings_debounce()
+        self._settings_debounce_id = GLib.timeout_add(
+            self.SETTINGS_DEBOUNCE_MS,
+            self._on_settings_debounce_timeout,
+        )
+
+    def _on_settings_debounce_timeout(self) -> bool:
+        self._settings_debounce_id = 0
+        if self._destroyed:
+            return GLib.SOURCE_REMOVE
+        self._commit_settings(
+            self._collect_settings_from_widgets(),
+            refresh_provider_ui=False,
+        )
+        return GLib.SOURCE_REMOVE
+
+    def flush_pending_settings(self) -> None:
+        """Synchronously commit any debounced instructions or glossary edits."""
+        if not self._settings_debounce_id:
+            return
+        self._cancel_settings_debounce()
+        if self._destroyed:
+            return
+        self._commit_settings(
+            self._collect_settings_from_widgets(),
+            refresh_provider_ui=False,
+        )
+
+    def _commit_settings(
+        self,
+        updated: TranslationSettings,
+        *,
+        refresh_provider_ui: bool = True,
+        refresh_api_key: bool = True,
+    ) -> None:
+        self._cancel_settings_debounce()
         self.settings = updated
-        self._update_provider_specific_ui()
+        if refresh_provider_ui:
+            self._update_provider_specific_ui(refresh_api_key=refresh_api_key)
         if callable(self.on_settings_changed):
             self.on_settings_changed(updated)
 
     def _on_provider_changed(self, *_args) -> None:
         if self._updating_settings:
             return
-        self._commit_settings(self._collect_settings_from_widgets())
+        self._commit_settings(
+            self._collect_settings_from_widgets(),
+            refresh_provider_ui=True,
+            refresh_api_key=True,
+        )
 
     def _on_language_changed(self, *_args) -> None:
         if self._updating_settings:
             return
-        self._commit_settings(self._collect_settings_from_widgets())
+        self._commit_settings(
+            self._collect_settings_from_widgets(),
+            refresh_provider_ui=True,
+            refresh_api_key=False,
+        )
 
     def _on_settings_widget_changed(self, *_args) -> None:
         if self._updating_settings:
             return
-        self._commit_settings(self._collect_settings_from_widgets())
+        self._commit_settings(
+            self._collect_settings_from_widgets(),
+            refresh_provider_ui=False,
+        )
 
     def _on_swap_languages(self, _button=None) -> None:
-        if self._running or self.settings.source_language == "auto":
+        if self._running or self.settings.source_language.lower() == "auto":
             return
+        self.flush_pending_settings()
         old_src = self.settings.source_language
         old_tgt = self.settings.target_language
-        if old_src not in self._target_codes or old_tgt not in self._source_codes:
+        if not old_src or not old_tgt or old_tgt.lower() == "auto":
             return
         data = self.settings.to_dict()
         data["source_language"] = old_tgt
@@ -850,6 +956,7 @@ class TranslationPanel(Gtk.Box):
             self.on_before_action()
 
     def _on_open_preferences_clicked(self, _button=None) -> None:
+        self.flush_pending_settings()
         if callable(self.on_open_preferences):
             self.on_open_preferences()
 
@@ -927,7 +1034,60 @@ class TranslationPanel(Gtk.Box):
             if isinstance(settings, TranslationSettings)
             else TranslationSettings.from_dict(settings)
         )
+        if self._destroyed:
+            self._cancel_settings_debounce()
+            return
         self._apply_settings_to_widgets()
+
+    def _on_destroy(self, *_args) -> None:
+        if self._destroyed:
+            return
+        self._destroyed = True
+        parent = self.parent_window
+        if parent is not None and self._parent_signal_ids:
+            for handler_id in self._parent_signal_ids:
+                if GObject.signal_handler_is_connected(parent, handler_id):
+                    parent.disconnect(handler_id)
+            self._parent_signal_ids.clear()
+        self.cancel_and_invalidate()
+
+    def cancel_and_invalidate(self) -> None:
+        """Cancel active work, invalidate late worker callbacks, and detach state."""
+        if not self._destroyed:
+            self.flush_pending_settings()
+        else:
+            self._cancel_settings_debounce()
+
+        was_running = self._running
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self._active_run_id += 1
+        self._running = False
+        self._cancelling = False
+        self._cancel_event = None
+        self._worker_thread = None
+
+        self.document = None
+        self.session = TranslationSession()
+        self._selected_indices = []
+        self._selected_indices_set = set()
+        self._last_checked_index = None
+        self._shift_click_index = None
+        self._current_index = None
+
+        if self._destroyed:
+            return
+
+        self._rendered_limit = self.RENDER_LIMIT
+        self.progress_box.set_visible(False)
+        self.progress_bar.set_fraction(0.0)
+        self.progress_label.set_text("")
+
+        if was_running and callable(self.on_busy_changed):
+            self.on_busy_changed(False)
+
+        self._sync_running_ui()
+        self.refresh()
 
     def set_document(
         self,
@@ -935,15 +1095,19 @@ class TranslationPanel(Gtk.Box):
         session: Optional[TranslationSession],
     ) -> None:
         """Switch the active document and translation session cleanly."""
+        if not self._destroyed:
+            self.flush_pending_settings()
+        else:
+            self._cancel_settings_debounce()
+
         was_running = self._running
-        if was_running:
-            if self._cancel_event is not None:
-                self._cancel_event.set()
-            self._active_run_id += 1
-            self._running = False
-            self._cancelling = False
-            self._cancel_event = None
-            self._worker_thread = None
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self._active_run_id += 1
+        self._running = False
+        self._cancelling = False
+        self._cancel_event = None
+        self._worker_thread = None
 
         self.document = document
         self.session = session if session is not None else TranslationSession()
@@ -952,6 +1116,10 @@ class TranslationPanel(Gtk.Box):
         self._last_checked_index = None
         self._shift_click_index = None
         self._current_index = None
+
+        if self._destroyed:
+            return
+
         self._rendered_limit = self.RENDER_LIMIT
         self.progress_box.set_visible(False)
         self.progress_bar.set_fraction(0.0)
@@ -989,7 +1157,9 @@ class TranslationPanel(Gtk.Box):
 
         if cleaned:
             self._current_index = cleaned[0]
-            self._sync_current_highlight()
+        else:
+            self._current_index = None
+        self._sync_current_highlight()
 
         self._sync_row_checkboxes()
         if auto_select_scope and len(cleaned) > 1 and not self._running:
@@ -1004,6 +1174,7 @@ class TranslationPanel(Gtk.Box):
 
     def close(self) -> None:
         """Cancel any active translation, hide the panel, and emit ``closed``."""
+        self.flush_pending_settings()
         if self._running:
             self.cancel_translation()
         self.set_visible(False)
@@ -1040,9 +1211,10 @@ class TranslationPanel(Gtk.Box):
         indices: Optional[list[int]],
         single_cue_index: Optional[int],
     ) -> bool:
-        if self._running or self.document is None or not self.document.entries:
+        if self._destroyed or self._running or self.document is None or not self.document.entries:
             return False
 
+        self.flush_pending_settings()
         self._before_action()
 
         if indices is None:
@@ -1265,7 +1437,12 @@ class TranslationPanel(Gtk.Box):
         run_id: int,
         progress: TranslationProgress,
     ) -> bool:
-        if run_id != self._active_run_id or not self._running:
+        if (
+            self._destroyed
+            or self.document is None
+            or run_id != self._active_run_id
+            or not self._running
+        ):
             return GLib.SOURCE_REMOVE
 
         done = progress.completed + progress.failed
@@ -1295,7 +1472,7 @@ class TranslationPanel(Gtk.Box):
         result: TranslationRunResult,
         fatal_error: Optional[str],
     ) -> bool:
-        if run_id != self._active_run_id:
+        if self._destroyed or run_id != self._active_run_id:
             return GLib.SOURCE_REMOVE
 
         self._running = False
@@ -1303,7 +1480,11 @@ class TranslationPanel(Gtk.Box):
         self._cancel_event = None
         self._worker_thread = None
 
-        if run_document is not self.document or run_session is not self.session:
+        if (
+            self.document is None
+            or run_document is not self.document
+            or run_session is not self.session
+        ):
             self._sync_running_ui()
             if callable(self.on_busy_changed):
                 self.on_busy_changed(False)
@@ -1312,10 +1493,17 @@ class TranslationPanel(Gtk.Box):
         # Flush any pending debounced editor edits BEFORE marking statuses so a
         # late mid-run edit flush never overwrites CueStatus.TRANSLATED with EDITED.
         self._before_action()
-        if run_document is not self.document or run_session is not self.session:
-            self._sync_running_ui()
-            if callable(self.on_busy_changed):
-                self.on_busy_changed(False)
+        if (
+            self._destroyed
+            or run_id != self._active_run_id
+            or self.document is None
+            or run_document is not self.document
+            or run_session is not self.session
+        ):
+            if not self._destroyed:
+                self._sync_running_ui()
+                if callable(self.on_busy_changed):
+                    self.on_busy_changed(False)
             return GLib.SOURCE_REMOVE
 
         # 1. Remap results onto live entry indices by object identity (skipping
@@ -1476,7 +1664,7 @@ class TranslationPanel(Gtk.Box):
             widget.set_sensitive(not running)
 
         self.swap_languages_button.set_sensitive(
-            not running and self.settings.source_language != "auto"
+            not running and self.settings.source_language.lower() != "auto"
         )
         self._sync_action_sensitivity()
         self._sync_selection_bar()
@@ -1657,13 +1845,14 @@ class TranslationPanel(Gtk.Box):
         x: float,
         y: float,
         cue_index: int,
-        check_button: Gtk.CheckButton,
     ) -> None:
         if self._running:
             self._shift_click_index = None
             return
+        check_button = gesture.get_widget()
         if (
-            check_button.get_width() > 0
+            check_button is not None
+            and check_button.get_width() > 0
             and check_button.get_height() > 0
             and not check_button.contains(x, y)
         ):
@@ -1733,7 +1922,7 @@ class TranslationPanel(Gtk.Box):
 
     def refresh(self) -> None:
         """Rebuild summary counts, API key notice, action states, and cue review list."""
-        if self._applying:
+        if self._applying or self._destroyed:
             return
         self._prune_selected_indices()
         self._update_api_key_notice()
@@ -1804,12 +1993,7 @@ class TranslationPanel(Gtk.Box):
         click_gesture.set_button(1)
         click_gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         click_gesture.connect("pressed", self._on_row_check_pressed, index)
-        click_gesture.connect(
-            "released",
-            self._on_row_check_released,
-            index,
-            check_button,
-        )
+        click_gesture.connect("released", self._on_row_check_released, index)
         check_button.add_controller(click_gesture)
         check_button.connect("toggled", self._on_row_check_toggled, index)
         row_box.append(check_button)
@@ -1955,11 +2139,17 @@ class TranslationPanel(Gtk.Box):
             self.cue_list_box.remove(self._show_more_row)
             self._show_more_row = None
 
-    def _on_show_more_activated(self, _row) -> None:
-        old_count = len(self._rows)
-        self._rendered_limit += self.RENDER_LIMIT
+    def _ensure_rendered_through(self, filtered_pos: int) -> None:
+        """Append cue rows until ``filtered_pos`` is rendered in ``cue_list_box``."""
+        needed = filtered_pos + 1
+        if needed <= len(self._rows):
+            return
         total = len(self._filtered_indices)
+        if needed > self._rendered_limit:
+            chunks = (needed + self.RENDER_LIMIT - 1) // self.RENDER_LIMIT
+            self._rendered_limit = chunks * self.RENDER_LIMIT
         visible_count = min(total, self._rendered_limit)
+        old_count = len(self._rows)
         remaining = total - visible_count
 
         if self._show_more_row is not None:
@@ -1973,6 +2163,9 @@ class TranslationPanel(Gtk.Box):
             self._rows_by_index[idx] = row
 
         self._sync_show_more_row(remaining)
+
+    def _on_show_more_activated(self, _row) -> None:
+        self._ensure_rendered_through(len(self._rows) + self.RENDER_LIMIT - 1)
         self._sync_current_highlight()
 
     def _render_cue_list(self) -> None:
@@ -2044,6 +2237,7 @@ class TranslationPanel(Gtk.Box):
             new_pos = 0 if offset >= 0 else len(self._filtered_indices) - 1
 
         target_index = self._filtered_indices[new_pos]
+        self._ensure_rendered_through(new_pos)
         self._current_index = target_index
         self._sync_current_highlight()
         if callable(self.on_select):

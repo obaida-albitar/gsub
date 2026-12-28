@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -433,10 +435,12 @@ class TestTranslationPanelControls:
         )
 
         panel.instructions_textview.get_buffer().set_text("Formal documentary tone")
+        panel.flush_pending_settings()
         assert panel.settings.custom_instructions == "Formal documentary tone"
         assert recorder["settings"][-1].custom_instructions == "Formal documentary tone"
 
         panel.glossary_textview.get_buffer().set_text("Gsub = جيسب")
+        panel.flush_pending_settings()
         assert panel.settings.glossary == "Gsub = جيسب"
         assert recorder["settings"][-1].glossary == "Gsub = جيسب"
 
@@ -1100,12 +1104,11 @@ class TestTranslationPanelMultiSelection:
     def _simulate_shift_toggle(panel: TranslationPanel, row) -> None:
         """Drive the row checkbox's Capture GestureClick handlers with SHIFT_MASK."""
         fake_gesture = SimpleNamespace(
-            get_current_event_state=lambda: Gdk.ModifierType.SHIFT_MASK
+            get_current_event_state=lambda: Gdk.ModifierType.SHIFT_MASK,
+            get_widget=lambda: row.check_button,
         )
         panel._on_row_check_pressed(fake_gesture, 1, 5.0, 5.0, row.cue_index)
-        panel._on_row_check_released(
-            fake_gesture, 1, 5.0, 5.0, row.cue_index, row.check_button
-        )
+        panel._on_row_check_released(fake_gesture, 1, 5.0, 5.0, row.cue_index)
         row.check_button.set_active(not row.check_button.get_active())
 
     def test_checkbox_toggling_auto_scope_translate_button_and_targeted_run(
@@ -1523,5 +1526,482 @@ class TestTranslationPanelMultiSelection:
             ]
             assert len(finished_results) == 1
             assert finished_results[0].translations == {0: "[ES] Hello"}
+        finally:
+            win.destroy()
+
+
+@pytest.mark.integration
+@_NEEDS_DISPLAY
+class TestTranslationPanelPart3Regressions:
+    def test_cancel_and_invalidate_guards_late_worker_callbacks_and_detaches(
+        self, panel_factory
+    ):
+        doc = _doc(_cue("Hello"), _cue("World"))
+        session = TranslationSession()
+        started = threading.Event()
+        release = threading.Event()
+        cancel_seen = threading.Event()
+        run_finished_calls = []
+
+        class SlowProgressService:
+            def translate_document(
+                self,
+                document,
+                settings,
+                *,
+                cancel_event=None,
+                on_progress=None,
+                **_kwargs,
+            ):
+                started.set()
+                release.wait(timeout=3.0)
+                if cancel_event is not None and cancel_event.is_set():
+                    cancel_seen.set()
+                if on_progress is not None:
+                    on_progress(
+                        TranslationProgress(
+                            completed=1,
+                            total=2,
+                            failed=0,
+                            skipped=0,
+                            current_batch=1,
+                            total_batches=1,
+                            message="Late progress",
+                        )
+                    )
+                return TranslationRunResult(translations={0: "Late translation"})
+
+        panel, recorder = panel_factory(
+            document=doc,
+            session=session,
+            service=SlowProgressService(),
+            on_run_finished=run_finished_calls.append,
+        )
+
+        # Also queue a debounced text edit before invalidating.
+        panel.instructions_textview.get_buffer().set_text("Keep concise")
+        assert panel._settings_debounce_id != 0
+
+        assert panel.start_translation() is True
+        assert started.wait(timeout=3.0)
+        prev_run_id = panel._active_run_id
+
+        # Queue another debounced text edit mid-run (or via buffer API) to verify timer cleared.
+        panel.instructions_textview.get_buffer().set_text("Updated before close")
+        assert panel._settings_debounce_id != 0
+
+        panel.cancel_and_invalidate()
+        assert panel.is_running is False
+        assert panel.document is None
+        assert panel._active_run_id > prev_run_id
+        assert panel._settings_debounce_id == 0
+        assert panel.settings.custom_instructions == "Updated before close"
+        assert recorder["busy"] == [True, False]
+
+        # Release worker so late GLib.idle_add progress and finish callbacks fire.
+        release.set()
+        assert cancel_seen.wait(timeout=3.0)
+        time.sleep(0.05)
+        _wait_until(lambda: True)
+
+        assert doc.entries[0].text == "Hello"
+        assert recorder["applied"] == []
+        assert run_finished_calls == []
+        assert session.get_status(doc.entries[0]) == CueStatus.UNTRANSLATED
+
+    def test_window_destroy_and_close_guard_late_worker_callbacks(
+        self, clean_secret_store
+    ):
+        for teardown_mode in ("close", "destroy", "widget_destroy"):
+            doc = _doc(_cue("Line A"), _cue("Line B"))
+            session = TranslationSession()
+            started = threading.Event()
+            release = threading.Event()
+            cancel_seen = threading.Event()
+            applied = []
+            finished = []
+
+            class SlowService:
+                def translate_document(
+                    self,
+                    document,
+                    settings,
+                    *,
+                    cancel_event=None,
+                    on_progress=None,
+                    **_kwargs,
+                ):
+                    started.set()
+                    release.wait(timeout=3.0)
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancel_seen.set()
+                    if on_progress is not None:
+                        on_progress(
+                            TranslationProgress(
+                                completed=1,
+                                total=2,
+                                failed=0,
+                                skipped=0,
+                                current_batch=1,
+                                total_batches=1,
+                                message="After destroy",
+                            )
+                        )
+                    return TranslationRunResult(translations={0: "Mutated!"})
+
+            win = Gtk.Window()
+            panel = TranslationPanel(
+                win,
+                doc,
+                session,
+                TranslationSettings(),
+                secret_store=clean_secret_store,
+                service=SlowService(),
+                on_apply_translations=lambda t, r, d: applied.append((t, r, d)),
+                on_run_finished=finished.append,
+            )
+            win.set_child(panel)
+            if teardown_mode in ("close", "destroy"):
+                win.present()
+                _wait_until(lambda: win.get_realized())
+
+            assert panel.start_translation() is True
+            assert started.wait(timeout=3.0)
+            panel.glossary_textview.get_buffer().set_text("A = B")
+            assert panel._settings_debounce_id != 0
+
+            if teardown_mode == "close":
+                win.close()
+                _wait_until(lambda: panel._destroyed)
+            elif teardown_mode == "destroy":
+                win.destroy()
+                _wait_until(lambda: panel._destroyed)
+            else:
+                panel.emit("destroy")
+                win.destroy()
+
+            assert panel._destroyed is True
+            assert panel.document is None
+            assert panel._settings_debounce_id == 0
+
+            release.set()
+            assert cancel_seen.wait(timeout=3.0)
+            time.sleep(0.05)
+            _wait_until(lambda: True)
+
+            assert doc.entries[0].text == "Line A"
+            assert applied == []
+            assert finished == []
+
+    def test_hiding_or_switching_stack_page_does_not_invalidate_running_job(
+        self, clean_secret_store
+    ):
+        doc = _doc(_cue("Stay alive"))
+        session = TranslationSession()
+        started = threading.Event()
+        release = threading.Event()
+        applied = []
+
+        class SlowService:
+            def translate_document(self, document, settings, **_kwargs):
+                started.set()
+                release.wait(timeout=3.0)
+                return TranslationRunResult(translations={0: "Still translated"})
+
+        win = Gtk.Window()
+        try:
+            stack = Gtk.Stack()
+            other = Gtk.Box()
+            panel = TranslationPanel(
+                win,
+                doc,
+                session,
+                TranslationSettings(),
+                secret_store=clean_secret_store,
+                service=SlowService(),
+                on_apply_translations=lambda t, r, d: applied.append(t),
+            )
+            stack.add_named(panel, "translation")
+            stack.add_named(other, "subtitles")
+            stack.set_visible_child_name("translation")
+            win.set_child(stack)
+            win.present()
+            _wait_until(lambda: win.get_realized())
+
+            assert panel.start_translation() is True
+            assert started.wait(timeout=3.0)
+
+            # Switching stack pages / hiding panel while window stays open must NOT cancel.
+            stack.set_visible_child_name("subtitles")
+            _wait_until(lambda: True)
+            assert panel.is_running is True
+            assert panel._destroyed is False
+
+            release.set()
+            _wait_until(lambda: not panel.is_running)
+            assert applied == [{0: "Still translated"}]
+        finally:
+            win.destroy()
+
+    def test_refresh_does_not_leak_check_buttons_or_gestures(self, panel_factory):
+        doc = _doc(*[_cue(f"Cue {i}", i * 1000, i * 1000 + 800) for i in range(10)])
+        panel, _recorder = panel_factory(document=doc)
+
+        old_check_refs = []
+        old_gesture_refs = []
+        old_row_refs = []
+
+        for _ in range(5):
+            rows = _list_children(panel.cue_list_box)
+            assert len(rows) == 10
+            for row in rows:
+                old_row_refs.append(weakref.ref(row))
+                old_check_refs.append(weakref.ref(row.check_button))
+                old_gesture_refs.append(weakref.ref(row.check_click_gesture))
+            del row
+            del rows
+            panel.refresh()
+
+        ctx = GLib.MainContext.default()
+        for _ in range(10):
+            while ctx.pending():
+                ctx.iteration(False)
+            gc.collect()
+
+        leaked_checks = sum(ref() is not None for ref in old_check_refs)
+        leaked_gestures = sum(ref() is not None for ref in old_gesture_refs)
+        leaked_rows = sum(ref() is not None for ref in old_row_refs)
+        assert leaked_checks == 0
+        assert leaked_gestures == 0
+        assert leaked_rows == 0
+
+    def test_custom_and_non_canonical_language_codes_preserved_and_swappable(
+        self, panel_factory
+    ):
+        panel, recorder = panel_factory(
+            settings=TranslationSettings(
+                source_language="en-GB",
+                target_language="es-419",
+                skip_comments=True,
+            )
+        )
+
+        # Custom codes dynamically appended and selected without clobbering to auto/en
+        assert panel._source_codes[panel.source_lang_dropdown.get_selected()] == "en-GB"
+        assert panel._target_codes[panel.target_lang_dropdown.get_selected()] == "es-419"
+        assert panel.swap_languages_button.get_sensitive() is True
+
+        # Toggling an unrelated setting preserves custom codes verbatim
+        panel.skip_comments_check.set_active(False)
+        assert len(recorder["settings"]) == 1
+        assert recorder["settings"][-1].source_language == "en-GB"
+        assert recorder["settings"][-1].target_language == "es-419"
+        assert recorder["settings"][-1].skip_comments is False
+
+        # Swapping custom codes dynamically adds each to the opposite dropdown
+        recorder["settings"].clear()
+        panel.swap_languages_button.emit("clicked")
+        assert panel.settings.source_language == "es-419"
+        assert panel.settings.target_language == "en-GB"
+        assert panel._source_codes[panel.source_lang_dropdown.get_selected()] == "es-419"
+        assert panel._target_codes[panel.target_lang_dropdown.get_selected()] == "en-GB"
+        assert len(recorder["settings"]) == 1
+        assert recorder["settings"][-1].source_language == "es-419"
+        assert recorder["settings"][-1].target_language == "en-GB"
+
+        # Swapping back does not duplicate entries in dropdown models
+        src_count_before = panel.source_lang_dropdown.get_model().get_n_items()
+        tgt_count_before = panel.target_lang_dropdown.get_model().get_n_items()
+        panel.swap_languages_button.emit("clicked")
+        assert panel.settings.source_language == "en-GB"
+        assert panel.settings.target_language == "es-419"
+        assert panel.source_lang_dropdown.get_model().get_n_items() == src_count_before
+        assert panel.target_lang_dropdown.get_model().get_n_items() == tgt_count_before
+
+        # Non-canonical casing "zh-hans" matches "zh-Hans" without adding duplicates
+        # and is preserved verbatim when toggling unrelated settings.
+        tgt_count_before_zh = panel.target_lang_dropdown.get_model().get_n_items()
+        panel.set_settings(
+            TranslationSettings(
+                source_language="auto",
+                target_language="zh-hans",
+                skip_comments=True,
+            )
+        )
+        assert panel.target_lang_dropdown.get_model().get_n_items() == tgt_count_before_zh
+        assert panel._target_codes[panel.target_lang_dropdown.get_selected()] == "zh-Hans"
+
+        recorder["settings"].clear()
+        panel.skip_comments_check.set_active(False)
+        assert len(recorder["settings"]) == 1
+        assert recorder["settings"][-1].source_language == "auto"
+        assert recorder["settings"][-1].target_language == "zh-hans"
+
+        # Non-canonical source + custom target swap cleanly and stay verbatim
+        panel.set_settings(
+            TranslationSettings(source_language="zh-hans", target_language="es-419")
+        )
+        recorder["settings"].clear()
+        panel.swap_languages_button.emit("clicked")
+        assert panel.settings.source_language == "es-419"
+        assert panel.settings.target_language == "zh-hans"
+        assert recorder["settings"][-1].source_language == "es-419"
+        assert recorder["settings"][-1].target_language == "zh-hans"
+
+    def test_instructions_and_glossary_debounced_without_keyring_lookup(
+        self, panel_factory, clean_secret_store, monkeypatch
+    ):
+        lookup_calls = []
+        orig_get_api_key = clean_secret_store.get_api_key
+
+        def spy_get_api_key(provider_id):
+            lookup_calls.append(provider_id)
+            return orig_get_api_key(provider_id)
+
+        monkeypatch.setattr(clean_secret_store, "get_api_key", spy_get_api_key)
+
+        seen_run_settings = []
+
+        class CapturingService:
+            def translate_document(self, document, settings, **_kwargs):
+                seen_run_settings.append(settings)
+                return TranslationRunResult(translations={0: "TR"})
+
+        panel, recorder = panel_factory(
+            settings=TranslationSettings(provider="deepl"),
+            secret_store=clean_secret_store,
+            service=CapturingService(),
+        )
+        # Clear initial construction/refresh lookup count
+        lookup_calls.clear()
+        recorder["settings"].clear()
+
+        # Rapid edits in instructions and glossary are debounced (no immediate emit)
+        panel.instructions_textview.get_buffer().set_text("Line 1")
+        panel.instructions_textview.get_buffer().set_text("Line 1\nLine 2")
+        panel.glossary_textview.get_buffer().set_text("Foo = Bar")
+        assert recorder["settings"] == []
+        assert panel._settings_debounce_id != 0
+        assert lookup_calls == []
+
+        # Debounce timer fires once with coalesced values and ZERO keyring lookups
+        _wait_until(lambda: len(recorder["settings"]) == 1, timeout=2.0)
+        assert recorder["settings"][0].custom_instructions == "Line 1\nLine 2"
+        assert recorder["settings"][0].glossary == "Foo = Bar"
+        assert panel._settings_debounce_id == 0
+        assert lookup_calls == []
+
+        # start_translation() flushes pending edit before starting worker
+        recorder["settings"].clear()
+        panel.instructions_textview.get_buffer().set_text("Flushed on start")
+        assert recorder["settings"] == []
+        assert panel.start_translation() is True
+        assert len(recorder["settings"]) == 1
+        assert recorder["settings"][0].custom_instructions == "Flushed on start"
+        assert panel._settings_debounce_id == 0
+        _wait_until(lambda: not panel.is_running)
+        assert seen_run_settings[-1].custom_instructions == "Flushed on start"
+
+        # close() flushes pending edit immediately without keyring lookup
+        lookup_calls.clear()
+        recorder["settings"].clear()
+        panel.glossary_textview.get_buffer().set_text("Flushed on close")
+        assert recorder["settings"] == []
+        panel.close()
+        assert len(recorder["settings"]) == 1
+        assert recorder["settings"][0].glossary == "Flushed on close"
+        assert panel._settings_debounce_id == 0
+        assert lookup_calls == []
+
+        # set_document(None, None) flushes pending edit immediately
+        recorder["settings"].clear()
+        panel.instructions_textview.get_buffer().set_text("Flushed on detach")
+        assert recorder["settings"] == []
+        panel.set_document(None, None)
+        assert len(recorder["settings"]) == 1
+        assert recorder["settings"][0].custom_instructions == "Flushed on detach"
+        assert panel._settings_debounce_id == 0
+
+    def test_empty_selection_clears_accent_and_navigate_beyond_render_limit(
+        self, panel_factory
+    ):
+        total = 215
+        doc = _doc(*[_cue(f"Line {i}", i * 1000, i * 1000 + 800) for i in range(total)])
+        panel, recorder = panel_factory(document=doc)
+
+        # Select row 1 -> row 1 gets accent; clearing selection removes accent
+        panel.set_selected_indices([1])
+        rows = _list_children(panel.cue_list_box)
+        assert rows[1].has_css_class("accent")
+        assert panel._current_index == 1
+
+        panel.set_selected_indices([])
+        assert panel._current_index is None
+        assert panel._last_accent_row is None
+        assert not rows[1].has_css_class("accent")
+
+        # Navigating backwards from 0 wraps to index 214 (> RENDER_LIMIT = 200)
+        panel.set_selected_indices([0])
+        assert len(panel._rows) == TranslationPanel.RENDER_LIMIT
+        assert 214 not in panel._rows_by_index
+
+        panel.previous_button.emit("clicked")
+        assert recorder["selected"][-1] == 214
+        assert 214 in panel._rows_by_index
+        assert panel._rows_by_index[214].has_css_class("accent")
+        assert not panel._rows_by_index[0].has_css_class("accent")
+        assert panel._show_more_row is None
+
+    def test_navigate_forward_past_render_limit_expands_and_keeps_pager(
+        self, panel_factory
+    ):
+        total = 450
+        doc = _doc(*[_cue(f"Line {i}", i * 1000, i * 1000 + 800) for i in range(total)])
+        panel, recorder = panel_factory(document=doc)
+
+        panel.set_selected_indices([199])
+        assert len(panel._rows) == 200
+        assert panel._rows_by_index[199].has_css_class("accent")
+
+        panel.next_button.emit("clicked")
+        assert recorder["selected"][-1] == 200
+        assert 200 in panel._rows_by_index
+        assert panel._rows_by_index[200].has_css_class("accent")
+        assert not panel._rows_by_index[199].has_css_class("accent")
+        assert len(panel._rows) == 400
+        assert panel._show_more_row is not None
+        assert "50 remaining" in panel._show_more_row.get_title()
+
+    def test_auto_detect_source_label_is_translated(
+        self, clean_secret_store, monkeypatch
+    ):
+        import gsub.widgets.translation_panel as tp_mod
+
+        seen_messages = []
+        orig_tr = tp_mod._
+
+        def fake_tr(msg: str) -> str:
+            seen_messages.append(msg)
+            if msg == "Auto-detect":
+                return "AUTO-DETECT-TRANSLATED"
+            return orig_tr(msg)
+
+        monkeypatch.setattr(tp_mod, "_", fake_tr)
+
+        win = Gtk.Window()
+        try:
+            panel = TranslationPanel(
+                win,
+                _doc(_cue("Hello")),
+                TranslationSession(),
+                TranslationSettings(),
+                secret_store=clean_secret_store,
+            )
+            win.set_child(panel)
+            assert "Auto-detect" in seen_messages
+            assert (
+                panel.source_lang_dropdown.get_model().get_string(0)
+                == "AUTO-DETECT-TRANSLATED"
+            )
         finally:
             win.destroy()
