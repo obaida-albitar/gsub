@@ -96,7 +96,11 @@ from gsub.widgets.dialogs import (
     TrackSelectionDialog,
     build_shortcuts_dialog,
 )
-from gsub.widgets.preferences_dialog import ENCODING_CHOICES, PreferencesDialog
+from gsub.widgets.preferences_dialog import (
+    ENCODING_CHOICES,
+    PREFERENCES_PAGE_NAMES,
+    PreferencesDialog,
+)
 from gsub.widgets.video_player import VideoPlayerWidget
 from gsub.widgets.home_screen import HomeScreenView
 from gsub.widgets.batch_file_list import BatchFileList
@@ -677,6 +681,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._translation_panel = None
         self._batch_translate_dialog = None
         self._preferences_dialog = None
+        self._window_closing = False
         self._translation_busy = False
         self._reference_visible: bool = False
         self._reference_dismissed_by_user: bool = False
@@ -698,6 +703,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self.maximize()
         self.set_title("Gsub")
         self.connect("close-request", self._on_close_request)
+        self.connect("unrealize", self._on_window_unrealize)
         self.connect("notify::visible-dialog", self._on_visible_dialog_changed)
 
         # Wire the dynamic child widgets into the templated scaffold.
@@ -713,17 +719,35 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._update_undo_redo_buttons()
         self._init_save_workflow()
 
-    def destroy(self):
-        """Cancel timers and in-flight background work before tearing down."""
+    def _cleanup_on_close(self):
+        """Cancel timers and in-flight translation/background work on teardown."""
+        self._window_closing = True
         self._cancel_compat_refresh()
         self._stop_recovery_timer()
-        if getattr(self, "_translation_panel", None) is not None:
-            self._translation_panel.set_document(None, None)
-        if getattr(self, "_batch_translate_dialog", None) is not None:
-            if hasattr(self._batch_translate_dialog, "cancel_and_invalidate"):
-                self._batch_translate_dialog.cancel_and_invalidate()
-            elif self._batch_translate_dialog.is_running():
-                self._batch_translate_dialog.cancel()
+        panel = getattr(self, "_translation_panel", None)
+        if panel is not None:
+            if hasattr(panel, "cancel_and_invalidate"):
+                panel.cancel_and_invalidate()
+            elif panel.is_running:
+                panel.cancel_translation()
+            panel.set_document(None, None)
+        batch_dialog = getattr(self, "_batch_translate_dialog", None)
+        if batch_dialog is not None:
+            if hasattr(batch_dialog, "cancel_and_invalidate"):
+                batch_dialog.cancel_and_invalidate()
+            elif batch_dialog.is_running():
+                batch_dialog.cancel()
+        self._translation_busy = False
+
+    def _on_window_unrealize(self, _window):
+        """Ensure background timers and translation workers stop even if C destroy() runs."""
+        self._cleanup_on_close()
+        if hasattr(self, "editor_panel") and self.editor_panel is not None:
+            self.editor_panel.cleanup()
+
+    def destroy(self):
+        """Cancel timers and in-flight background work before tearing down."""
+        self._cleanup_on_close()
         if hasattr(self, "editor_panel") and self.editor_panel is not None:
             self.editor_panel.cleanup()
         super().destroy()
@@ -732,13 +756,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Cancel active translation work when closing, after save-guard check."""
         should_keep_open = super()._on_close_request(window)
         if not should_keep_open:
-            if self._translation_panel is not None and self._translation_panel.is_running:
-                self._translation_panel.cancel_translation()
-            if (
-                self._batch_translate_dialog is not None
-                and self._batch_translate_dialog.is_running()
-            ):
-                self._batch_translate_dialog.cancel()
+            self._cleanup_on_close()
         return should_keep_open
 
     @staticmethod
@@ -1729,12 +1747,13 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             or self.get_visible_dialog() is not None
         )
         in_editor = self.current_view == "editor" and not blocked
+        translating = self._is_translating()
         self.styles_button.set_visible(is_ass)
 
         for name in ("ass-info", "ass-styles", "bulk-apply-style", "batch-style-props"):
             action = getattr(self, '_actions', {}).get(name)
             if action is not None:
-                action.set_enabled(bool(in_editor and is_ass))
+                action.set_enabled(bool(in_editor and is_ass and not translating))
 
     def _update_document_actions(self):
         """Enable/disable view- and document-dependent actions."""
@@ -1753,7 +1772,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             if action is not None:
                 action.set_enabled(not has_dialog)
 
-        for name in ("find", "quality-check", "translate", "export-encoding"):
+        for name in ("find", "translate", "export-encoding"):
             action = self._actions.get(name)
             if action is not None:
                 action.set_enabled(editor_doc)
@@ -1761,6 +1780,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         translating = self._is_translating()
         editor_editable = editor_doc and not translating
         for name in (
+            "quality-check",
             "convert-to-srt",
             "convert-to-ass",
             "convert-to-vtt",
@@ -1909,7 +1929,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 action.set_enabled(enabled)
 
         can_time_cue = editor_doc and bool(self.current_video_file) and len(positions) == 1
-        for name in ("set-start-here", "set-end-here", "play-cue", "loop-cue"):
+        for name in ("set-start-here", "set-end-here"):
+            action = self._actions.get(name)
+            if action is not None:
+                action.set_enabled(can_time_cue and not translating)
+        for name in ("play-cue", "loop-cue"):
             action = self._actions.get(name)
             if action is not None:
                 action.set_enabled(can_time_cue)
@@ -2078,6 +2102,31 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         """Open the application Preferences dialog."""
         self._open_preferences()
 
+    @staticmethod
+    def _select_preferences_translation_provider(
+        dialog, translation_provider: str | None
+    ) -> None:
+        """Silently select ``translation_provider`` in PreferencesDialog without persisting."""
+        if not translation_provider or translation_provider not in PROVIDER_ORDER:
+            return
+        if hasattr(dialog, "select_translation_provider"):
+            dialog.select_translation_provider(translation_provider, emit=False)
+            return
+        idx = PROVIDER_ORDER.index(translation_provider)
+        prev_loading = getattr(dialog, "_loading", False)
+        dialog._loading = True
+        try:
+            if dialog.translation_provider_row.get_selected() != idx:
+                dialog.translation_provider_row.set_selected(idx)
+            if hasattr(dialog, "_update_translation_provider_ui"):
+                dialog._update_translation_provider_ui(translation_provider)
+            if hasattr(dialog, "_load_api_key_for_provider"):
+                dialog._load_api_key_for_provider(translation_provider)
+            if hasattr(dialog, "_reset_test_connection_ui"):
+                dialog._reset_test_connection_ui()
+        finally:
+            dialog._loading = prev_loading
+
     def _open_preferences(
         self,
         initial_page: str | None = None,
@@ -2085,6 +2134,19 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         translation_provider: str | None = None,
     ):
         """Open PreferencesDialog, optionally navigating directly to ``initial_page``."""
+        existing = getattr(self, "_preferences_dialog", None)
+        if existing is not None:
+            if (
+                initial_page
+                and initial_page in PREFERENCES_PAGE_NAMES
+                and hasattr(existing, "set_visible_page_name")
+            ):
+                existing.set_visible_page_name(initial_page)
+            self._select_preferences_translation_provider(
+                existing, translation_provider
+            )
+            return existing
+
         config_dir = self._get_config_dir()
         prefs = merge_player_conf(load_preferences(config_dir), config_dir)
         self._preferences = prefs
@@ -2092,18 +2154,104 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             self,
             preferences=prefs,
             config_dir=config_dir,
-            on_change=lambda updated: self._apply_preferences(updated, sync_player_prefs=True),
+            on_change=self._on_preferences_changed,
             secret_store=self._secret_store,
             initial_page=initial_page,
         )
-        if translation_provider and translation_provider in PROVIDER_ORDER:
-            idx = PROVIDER_ORDER.index(translation_provider)
-            if dialog.translation_provider_row.get_selected() != idx:
-                dialog.translation_provider_row.set_selected(idx)
+        self._select_preferences_translation_provider(dialog, translation_provider)
         dialog.connect("closed", self._on_preferences_dialog_closed)
         self._preferences_dialog = dialog
         dialog.present(self)
         return dialog
+
+    def _on_preferences_changed(self, updated: AppPreferences):
+        """Apply live PreferencesDialog updates while skipping unchanged subsystems."""
+        prev = self._preferences
+        self._preferences = updated
+
+        translation_panel = getattr(self, "_translation_panel", None)
+        if translation_panel is not None and hasattr(translation_panel, "set_settings"):
+            translation_panel.set_settings(updated.translation_settings)
+        batch_dialog = getattr(self, "_batch_translate_dialog", None)
+        if batch_dialog is not None:
+            if hasattr(batch_dialog, "update_settings"):
+                batch_dialog.update_settings(updated.translation_settings)
+            elif hasattr(batch_dialog, "refresh_api_key_status"):
+                batch_dialog.refresh_api_key_status()
+
+        if prev.color_scheme != updated.color_scheme:
+            apply_color_scheme(updated.color_scheme)
+        if (
+            prev.autosave_recovery_enabled != updated.autosave_recovery_enabled
+            or prev.autosave_interval_seconds != updated.autosave_interval_seconds
+        ):
+            if hasattr(self, "_update_recovery_timer"):
+                self._update_recovery_timer()
+        if (
+            prev.quality_settings != updated.quality_settings
+            or prev.highlight_quality_issues_live != updated.highlight_quality_issues_live
+        ):
+            if hasattr(self.editor_panel, "set_quality_settings"):
+                self.editor_panel.set_quality_settings(
+                    updated.quality_settings,
+                    highlight_live=updated.highlight_quality_issues_live,
+                )
+            quality_dialog = getattr(self, "_quality_dialog", None)
+            if quality_dialog is not None and hasattr(quality_dialog, "set_settings"):
+                quality_dialog.set_settings(updated.quality_settings)
+        if (
+            prev.spellcheck_enabled != updated.spellcheck_enabled
+            or prev.spellcheck_language != updated.spellcheck_language
+        ):
+            if hasattr(self.editor_panel, "set_spellcheck_settings"):
+                self.editor_panel.set_spellcheck_settings(
+                    enabled=updated.spellcheck_enabled,
+                    language=updated.spellcheck_language,
+                    config_dir=self._get_config_dir(),
+                )
+        if prev.waveform_cache_max_mb != updated.waveform_cache_max_mb:
+            if hasattr(self.video_player, "set_waveform_cache_max_mb"):
+                self.video_player.set_waveform_cache_max_mb(
+                    updated.waveform_cache_max_mb
+                )
+        if (
+            prev.timeline_snap_enabled != updated.timeline_snap_enabled
+            or prev.timeline_auto_follow != updated.timeline_auto_follow
+        ):
+            if hasattr(self.video_player, "set_timeline_preferences"):
+                self.video_player.set_timeline_preferences(
+                    snap_enabled=updated.timeline_snap_enabled,
+                    auto_follow=updated.timeline_auto_follow,
+                )
+        if (
+            prev.default_volume != updated.default_volume
+            or prev.player_muted != updated.player_muted
+        ):
+            if hasattr(self.video_player, "set_volume"):
+                self.video_player.set_volume(
+                    updated.default_volume, updated.player_muted
+                )
+        if prev.default_waveform_enabled != updated.default_waveform_enabled:
+            if hasattr(self.video_player, "set_waveform_enabled"):
+                self.video_player.set_waveform_enabled(updated.default_waveform_enabled)
+        if prev.subtitle_scale != updated.subtitle_scale:
+            if hasattr(self.video_player, "set_subtitle_scale"):
+                self.video_player.set_subtitle_scale(updated.subtitle_scale)
+        if (
+            prev.playback_speed != updated.playback_speed
+            or prev.cue_pre_roll_ms != updated.cue_pre_roll_ms
+            or prev.cue_post_roll_ms != updated.cue_post_roll_ms
+        ):
+            if hasattr(self.video_player, "set_playback_settings"):
+                self.video_player.set_playback_settings(
+                    PlaybackSettings(
+                        speed=updated.playback_speed,
+                        pre_roll_ms=updated.cue_pre_roll_ms,
+                        post_roll_ms=updated.cue_post_roll_ms,
+                    )
+                )
+        if prev.recent_files_limit != updated.recent_files_limit:
+            self._refresh_recent_files()
 
     def _on_preferences_dialog_closed(self, dialog):
         """Sync translation widgets when PreferencesDialog closes (e.g. API key updates)."""
@@ -3059,6 +3207,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self._reference_hidden_while_empty = False
         self._navigating_from_translation_panel = False
         if self._translation_panel is not None:
+            if hasattr(self._translation_panel, "cancel_and_invalidate"):
+                self._translation_panel.cancel_and_invalidate()
             self._translation_panel.set_document(None, None)
             self._translation_panel.close()
             if self._translation_panel.get_parent() is self.translation_container:
@@ -3090,7 +3240,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 self.document.entries[position].start_time.total_milliseconds / 1000.0)
 
     def _on_quality_check(self, action, param):
-        if self.document is None:
+        if self.document is None or self._is_translating():
             return
         from gsub.widgets.quality_panel import QualityPanel
 
@@ -3127,12 +3277,14 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_translation_settings_changed(self, updated: TranslationSettings):
         """Persist translation settings changes into unified AppPreferences."""
-        config_dir = self._get_config_dir()
-        self._preferences = merge_player_conf(self._preferences, config_dir)
-        self._preferences.translation_settings = TranslationSettings.from_dict(
-            updated.to_dict()
-        )
-        save_preferences(self._preferences, config_dir)
+        new_settings = TranslationSettings.from_dict(updated.to_dict())
+        if self._preferences.translation_settings == new_settings:
+            return
+        self._preferences.translation_settings = new_settings
+        save_preferences(self._preferences, self._get_config_dir())
+        batch_dialog = getattr(self, "_batch_translate_dialog", None)
+        if batch_dialog is not None and hasattr(batch_dialog, "update_settings"):
+            batch_dialog.update_settings(new_settings)
 
     def _entry_session_key(self, entry):
         """Return the stable tracking key for ``entry`` in the active session."""
@@ -3253,6 +3405,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_translation_session_changed(self):
         """Sync reference card and actions when the translation session changes."""
+        if getattr(self, "_window_closing", False):
+            return
         if not self._reference_dismissed_by_user and self._has_meaningful_reference():
             self._reference_visible = True
             self._reference_hidden_while_empty = False
@@ -3261,6 +3415,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_translation_run_finished(self, result):
         """Sync reference visibility/history after a TranslationPanel run completes."""
+        if getattr(self, "_window_closing", False):
+            return
         if self.document is not None and result is not None and result.translations:
             entry_count = len(self.document.entries)
             for idx, translated_text in result.translations.items():
@@ -3287,6 +3443,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_translation_busy_changed(self, busy: bool):
         """Sync editor reference card and window actions while translating."""
+        if getattr(self, "_window_closing", False):
+            return
         self._translation_busy = bool(busy)
         if hasattr(self.editor_panel, "set_reference_busy"):
             self.editor_panel.set_reference_busy(self._translation_busy)
@@ -3482,7 +3640,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         source_document=None,
     ) -> bool:
         """Apply a batch of translated cues and optional ASS RTL encodings atomically."""
-        if self.document is None or not translations:
+        if getattr(self, "_window_closing", False) or self.document is None or not translations:
             return False
         if source_document is not None and source_document is not self.document:
             return False
@@ -3518,8 +3676,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.subtitle_list.refresh(preserve_selection=True)
         self._update_editor_after_change()
         self._update_selection_actions()
-        self._update_title()
-        self._update_status()
+        if self.current_view == "editor":
+            self._update_title()
+            self._update_status()
+        else:
+            self._update_list_header()
         self._document_mutated()
         self._refresh_video_preview()
         self._sync_editor_reference_card()
@@ -3882,6 +4043,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             return
 
         self.editor_panel.flush_pending_changes()
+        source_document = self.document
         dialog = Gtk.FileDialog()
         dialog.set_title(_("Load Reference Subtitle"))
 
@@ -3922,14 +4084,29 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         if initial_dir and os.path.isdir(initial_dir):
             dialog.set_initial_folder(Gio.File.new_for_path(initial_dir))
 
-        dialog.open(self, None, self._on_load_reference_response)
+        dialog.open(
+            self,
+            None,
+            lambda chooser, result: self._on_load_reference_response(
+                chooser, result, source_document
+            ),
+        )
 
-    def _on_load_reference_response(self, dialog, result):
+    def _on_load_reference_response(self, dialog, result, source_document=None):
         """Handle Load Reference Subtitle file dialog response."""
         try:
             gfile = dialog.open_finish(result)
-            if gfile:
-                self._load_reference_file(gfile)
+            if not gfile or getattr(self, "_window_closing", False):
+                return
+            if source_document is not None and source_document is not self.document:
+                self._show_error(
+                    _(
+                        "The document changed while the reference dialog was open. "
+                        "Try loading the reference again."
+                    )
+                )
+                return
+            self._load_reference_file(gfile)
         except GLib.Error as error:
             if not error.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
                 self._show_error(_("Error loading reference file: %s") % error.message)
@@ -4085,6 +4262,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_batch_translate_requested(self, *_args):
         """Open BatchTranslateDialog for the checked batch files."""
+        if getattr(self, "_batch_translate_dialog", None) is not None:
+            return
         selected = self.batch_file_list.get_selected_files()
         if not selected:
             self._show_toast(_("Select at least one file to translate"))
@@ -4095,6 +4274,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         self.batch_operations.flush_pending_edits()
 
         def on_complete(command, updated_settings, summary):
+            if getattr(self, "_window_closing", False):
+                return
             if isinstance(updated_settings, TranslationSettings):
                 self._on_translation_settings_changed(updated_settings)
                 if self._translation_panel is not None:
@@ -4182,6 +4363,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _execute_edit_command(self, command, selected_position=None):
         """Refresh the editor after one undoable text operation."""
+        if self._is_translating():
+            return False
         if command is None or not getattr(command, "changed", True):
             return False
         _reset_coalesce(self.command_manager)
@@ -4463,7 +4646,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_ass_info_styles(self, action, param):
         """Show ASS/SSA Script Info dialog."""
-        if not self.document:
+        if not self.document or self._is_translating():
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self._show_toast(_("This is only available for ASS/SSA files"))
@@ -4475,7 +4658,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_ass_styles(self, action, param):
         """Show ASS/SSA styles dialog."""
-        if not self.document:
+        if not self.document or self._is_translating():
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self._show_toast(_("This is only available for ASS/SSA files"))
@@ -4487,7 +4670,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_bulk_apply_style(self, action, param):
         """Bulk apply a style to multiple subtitles (ASS/SSA)."""
-        if not self.document:
+        if not self.document or self._is_translating():
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self._show_toast(_("This is only available for ASS/SSA files"))
@@ -4501,7 +4684,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_batch_style_props(self, action, param):
         """Batch-edit style definitions: font, colours, layout (ASS/SSA)."""
-        if not self.document:
+        if not self.document or self._is_translating():
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self._show_toast(_("This is only available for ASS/SSA files"))
@@ -6314,7 +6497,11 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         sequence) and additionally refreshes the timeline's regions
         immediately instead of waiting for the debounced subtitle redraw.
         """
-        if not self.document or not (0 <= position < len(self.document.entries)):
+        if (
+            self._is_translating()
+            or not self.document
+            or not (0 <= position < len(self.document.entries))
+        ):
             return
         self.editor_panel.flush_pending_changes()
         entry = self.document.entries[position]
@@ -6341,7 +6528,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_regions_adjusted(self, _player, updates):
         """Commit a multi-cue timeline drag as one composite undoable edit."""
-        if not self.document or not updates:
+        if self._is_translating() or not self.document or not updates:
             return
         self.editor_panel.flush_pending_changes()
         cmds = []
@@ -6376,7 +6563,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _create_cue_with_range(self, start_ms: int, end_ms: int):
         """Create and select a cue spanning ``[start_ms, end_ms]`` sorted by start time."""
-        if not self.document:
+        if self._is_translating() or not self.document:
             return
         self.editor_panel.flush_pending_changes()
         _reset_coalesce(self.command_manager)
@@ -6415,6 +6602,8 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_region_created(self, _player, start_ms: int, end_ms: int):
         """Create a new cue from a Shift+drag span on the timeline."""
+        if self._is_translating():
+            return
         self._create_cue_with_range(start_ms, end_ms)
 
     def _on_create_cue_at_playhead(self, _action, _param):

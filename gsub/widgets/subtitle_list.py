@@ -22,7 +22,9 @@ from gi.repository import Gtk, GObject, Gio, Gdk, GLib
 from gsub.models import SubtitleDocument, SubtitleFormat
 from gsub.parsers.ass_tags import parse_override_block
 from gsub.quality import visible_text as _visible_text
-from gsub.resources import template_resource_path
+from gsub.resources import get_translator, template_resource_path
+
+_ = get_translator()
 
 logger = logging.getLogger(__name__)
 
@@ -695,7 +697,7 @@ class SubtitleListView(Gtk.Box):
         self.context_menu.append_section(None, move_section)
 
         translate_section = Gio.Menu()
-        translate_section.append("Translate Selected…", "win.translate-selected")
+        translate_section.append(_("Translate Selected…"), "win.translate-selected")
         self.context_menu.append_section(None, translate_section)
 
         # Only show ASS-only items when applicable

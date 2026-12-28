@@ -1765,3 +1765,421 @@ class TestBatchTranslationIntegration:
         ]
         assert all(item.modified and item.document.modified for item in items)
         assert window.batch_save_btn.get_sensitive() is True
+
+
+class TestTranslationWindowLifecycleAndGuards:
+    def test_close_window_mid_translation_does_not_mutate_or_rearm_recovery(
+        self, app_window, tmp_path, monkeypatch
+    ):
+        main_win, _main_cfg = app_window
+        app = main_win.get_application()
+        temp_cfg = tmp_path / "close-mid-run-cfg"
+        temp_cfg.mkdir()
+
+        temp_win = GsubWindow(application=app)
+        temp_win._get_config_dir = lambda: str(temp_cfg)
+        temp_win.errors = []
+        temp_win.toasts = []
+        temp_win._show_error = temp_win.errors.append
+        temp_win._show_toast = temp_win.toasts.append
+        temp_win.video_player = StubPlayer()
+
+        secret_dir = tmp_path / "close-secrets"
+        secret_dir.mkdir()
+        temp_win._secret_store = SecretStore(
+            config_dir=str(secret_dir), enable_keyring=False
+        )
+        temp_win._translation_service = TranslationService(
+            secret_store=temp_win._secret_store
+        )
+
+        temp_win.present()
+        _pump()
+
+        _open_temp_file(temp_win, tmp_path, "closing.srt", SRT_SAMPLE)
+        doc = temp_win.document
+        orig_texts = [e.text for e in doc.entries]
+        assert doc.modified is False
+
+        _activate(temp_win, "translate")
+        panel = temp_win._translation_panel
+        assert panel is not None
+
+        started = threading.Event()
+        release = threading.Event()
+        worker_done = threading.Event()
+
+        def slow_translate(cues, settings, api_key, cancel_event=None):
+            started.set()
+            release.wait(timeout=3.0)
+            worker_done.set()
+            return {c.index: f"[LATE] {c.text}" for c in cues}
+
+        monkeypatch.setattr(
+            get_provider("google_free"), "translate_batch", slow_translate
+        )
+
+        try:
+            assert panel.start_translation() is True
+            assert started.wait(timeout=2.0)
+
+            # Simulate clicking X / Gtk.Window.close() (bypasses Python destroy()).
+            temp_win.close()
+            _pump(15)
+
+            assert temp_win._window_closing is True
+            assert temp_win._recovery_timer is None
+            assert temp_win._recovery_debounce_id is None
+            assert panel.document is None
+
+            # Let the in-flight worker finish and drain every queued GLib idle callback.
+            release.set()
+            assert worker_done.wait(timeout=2.0)
+            _pump(40)
+
+            # Late callbacks must never mutate the closed document or re-arm recovery.
+            assert [e.text for e in doc.entries] == orig_texts
+            assert doc.modified is False
+            assert temp_win._recovery_debounce_id is None
+
+            # Direct late _apply_translations call is also rejected cleanly.
+            assert temp_win._apply_translations({0: "Mutated"}, [], "Late") is False
+            assert [e.text for e in doc.entries] == orig_texts
+            assert temp_win._recovery_debounce_id is None
+        finally:
+            release.set()
+            temp_win._stop_recovery_timer()
+            if temp_win.get_realized():
+                temp_win.destroy()
+
+    def test_concurrent_ass_quality_and_timeline_mutations_blocked_while_translating(
+        self, window, tmp_path, monkeypatch
+    ):
+        from gsub.commands.subtitle_commands import TransformTextCommand
+
+        _open_temp_file(window, tmp_path, "concurrent.ass", ASS_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        window.current_video_file = str(tmp_path / "dummy.mkv")
+        window._update_document_actions()
+        _pump()
+
+        gated_actions = (
+            "ass-info",
+            "ass-styles",
+            "bulk-apply-style",
+            "batch-style-props",
+            "quality-check",
+            "set-start-here",
+            "set-end-here",
+        )
+        for name in gated_actions:
+            assert window.lookup_action(name).get_enabled() is True, name
+
+        _activate(window, "translate")
+        panel = window._translation_panel
+        assert panel is not None
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_translate(cues, settings, api_key, cancel_event=None):
+            started.set()
+            release.wait(timeout=3.0)
+            return {c.index: f"[FR] {c.text}" for c in cues}
+
+        monkeypatch.setattr(
+            get_provider("google_free"), "translate_batch", slow_translate
+        )
+
+        orig_count = len(window.document.entries)
+        orig_start_0 = window.document.entries[0].start_time.total_milliseconds
+        orig_end_0 = window.document.entries[0].end_time.total_milliseconds
+        orig_start_1 = window.document.entries[1].start_time.total_milliseconds
+        orig_text_0 = window.document.entries[0].text
+
+        assert panel.translate_single_cue(2) is True
+        assert started.wait(timeout=2.0)
+        _pump()
+
+        try:
+            for name in gated_actions:
+                assert window.lookup_action(name).get_enabled() is False, name
+
+            # QualityPanel quick-fix path (_execute_edit_command) is blocked.
+            quick_fix_cmd = TransformTextCommand(
+                window.document, [0], lambda _t, _f: "QuickFix", "Quick fix"
+            )
+            assert window._execute_edit_command(quick_fix_cmd) is False
+            assert window.document.entries[0].text == orig_text_0
+
+            # Timeline mutation handlers return early without mutating document.
+            window._on_region_adjusted(window.video_player, 0, 500, 2500)
+            window._on_regions_adjusted(
+                window.video_player, [(0, 600, 2600), (1, 3500, 5500)]
+            )
+            window._on_region_created(window.video_player, 10000, 12000)
+
+            assert len(window.document.entries) == orig_count
+            assert window.document.entries[0].start_time.total_milliseconds == orig_start_0
+            assert window.document.entries[0].end_time.total_milliseconds == orig_end_0
+            assert window.document.entries[1].start_time.total_milliseconds == orig_start_1
+            assert window.command_manager.can_undo() is False
+        finally:
+            release.set()
+            _wait_until(lambda: not panel.is_running)
+
+        # Once translation finishes, actions are re-enabled.
+        for name in gated_actions:
+            assert window.lookup_action(name).get_enabled() is True, name
+
+    def test_open_preferences_with_translation_provider_does_not_overwrite_default(
+        self, window, tmp_path
+    ):
+        from gsub.preferences import save_preferences
+        from gsub.translation.models import PROVIDER_ORDER
+
+        base_prefs = AppPreferences(
+            translation_settings=TranslationSettings(provider="google_free")
+        )
+        save_preferences(base_prefs, window._get_config_dir())
+        window._apply_preferences(base_prefs, sync_player_prefs=False)
+
+        dialog = window._open_preferences(
+            initial_page="translation", translation_provider="deepl"
+        )
+        _pump()
+        try:
+            assert dialog is window._preferences_dialog
+            assert dialog.get_visible_page_name() == "translation"
+            assert (
+                PROVIDER_ORDER[int(dialog.translation_provider_row.get_selected())]
+                == "deepl"
+            )
+            # Saved default provider on disk and in memory remains google_free.
+            assert window._preferences.translation_settings.provider == "google_free"
+            saved = load_preferences(window._get_config_dir())
+            assert saved.translation_settings.provider == "google_free"
+        finally:
+            dialog.force_close()
+            _pump()
+
+        assert window._preferences_dialog is None
+        assert load_preferences(window._get_config_dir()).translation_settings.provider == "google_free"
+
+    def test_open_preferences_and_batch_translate_reentrancy_guards(
+        self, window, tmp_path
+    ):
+        from gsub.translation.models import PROVIDER_ORDER
+
+        # 1. Calling _open_preferences while already open reuses the existing dialog.
+        first_prefs = window._open_preferences(initial_page="general")
+        _pump()
+        assert first_prefs is window._preferences_dialog
+        assert first_prefs.get_visible_page_name() == "general"
+
+        second_prefs = window._open_preferences(
+            initial_page="translation", translation_provider="deepl"
+        )
+        _pump()
+        try:
+            assert second_prefs is first_prefs
+            assert window._preferences_dialog is first_prefs
+            assert first_prefs.get_visible_page_name() == "translation"
+            assert (
+                PROVIDER_ORDER[int(first_prefs.translation_provider_row.get_selected())]
+                == "deepl"
+            )
+            assert window._preferences.translation_settings.provider == "google_free"
+        finally:
+            first_prefs.force_close()
+            _pump()
+        assert window._preferences_dialog is None
+
+        # 2. Calling _on_batch_translate_requested twice reuses the open dialog.
+        f1 = tmp_path / "reentrant.srt"
+        f1.write_text(SRT_SAMPLE, encoding="utf-8")
+        window.open_batch_files([Gio.File.new_for_path(str(f1))])
+        _pump()
+
+        window._on_batch_translate_requested()
+        _pump()
+        first_batch = window._batch_translate_dialog
+        assert first_batch is not None
+
+        window._on_batch_translate_requested()
+        _pump()
+        try:
+            assert window._batch_translate_dialog is first_batch
+        finally:
+            first_batch.force_close()
+            _pump()
+        assert window._batch_translate_dialog is None
+
+    def test_translation_settings_change_is_lightweight_without_restarting_subsystems(
+        self, window, monkeypatch
+    ):
+        calls: list[str] = []
+        monkeypatch.setattr(
+            window, "_update_recovery_timer", lambda: calls.append("recovery")
+        )
+        monkeypatch.setattr(
+            window.editor_panel,
+            "set_spellcheck_settings",
+            lambda **kwargs: calls.append("spellcheck"),
+        )
+        monkeypatch.setattr(
+            window.editor_panel,
+            "set_quality_settings",
+            lambda *a, **kw: calls.append("quality"),
+        )
+        monkeypatch.setattr(
+            window, "_refresh_recent_files", lambda: calls.append("recent")
+        )
+
+        # 1. TranslationPanel settings update persists without touching unrelated subsystems.
+        updated_ts = TranslationSettings(
+            provider="google_free",
+            target_language="es",
+            custom_instructions="Keep dialogue concise",
+            glossary="Hero=Héroe",
+        )
+        window._on_translation_settings_changed(updated_ts)
+        assert calls == []
+        saved = load_preferences(window._get_config_dir())
+        assert saved.translation_settings.custom_instructions == "Keep dialogue concise"
+        assert saved.translation_settings.glossary == "Hero=Héroe"
+
+        # 2. PreferencesDialog live callback with only translation_settings changed also
+        # skips recovery timer, spellcheck, quality, and recent files.
+        updated_prefs = AppPreferences.from_dict(window._preferences.to_dict())
+        updated_prefs.translation_settings = TranslationSettings(
+            provider="google_free",
+            target_language="fr",
+            custom_instructions="Keep dialogue concise",
+            glossary="Hero=Héroe",
+        )
+        window._on_preferences_changed(updated_prefs)
+        assert calls == []
+        assert window._preferences.translation_settings.target_language == "fr"
+
+    def test_editor_translation_finish_while_in_batch_view_preserves_batch_status_bar(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "editor_bg.srt", SRT_SAMPLE)
+        window.subtitle_list.select_entry(0)
+        _pump()
+
+        f1 = tmp_path / "b1.srt"
+        f2 = tmp_path / "b2.srt"
+        f1.write_text(SRT_SAMPLE, encoding="utf-8")
+        f2.write_text(SRT_SAMPLE, encoding="utf-8")
+        window.open_batch_files([Gio.File.new_for_path(str(f1)), Gio.File.new_for_path(str(f2))])
+        _pump()
+
+        # Navigate back to editor and start a slow translation.
+        window._navigate_to_editor()
+        _activate(window, "translate")
+        panel = window._translation_panel
+        assert panel is not None
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_translate(cues, settings, api_key, cancel_event=None):
+            started.set()
+            release.wait(timeout=3.0)
+            return {c.index: f"[ES] {c.text}" for c in cues}
+
+        monkeypatch.setattr(
+            get_provider("google_free"), "translate_batch", slow_translate
+        )
+
+        assert panel.translate_single_cue(0) is True
+        assert started.wait(timeout=2.0)
+
+        # Switch to Batch view before editor translation finishes.
+        window._navigate_to_batch()
+        _pump()
+        batch_status = window.status_bar.get_text()
+        batch_title = window.title_widget.get_title()
+        assert "2 files" in batch_status
+        assert batch_title == "Batch Operations"
+
+        # Finish editor translation while viewing Batch mode.
+        release.set()
+        _wait_until(lambda: not panel.is_running)
+
+        assert window.document.entries[0].text == "[ES] Hello world"
+        assert window.current_view == "batch"
+        assert window.status_bar.get_text() == batch_status
+        assert window.title_widget.get_title() == batch_title
+
+        # Navigating back to Editor refreshes editor status & title cleanly.
+        window._navigate_to_editor()
+        _pump()
+        assert "3 subtitles" in window.status_bar.get_text()
+
+    def test_load_reference_response_ignores_stale_document(
+        self, window, tmp_path, monkeypatch
+    ):
+        _open_temp_file(window, tmp_path, "ref_doc_a.srt", SRT_SAMPLE)
+        doc_a = window.document
+        ref_path = tmp_path / "external_ref.srt"
+        ref_path.write_text(SRT_EXTERNAL_REF, encoding="utf-8")
+
+        captured: dict[str, object] = {}
+
+        class FakeFileDialog:
+            def set_title(self, _title):
+                pass
+
+            def set_filters(self, _filters):
+                pass
+
+            def set_default_filter(self, _flt):
+                pass
+
+            def set_initial_folder(self, _folder):
+                pass
+
+            def open(self, _parent, _cancellable, callback):
+                captured["dialog"] = self
+                captured["callback"] = callback
+
+            def open_finish(self, _result):
+                return Gio.File.new_for_path(str(ref_path))
+
+        monkeypatch.setattr(Gtk, "FileDialog", FakeFileDialog)
+        _activate(window, "load-reference-subtitle")
+        assert "callback" in captured
+
+        # Switch to a different document before the file dialog resolves.
+        _open_temp_file(
+            window,
+            tmp_path,
+            "ref_doc_b.srt",
+            "1\n00:00:01,000 --> 00:00:02,000\nDoc B cue\n",
+        )
+        assert window.document is not doc_a
+
+        window.errors.clear()
+        captured["callback"](captured["dialog"], None)
+        _pump()
+
+        assert window._translation_session.is_active is False
+        assert window.editor_panel.reference_card.get_visible() is False
+        assert any("document changed" in err.lower() for err in window.errors)
+
+    def test_potfiles_contains_only_extractable_translation_and_subtitle_list_files(self):
+        from pathlib import Path
+
+        repo = Path(__file__).resolve().parent.parent
+        potfiles = [
+            line.strip()
+            for line in (repo / "po" / "POTFILES.in").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert "gsub/commands/translation_commands.py" not in potfiles
+        assert "gsub/translation/models.py" not in potfiles
+        assert "gsub/translation/providers.py" not in potfiles
+        assert "gsub/widgets/subtitle_list.py" in potfiles

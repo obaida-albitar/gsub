@@ -1,9 +1,6 @@
 gsub/save_workflow.py
 gsub/shortcuts.py
 gsub/window.py
-gsub/commands/translation_commands.py
-gsub/translation/models.py
-gsub/translation/providers.py
 gsub/widgets/batch_confirm_dialog.py
 gsub/widgets/batch_file_list.py
 gsub/widgets/batch_operations_panel.py
@@ -17,6 +14,7 @@ gsub/widgets/preferences_dialog.py
 gsub/widgets/quality_panel.py
 gsub/widgets/style_props_editor.py
 gsub/widgets/style_widgets.py
+gsub/widgets/subtitle_list.py
 gsub/widgets/tag_editor.py
 gsub/widgets/timestamp_popover.py
 gsub/widgets/translation_panel.py
