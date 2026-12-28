@@ -1,10 +1,10 @@
 # Gsub
 
 A modern subtitle editor for the GNOME desktop, built with GTK 4 and
-libadwaita. Gsub makes it easy to edit, transform, and proofread SRT, ASS/SSA,
-and WebVTT (`.vtt`) subtitle files — with a libmpv video preview, a precise
-timeline with an optional audio waveform, and a visual editor for ASS override
-tags.
+libadwaita. Gsub makes it easy to edit, translate, transform, and proofread
+SRT, ASS/SSA, and WebVTT (`.vtt`) subtitle files — with a libmpv video preview,
+a precise timeline with an optional audio waveform, a visual editor for ASS
+override tags, and a built-in subtitle translation workflow.
 
 > **Note:** This project was mainly vibe-coded. Contributions, bug reports, and
 > feedback are very welcome as the code matures.
@@ -96,11 +96,14 @@ files with modified-file badges and multi-file undo/redo:
   escapes, HTML tags, URLs, and emails). Right-click misspelled words for
   replacement suggestions, **Add to Dictionary** (persisted to your personal
   dictionary), or **Ignore** for the current session.
-- **RTL / BiDi editing helpers** — compact **Auto / LTR / RTL** direction
-  toggles and an **Insert RLM** (`U+200F`) button in the editor toolbar keep
-  Arabic, Hebrew, and mixed-direction subtitles cleanly aligned even when
-  wrapped in SRT/VTT HTML tags, alongside formatting-aware **RTL / BiDi**
-  transform actions.
+- **RTL / BiDi editing helpers & ASS RTL layout** — compact **Auto / LTR /
+  RTL** direction toggles and an **Insert RLM** (`U+200F`) button in the editor
+  toolbar keep Arabic, Hebrew, and mixed-direction subtitles cleanly aligned
+  even when wrapped in SRT/VTT HTML tags, alongside formatting-aware **RTL /
+  BiDi** transform actions. For ASS/SSA documents, Gsub also automatically sets
+  style `Encoding = -1` (undoably) when editing mid-line tags on RTL cues,
+  switching tagged RTL cues to another style, converting RTL SRT/VTT files to
+  ASS/SSA, creating new ASS/SSA styles, or translating into RTL languages.
 - **Timing utilities** — shift timings (`Both`, `Start Only`, or `End Only`),
   run **Change Framerate / Stretch Time…** (FPS conversion or linear scaling),
   **Resolve Overlaps**, **Enforce Minimum Gap**, **Snap End to Next Start**,
@@ -121,22 +124,68 @@ files with modified-file badges and multi-file undo/redo:
   coverage respecting bold/italic and inline `\fn`), with click-to-jump
   navigation, single-click **Fix**, and undoable **Fix All**.
 
+### Subtitle Translation
+- **Persistent Translation panel (`Ctrl+Alt+T`)** — opens beside the editor
+  with live progress and cancellation, **Retry Failed**, scope selection
+  (**All Subtitles**, **Selected Subtitles**, **Untranslated Only**, **Failed
+  Only**), multi-line checkbox selection (**All** / **None**) and subtitle-list
+  **Translate Selected…**, single-cue translation, and cue-status filters
+  (**All**, **Untranslated**, **Translated**, **Edited**, **Failed**,
+  **Skipped**). Expand **Options & Context** to provide custom instructions, a
+  `source = target` glossary, DeepL formality, **Skip Comment lines**, and
+  automatic **RTL punctuation & ASS encoding polish**.
+- **Multiple translation providers** — supports **OpenAI-Compatible** endpoints
+  (with presets for **OpenAI**, **Ollama (Local)**, **LM Studio (Local)**,
+  **OpenRouter**, **DeepSeek**, and **Custom Endpoint**), **Google Gemini**,
+  **DeepL** (Free & Pro API with XML tag preservation and formality options),
+  **LibreTranslate** (self-hosted or hosted), and **Google Translate (Free)**.
+- **Markup-preserving translation & RTL polish** — protects ASS `{…}` override
+  tags, `\N`/`\n`/`\h` escapes, SRT HTML tags, and WebVTT
+  `<v>`/`<c>`/`<lang>`/timestamp tags behind XML-safe placeholders before
+  translating, applies RTL punctuation polish for right-to-left target
+  languages, and automatically enables ASS style `Encoding = -1` when RTL lines
+  contain inline tags.
+- **Smart Original Reference card** — appears per-cue above the editor text box
+  for translated, edited, failed, or skipped cues (or for all matched cues when
+  an external reference subtitle is loaded), displaying status pills, **Copy
+  Original Text**, **Translate This Subtitle** (re-translate), **Revert to
+  Original**, and an inline **×** (**Hide Original Reference**) button —
+  recoverable anytime via the Translation panel's reference toggle button,
+  **Show Original Reference** in the Editor menu, or `Ctrl+Alt+R` — with
+  scrollable height clamping for long cues.
+- **External reference & translated export** — use **Load Reference…**
+  (**Load Reference Subtitle…**) to compare against an external subtitle file,
+  **Clear Ref** to reset reference state, and **Export Copy…** / **Export
+  Translated Copy…** to save a translated copy with a suggested
+  language-tagged filename.
+- **Secure API key storage** — resolves keys from environment variables
+  (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPL_API_KEY`,
+  `LIBRETRANSLATE_API_KEY`) or stores them in the system keyring (`libsecret`)
+  with an atomic `0600` fallback `secrets.json` file; API keys are never
+  written to `config.json`.
+
 ### Batch Operations & Preferences
 - **Batch operations** — load files of the same format (including combined
   ASS + SSA batches) with duplicate-path protection, **All** / **None**
-  selection buttons, **Open in Editor** context action, and view-scoped
-  shortcut isolation. Apply **Time Shift**, **Format Conversion** (SRT, ASS,
-  SSA, WebVTT), **Find & Replace…**, **Resolution**, **Assign Style**, and
-  **Style Properties** with multi-file atomic undo/redo (`Ctrl+Z` /
-  `Ctrl+Shift+Z`) and overwrite/conflict-protected **Save Selected** and
-  **Save Selected As…**.
+  selection buttons, **Open in Editor** context action, auto-selected style
+  properties and resolution rows when edited, and view-scoped shortcut
+  isolation. Apply **Time Shift**, **Format Conversion** (SRT, ASS, SSA,
+  WebVTT), **Find & Replace…**, **Translate Subtitles…** (with live per-file
+  progress, partial-failure **Retry Failed**, and missing-key **Configure…**
+  shortcut), **Resolution**, **Assign Style**, and **Style Properties** with
+  multi-file atomic undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`) and
+  overwrite/conflict-protected **Save Selected** and **Save Selected As…**.
 - **Preferences (`Ctrl+,`)** — unified GNOME Preferences dialog organized into
-  **General**, **Editor**, **Playback**, and **Quality** tabs (Appearance color
-  scheme — **Follow System**, **Light**, or **Dark**; default new format;
-  default encoding; recent files limit; crash recovery interval; text undo
-  merge window; live quality warnings; inline spell checking and dictionary
-  language; ASS defaults; waveform/snap/auto-follow defaults; volume/speed/
-  scale; quality limits; and **Reset to Defaults**).
+  5 tabs: **General**, **Editor**, **Playback**, **Quality**, and
+  **Translation** (Appearance color scheme — **Follow System**, **Light**, or
+  **Dark**; default new format; default encoding; recent files limit; crash
+  recovery interval; text undo merge window; live quality warnings; inline
+  spell checking and dictionary language; ASS defaults; waveform/snap/
+  auto-follow defaults; volume/speed/scale; quality limits; translation
+  provider, presets, endpoint/model settings, secure API key management,
+  **Test Connection**, default source/target languages, batch size, request
+  timeout, DeepL formality, skip ASS Comment lines, and automatic RTL / BiDi
+  polish; plus **Reset to Defaults**).
 - **Home screen & recent files** — quick **Start** and **Start Batch** cards,
   **Recent Files** history with **Clear Recent** (also in the Editor menu),
   drag-and-drop file loading, and **Home Screen** back-navigation
@@ -275,16 +324,50 @@ You can also open files directly:
 4. Load a video to preview subtitles live (including embedded MKV fonts),
    time lines on the timeline (`Set Start`, `Set End`, `Ctrl+Alt+N`, or
    `Shift + Drag`), and optionally extract embedded text subtitle tracks.
-5. Use **Subtitle Quality Check** (`Ctrl+Shift+Q`) and the Compatibility panel
+5. Use **Translate Subtitles** (`Ctrl+Alt+T`) to translate all, selected,
+   untranslated, or failed cues while preserving formatting tags, review
+   changes against the **Original Reference** card (`Ctrl+Alt+R`), or export a
+   translated copy (**Export Translated Copy…**).
+6. Use **Subtitle Quality Check** (`Ctrl+Shift+Q`) and the Compatibility panel
    for proofreading, quick fixes, and **Fix All**.
-6. Switch to **Batch** for bulk shifts, format conversion, Find & Replace,
-   resolution changes, and style assignment across multiple files.
-7. Open **Preferences…** (`Ctrl+,`) to switch Appearance (**Follow System**,
-   **Light**, **Dark**), configure inline spell checking, adjust defaults and
-   quality thresholds, or **Reset to Defaults**.
+7. Switch to **Batch** for bulk shifts, format conversion, Find & Replace,
+   **Translate Subtitles…**, resolution changes, and style assignment across
+   multiple files.
+8. Open **Preferences…** (`Ctrl+,`) to switch Appearance (**Follow System**,
+   **Light**, **Dark**), configure inline spell checking and translation
+   providers/API keys, adjust defaults and quality thresholds, or **Reset to
+   Defaults**.
 
 Try the [editing test files and guided exercises](examples/README.md) to test
 quality checks, split/merge/rebalance, replacement, and multi-file undo/redo.
+
+### Translating subtitles
+
+- **Ctrl+Alt+T** opens the persistent **Translation** panel beside the editor
+  (or right-click selected rows in the subtitle list and choose **Translate
+  Selected…**). Pick a provider, source/target languages, and scope (**All
+  Subtitles**, **Selected Subtitles**, **Untranslated Only**, or **Failed
+  Only**), optionally expand **Options & Context** for custom instructions, a
+  `source = target` glossary, DeepL formality, **Skip Comment lines**, or
+  **RTL punctuation & ASS encoding polish**, and click **Translate** (every
+  translation run applies as a single undoable step).
+- **Reviewing with the Original Reference card**: after translating — or after
+  loading an external file via **Load Reference…** — the read-only **Original
+  Reference** card appears above the editor text box for cues with reference
+  context, showing a status pill (`Translated`, `Edited`, `Failed`, `Skipped`)
+  plus **Copy Original Text**, **Translate This Subtitle** (single-cue
+  re-translate), **Revert to Original**, and **×** (**Hide Original
+  Reference**). Toggle visibility anytime with **Ctrl+Alt+R**, the Translation
+  panel's reference button, or **Show Original Reference** in the Editor menu.
+- **Exporting & batch translation**: use **Export Copy…** / **Export Translated
+  Copy…** to save the translated subtitles under a language-tagged filename
+  without overwriting the source file. In **Batch** mode, click **Translate
+  Subtitles…** to translate multiple selected files with per-file progress,
+  **Retry Failed** on partial failures, and multi-file atomic undo/redo.
+- **API keys & connection checks**: configure providers, endpoints, models, and
+  API keys under **Preferences → Translation** (or click **Configure Key…** /
+  **Configure…** when prompted) and use **Test Connection** to verify
+  reachability before translating.
 
 ### Proofreading and text editing
 
@@ -410,9 +493,11 @@ gsub/
 │   ├── extractors/       # subtitle & MKV font extraction from video
 │   ├── models/           # data models (TimeCode, SubtitleEntry, …)
 │   ├── parsers/          # SRT / ASS / SSA / WebVTT parsers + encoding detection
+│   ├── translation/      # translation providers, markup protection, session/service, secret storage
 │   └── widgets/          # GTK widget glue
 ├── tests/                # pytest suite
 ├── CHANGELOG.md          # release history
+├── pyproject.toml        # package metadata and dependencies
 ├── setup.py              # pip/setuptools build
 └── meson.build           # system (meson) build
 ```
