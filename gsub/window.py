@@ -161,6 +161,14 @@ def should_show_track_dialog(n_audio: int, n_subs: int) -> bool:
     return n_subs >= 1 or n_audio > 1
 
 
+def _is_window_translating(window) -> bool:
+    """Return True if ``window`` has an active translation worker (stub-safe)."""
+    checker = getattr(window, "_is_translating", None)
+    if callable(checker):
+        return bool(checker())
+    return GsubWindow._is_translating(window)
+
+
 def _char_display_width(ch: str) -> int:
     """Return terminal-style column width for *ch* (2 for wide/fullwidth, 0 for combining)."""
     if unicodedata.combining(ch):
@@ -1747,7 +1755,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
             or self.get_visible_dialog() is not None
         )
         in_editor = self.current_view == "editor" and not blocked
-        translating = self._is_translating()
+        translating = _is_window_translating(self)
         self.styles_button.set_visible(is_ass)
 
         for name in ("ass-info", "ass-styles", "bulk-apply-style", "batch-style-props"):
@@ -3240,7 +3248,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
                 self.document.entries[position].start_time.total_milliseconds / 1000.0)
 
     def _on_quality_check(self, action, param):
-        if self.document is None or self._is_translating():
+        if self.document is None or _is_window_translating(self):
             return
         from gsub.widgets.quality_panel import QualityPanel
 
@@ -4363,7 +4371,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _execute_edit_command(self, command, selected_position=None):
         """Refresh the editor after one undoable text operation."""
-        if self._is_translating():
+        if _is_window_translating(self):
             return False
         if command is None or not getattr(command, "changed", True):
             return False
@@ -4646,7 +4654,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_ass_info_styles(self, action, param):
         """Show ASS/SSA Script Info dialog."""
-        if not self.document or self._is_translating():
+        if not self.document or _is_window_translating(self):
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self._show_toast(_("This is only available for ASS/SSA files"))
@@ -4658,7 +4666,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_ass_styles(self, action, param):
         """Show ASS/SSA styles dialog."""
-        if not self.document or self._is_translating():
+        if not self.document or _is_window_translating(self):
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self._show_toast(_("This is only available for ASS/SSA files"))
@@ -4670,7 +4678,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_bulk_apply_style(self, action, param):
         """Bulk apply a style to multiple subtitles (ASS/SSA)."""
-        if not self.document or self._is_translating():
+        if not self.document or _is_window_translating(self):
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self._show_toast(_("This is only available for ASS/SSA files"))
@@ -4684,7 +4692,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_batch_style_props(self, action, param):
         """Batch-edit style definitions: font, colours, layout (ASS/SSA)."""
-        if not self.document or self._is_translating():
+        if not self.document or _is_window_translating(self):
             return
         if self.document.format not in (SubtitleFormat.ASS, SubtitleFormat.SSA):
             self._show_toast(_("This is only available for ASS/SSA files"))
@@ -6498,7 +6506,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
         immediately instead of waiting for the debounced subtitle redraw.
         """
         if (
-            self._is_translating()
+            _is_window_translating(self)
             or not self.document
             or not (0 <= position < len(self.document.entries))
         ):
@@ -6528,7 +6536,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_regions_adjusted(self, _player, updates):
         """Commit a multi-cue timeline drag as one composite undoable edit."""
-        if self._is_translating() or not self.document or not updates:
+        if _is_window_translating(self) or not self.document or not updates:
             return
         self.editor_panel.flush_pending_changes()
         cmds = []
@@ -6563,7 +6571,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _create_cue_with_range(self, start_ms: int, end_ms: int):
         """Create and select a cue spanning ``[start_ms, end_ms]`` sorted by start time."""
-        if self._is_translating() or not self.document:
+        if _is_window_translating(self) or not self.document:
             return
         self.editor_panel.flush_pending_changes()
         _reset_coalesce(self.command_manager)
@@ -6602,7 +6610,7 @@ class GsubWindow(SaveWorkflowMixin, TimingActionsMixin, Adw.ApplicationWindow):
 
     def _on_region_created(self, _player, start_ms: int, end_ms: int):
         """Create a new cue from a Shift+drag span on the timeline."""
-        if self._is_translating():
+        if _is_window_translating(self):
             return
         self._create_cue_with_range(start_ms, end_ms)
 
