@@ -518,6 +518,43 @@ def test_deepl_xml_mode_sets_outline_detection_false_and_non_splitting_tags(monk
     assert payload["text"] == ["<t0/>Hello &amp; Bye<t1/>", "<gt0/>World<gt2/>"]
 
 
+@pytest.mark.unit
+def test_deepl_xml_mode_escapes_literal_open_tags_and_excludes_from_non_splitting_tags(
+    monkeypatch,
+):
+    provider = DeepLProvider()
+    settings = TranslationSettings(provider="deepl", target_language="de")
+    captured_payloads: list[dict] = []
+
+    def _fake_urlopen(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8"))
+        captured_payloads.append(body)
+        return _FakeHTTPResponse(
+            {"translations": [{"text": text} for text in body["text"]]}
+        )
+
+    monkeypatch.setattr(providers_mod.urllib.request, "urlopen", _fake_urlopen)
+
+    # Collision-safe markup placeholders <gt0/>/<gt1/> alongside literal <t0>
+    cues_collision = [
+        CueInput(index=0, text="Press <t0> <gt0/>or<gt1/>wait"),
+    ]
+    out_collision = provider.translate_batch(cues_collision, settings, "deepl-key:fx")
+    assert out_collision == {0: "Press <t0> <gt0/>or<gt1/>wait"}
+    assert captured_payloads[0]["text"] == ["Press &lt;t0&gt; <gt0/>or<gt1/>wait"]
+    assert captured_payloads[0]["outline_detection"] is False
+    assert captured_payloads[0]["non_splitting_tags"] == ["gt0", "gt1"]
+
+    # Plain text with literal <t0> and no active placeholders omits non_splitting_tags
+    out_plain = provider.translate_batch(
+        [CueInput(index=1, text="Press <t0>")], settings, "deepl-key:fx"
+    )
+    assert out_plain == {1: "Press <t0>"}
+    assert captured_payloads[1]["text"] == ["Press &lt;t0&gt;"]
+    assert captured_payloads[1]["outline_detection"] is False
+    assert "non_splitting_tags" not in captured_payloads[1]
+
+
 # ---------------------------------------------------------------------------
 # #5 — LLM JSON extraction & Gemini 2.5 thinking parts
 # ---------------------------------------------------------------------------

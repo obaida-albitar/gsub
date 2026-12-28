@@ -45,7 +45,7 @@ _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _XML_PLACEHOLDER_SPLIT_RE = re.compile(r"(<[a-zA-Z]+\d+/>)")
-_XML_PLACEHOLDER_TAG_NAME_RE = re.compile(r"<([a-zA-Z]+\d+)/?>")
+_XML_PLACEHOLDER_TAG_NAME_RE = re.compile(r"<([a-zA-Z]+\d+)/>")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SENSITIVE_HEADER_NAMES = frozenset({"authorization", "x-goog-api-key"})
 
@@ -1148,11 +1148,11 @@ class DeepLProvider(TranslationProvider):
         return "\n".join(line for line in lines if line)
 
     @staticmethod
-    def _extract_placeholder_tag_names(cues: list[CueInput]) -> list[str]:
+    def _extract_placeholder_tag_names(escaped_texts: list[str]) -> list[str]:
         tags: set[str] = set()
-        for cue in cues:
-            if "<" in cue.text:
-                tags.update(_XML_PLACEHOLDER_TAG_NAME_RE.findall(cue.text))
+        for text in escaped_texts:
+            if "<" in text:
+                tags.update(_XML_PLACEHOLDER_TAG_NAME_RE.findall(text))
         return sorted(tags)
 
     def _build_payload(
@@ -1162,13 +1162,14 @@ class DeepLProvider(TranslationProvider):
         *,
         include_formality: bool = True,
     ) -> dict[str, Any]:
+        escaped_texts = [self._xml_escape_preserving_placeholders(c.text) for c in cues]
         payload: dict[str, Any] = {
-            "text": [self._xml_escape_preserving_placeholders(c.text) for c in cues],
+            "text": escaped_texts,
             "target_lang": self._map_target_lang(settings.target_language),
             "tag_handling": "xml",
             "outline_detection": False,
         }
-        non_splitting = self._extract_placeholder_tag_names(cues)
+        non_splitting = self._extract_placeholder_tag_names(escaped_texts)
         if non_splitting:
             payload["non_splitting_tags"] = non_splitting
         src = self._map_source_lang(settings.source_language)
