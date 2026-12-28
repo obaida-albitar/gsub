@@ -400,8 +400,12 @@ def test_async_multi_file_translation_and_undo_redo_roundtrip(monkeypatch, tmp_p
     assert dialog.get_can_close() is True
     assert dialog.provider_row.get_sensitive() is True
     assert dialog.close_button.get_sensitive() is True
-    assert dialog.translate_button.get_label() == "Translate 2 Files"
-    assert dialog.translate_button.has_css_class("suggested-action")
+    assert dialog.close_button.get_label() == "Done"
+    assert dialog.close_button.has_css_class("suggested-action")
+    assert dialog.translate_button.get_label() == "Translated"
+    assert not dialog.translate_button.has_css_class("suggested-action")
+    assert dialog.translate_button.get_sensitive() is False
+    assert dialog.start_translation() is False
     assert dialog.progress_bar.get_fraction() == pytest.approx(1.0)
 
     rows = dialog.get_file_status_rows()
@@ -829,4 +833,520 @@ def test_auth_error_stops_batch_translation_early(monkeypatch, tmp_path):
     assert cmd.changed is False
     assert summary["failed_files"] == 3
     assert len(summary["errors"]) == 3
+    assert dlg.translate_button.get_label() == "Retry Failed (3)"
+    assert dlg.translate_button.has_css_class("suggested-action")
+    assert dlg.close_button.get_label() == "Close"
+    assert not dlg.close_button.has_css_class("suggested-action")
+
+
+# --- Post-complete Done/Close primary & setting change re-enable (#5) -------
+
+
+def test_post_complete_all_succeeded_promotes_close_and_reenables_on_setting_change(
+    monkeypatch, tmp_path
+):
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+    store.set_api_key("deepl", "valid-deepl-key")
+
+    item1 = _make_item(["Hello"], "/tmp/ep01.srt")
+    item2 = _make_item(["World"], "/tmp/ep02.srt")
+    calls: list[tuple[str, str]] = []
+
+    class RecordingService:
+        def translate_document(self, doc, settings, **_kwargs):
+            calls.append((doc.file_path, settings.target_language))
+            return TranslationRunResult(
+                translations={0: f"[{settings.target_language}] {doc.entries[0].text}"}
+            )
+
+    completed = []
+    dlg = BatchTranslateDialog(
+        [item1, item2],
+        TranslationSettings(provider="google_free", target_language="fr"),
+        secret_store=store,
+        service=RecordingService(),
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+
+    assert dlg.start_translation() is True
+    assert _pump_until(lambda: len(completed) == 1)
+
+    # All files succeeded -> Done/Close becomes primary suggested-action, translate disabled.
+    assert dlg.close_button.get_label() == "Done"
+    assert dlg.close_button.has_css_class("suggested-action")
+    assert dlg.close_button.get_sensitive() is True
+    assert dlg.translate_button.get_label() == "Translated"
+    assert not dlg.translate_button.has_css_class("suggested-action")
+    assert dlg.translate_button.get_sensitive() is False
+
+    # Accidental click or start_translation() must NOT double-translate.
+    dlg.translate_button.emit("clicked")
+    assert dlg.start_translation() is False
+    assert len(calls) == 2
+
+    # Changing target language restores Translate button so user can re-run intentionally.
+    dlg.set_target_language("es")
+    assert dlg.translate_button.get_label() == "Translate 2 Files"
+    assert dlg.translate_button.has_css_class("suggested-action")
+    assert dlg.translate_button.get_sensitive() is True
+    assert dlg.close_button.get_label() == "Close"
+    assert not dlg.close_button.has_css_class("suggested-action")
+
+    # Intentional second run translates both files with new target language.
+    assert dlg.start_translation() is True
+    assert _pump_until(lambda: len(completed) == 2)
+    assert calls == [
+        ("/tmp/ep01.srt", "fr"),
+        ("/tmp/ep02.srt", "fr"),
+        ("/tmp/ep01.srt", "es"),
+        ("/tmp/ep02.srt", "es"),
+    ]
+    assert dlg.translate_button.get_sensitive() is False
+    assert dlg.close_button.get_label() == "Done"
+    assert dlg.close_button.has_css_class("suggested-action")
+
+    # Changing provider, skip_comments, rtl_polish, or context also restores button state.
+    dlg.set_selected_provider("deepl")
+    assert dlg.translate_button.get_label() == "Translate 2 Files"
+    assert dlg.translate_button.has_css_class("suggested-action")
+    assert dlg.translate_button.get_sensitive() is True
+    assert dlg.close_button.get_label() == "Close"
+    assert not dlg.close_button.has_css_class("suggested-action")
+
+
+def test_partial_failure_retry_failed_translates_only_failed_items(
+    monkeypatch, tmp_path
+):
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+
+    item1 = _make_item(["One"], "/tmp/ep01.srt")
+    item2 = _make_item(["Two"], "/tmp/ep02.srt")
+    item3 = _make_item(["Three"], "/tmp/ep03.srt")
+
+    attempts: list[str] = []
+    fail_item2 = {"value": True}
+
+    class FlakyService:
+        def translate_document(self, doc, settings, **_kwargs):
+            attempts.append(doc.file_path)
+            if doc is item2.document and fail_item2["value"]:
+                raise NetworkError("Temporary outage")
+            return TranslationRunResult(translations={0: f"[{settings.target_language}] {doc.entries[0].text}"})
+
+    completed = []
+    dlg = BatchTranslateDialog(
+        [item1, item2, item3],
+        TranslationSettings(provider="google_free", target_language="fr"),
+        secret_store=store,
+        service=FlakyService(),
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+
+    # First run: ep01 & ep03 succeed, ep02 fails.
+    assert dlg.start_translation() is True
+    assert _pump_until(lambda: len(completed) == 1)
+    assert attempts == ["/tmp/ep01.srt", "/tmp/ep02.srt", "/tmp/ep03.srt"]
+
+    assert dlg.translate_button.get_label() == "Retry Failed (1)"
+    assert dlg.translate_button.has_css_class("suggested-action")
+    assert dlg.translate_button.get_sensitive() is True
+    assert dlg.close_button.get_label() == "Close"
+    assert not dlg.close_button.has_css_class("suggested-action")
+
+    # Apply first run's command (ep01 and ep03).
+    completed[0][0].execute()
+    assert item1.document.entries[0].text == "[fr] One"
+    assert item2.document.entries[0].text == "Two"
+    assert item3.document.entries[0].text == "[fr] Three"
+
+    # Retry Failed: must translate ONLY ep02, leaving ep01 and ep03 untouched.
+    attempts.clear()
+    fail_item2["value"] = False
+    dlg.translate_button.emit("clicked")
+    assert _pump_until(lambda: len(completed) == 2)
+
+    assert attempts == ["/tmp/ep02.srt"]
+    retry_cmd, _st, retry_summary = completed[1]
+    assert retry_summary["total_files"] == 1
+    assert retry_summary["succeeded_files"] == 1
+    assert retry_summary["failed_files"] == 0
+    assert retry_cmd.changed_count == 1
+    assert retry_cmd.references_item(item2) is True
+    assert retry_cmd.references_item(item1) is False
+    assert retry_cmd.references_item(item3) is False
+
+    retry_cmd.execute()
+    assert item1.document.entries[0].text == "[fr] One"
+    assert item2.document.entries[0].text == "[fr] Two"
+    assert item3.document.entries[0].text == "[fr] Three"
+
+    # Already-succeeded rows kept their translated status and dialog is now Done.
+    rows = dlg.get_file_status_rows()
+    assert [r.get_subtitle() for r in rows] == [
+        "Translated 1 cue",
+        "Translated 1 cue",
+        "Translated 1 cue",
+    ]
+    assert dlg.close_button.get_label() == "Done"
+    assert dlg.close_button.has_css_class("suggested-action")
+    assert dlg.translate_button.get_label() == "Translated"
+    assert dlg.translate_button.get_sensitive() is False
+
+
+def test_cancelled_batch_offers_retry_remaining_for_untranslated_items(
+    monkeypatch, tmp_path
+):
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+
+    item1 = _make_item(["First"], "/tmp/ep01.srt")
+    item2 = _make_item(["Second"], "/tmp/ep02.srt")
+    item3 = _make_item(["Third"], "/tmp/ep03.srt")
+
+    attempts: list[str] = []
+    file1_started = threading.Event()
+    release_file1 = threading.Event()
+
+    class CancelThenSucceedService:
+        def translate_document(self, doc, settings, *, cancel_event=None, **_kwargs):
+            attempts.append(doc.file_path)
+            if doc is item1.document:
+                file1_started.set()
+                release_file1.wait(timeout=3.0)
+            return TranslationRunResult(translations={0: f"[es] {doc.entries[0].text}"})
+
+    completed = []
+    dlg = BatchTranslateDialog(
+        [item1, item2, item3],
+        TranslationSettings(provider="google_free", target_language="es"),
+        secret_store=store,
+        service=CancelThenSucceedService(),
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+
+    assert dlg.start_translation() is True
+    assert file1_started.wait(timeout=2.0)
+    dlg.cancel()
+    release_file1.set()
+    assert _pump_until(lambda: len(completed) == 1)
+
+    assert attempts == ["/tmp/ep01.srt"]
+    assert dlg.translate_button.get_label() == "Retry Remaining (2)"
+    assert dlg.translate_button.has_css_class("suggested-action")
+    assert dlg.close_button.get_label() == "Close"
+    assert not dlg.close_button.has_css_class("suggested-action")
+
+    # Clicking Retry Remaining translates only ep02 & ep03.
+    attempts.clear()
+    dlg.translate_button.emit("clicked")
+    assert _pump_until(lambda: len(completed) == 2)
+
+    assert attempts == ["/tmp/ep02.srt", "/tmp/ep03.srt"]
+    assert dlg.close_button.get_label() == "Done"
+    assert dlg.close_button.has_css_class("suggested-action")
+    assert dlg.translate_button.get_sensitive() is False
+
+    # Changing target language in retry mode resets back to full Translate N Files.
+    dlg.set_target_language("de")
+    assert dlg.translate_button.get_label() == "Translate 3 Files"
+    assert dlg.translate_button.has_css_class("suggested-action")
+    assert dlg.translate_button.get_sensitive() is True
+
+
+# --- Progress cancelling guard & completed+failed consistency (#11a, #11b) --
+
+
+def test_cancelling_status_not_overwritten_by_queued_overall_progress(
+    monkeypatch, tmp_path
+):
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+    item1 = _make_item(["Line 1", "Line 2"], "/tmp/ep01.srt")
+
+    in_worker = threading.Event()
+    proceed_after_cancel = threading.Event()
+
+    class ProgressAfterCancelService:
+        def translate_document(self, doc, settings, *, on_progress=None, **_kwargs):
+            in_worker.set()
+            proceed_after_cancel.wait(timeout=3.0)
+            if on_progress is not None:
+                on_progress(
+                    TranslationProgress(
+                        completed=1,
+                        total=2,
+                        failed=0,
+                        skipped=0,
+                        current_batch=1,
+                        total_batches=2,
+                        message="Stale worker progress message",
+                    )
+                )
+            return TranslationRunResult(translations={0: "Ligne 1"}, cancelled=True)
+
+    completed = []
+    dlg = BatchTranslateDialog(
+        [item1],
+        TranslationSettings(provider="google_free", target_language="fr"),
+        secret_store=store,
+        service=ProgressAfterCancelService(),
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+
+    assert dlg.start_translation() is True
+    assert in_worker.wait(timeout=2.0)
+
+    dlg.cancel()
+    assert dlg.status_label.get_text() == "Cancelling after current step…"
+
+    # Simulate a late queued overall progress callback arriving while still cancelling.
+    dlg._on_overall_progress(dlg._run_id, 0.5, "File 1 of 1: ep01.srt — Translating…")
+    assert dlg.status_label.get_text() == "Cancelling after current step…"
+
+    proceed_after_cancel.set()
+    assert _pump_until(lambda: len(completed) == 1)
+    assert "Stale worker progress message" not in dlg.status_label.get_text()
+    assert "Cancelled" in dlg.status_label.get_text()
+
+
+def test_row_progress_text_counts_completed_plus_failed_consistently(
+    monkeypatch, tmp_path
+):
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+    item1 = _make_item([f"Line {i}" for i in range(40)], "/tmp/ep01.srt")
+
+    progress_emitted = threading.Event()
+    allow_finish = threading.Event()
+
+    class FailedBatchProgressService:
+        def translate_document(self, doc, settings, *, on_progress=None, **_kwargs):
+            if on_progress is not None:
+                on_progress(
+                    TranslationProgress(
+                        completed=0,
+                        total=40,
+                        failed=20,
+                        skipped=0,
+                        current_batch=1,
+                        total_batches=2,
+                        message="Completed batch 1 of 2.",
+                    )
+                )
+            progress_emitted.set()
+            allow_finish.wait(timeout=3.0)
+            return TranslationRunResult(
+                translations={i: f"T{i}" for i in range(20, 40)},
+                errors={i: "Batch 1 failed" for i in range(20)},
+            )
+
+    completed = []
+    dlg = BatchTranslateDialog(
+        [item1],
+        TranslationSettings(provider="google_free", target_language="fr"),
+        secret_store=store,
+        service=FailedBatchProgressService(),
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+
+    assert dlg.start_translation() is True
+    assert progress_emitted.wait(timeout=2.0)
+
+    # Pump main loop until the row subtitle reflects the progress callback.
+    rows = dlg.get_file_status_rows()
+    assert _pump_until(lambda: "(20/40)" in (rows[0].get_subtitle() or ""))
+    assert rows[0].get_subtitle() == "Translating… (20/40)"
+    assert dlg.progress_bar.get_fraction() == pytest.approx(0.5)
+
+    allow_finish.set()
+    assert _pump_until(lambda: len(completed) == 1)
+    # Partial failure file is retryable via Retry Failed (1).
+    assert dlg.translate_button.get_label() == "Retry Failed (1)"
+    assert dlg.translate_button.has_css_class("suggested-action")
+
+
+# --- Mid-file AuthError preserves completed batch translations (#11c) -------
+
+
+def test_mid_file_auth_error_preserves_completed_batch_and_retries_remaining_cues(
+    monkeypatch, tmp_path
+):
+    from gsub.translation.models import AuthError
+    from gsub.translation.providers import GoogleFreeProvider
+    from gsub.translation.service import TranslationService
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+
+    item1 = _make_item(
+        ["Hello {\\b1}Batch1-A{\\b0}", "Batch1-B", "Batch2-C", "Batch2-D"],
+        "/tmp/ep01.ass",
+        fmt=SubtitleFormat.ASS,
+    )
+    item2 = _make_item(["Second file"], "/tmp/ep02.srt")
+
+    batch_calls: list[list[int]] = []
+    auth_fail_on_second_batch = {"active": True}
+
+    def _fake_translate_batch(self, cues, settings, api_key="", *, cancel_event=None):
+        indices = [c.index for c in cues]
+        batch_calls.append(indices)
+        if auth_fail_on_second_batch["active"] and len(batch_calls) == 2:
+            raise AuthError("Token expired mid-file (401)")
+        return {c.index: f"مرحبا {c.text}" for c in cues}
+
+    monkeypatch.setattr(GoogleFreeProvider, "translate_batch", _fake_translate_batch)
+
+    completed = []
+    dlg = BatchTranslateDialog(
+        [item1, item2],
+        TranslationSettings(
+            provider="google_free",
+            target_language="ar",
+            batch_size=2,
+            apply_rtl_polish=True,
+        ),
+        secret_store=store,
+        service=TranslationService(secret_store=store),
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+
+    assert dlg.start_translation() is True
+    assert _pump_until(lambda: len(completed) == 1)
+
+    # Batch 1 succeeded, batch 2 raised AuthError -> file 2 was not attempted.
+    assert batch_calls == [[0, 1], [2, 3]]
+    cmd1, _st1, summary1 = completed[0]
+    assert cmd1.changed is True
+    assert cmd1.changed_count == 1
+    assert cmd1.applied_count == 2
+    assert summary1["translated_files"] == 1
+    assert summary1["translated_cues"] == 2
+    assert summary1["failed_files"] == 2
+
+    rows = dlg.get_file_status_rows()
+    assert "Token expired mid-file (401)" in (rows[0].get_subtitle() or "")
+    assert "2 cues translated" in (rows[0].get_subtitle() or "")
+    assert "Token expired mid-file (401)" in (rows[1].get_subtitle() or "")
+    assert dlg.translate_button.get_label() == "Retry Failed (2)"
+
+    # Apply batch 1's preserved translations (including ASS RTL style encoding) and verify undo/redo.
+    manager = CommandManager()
+    manager.execute(cmd1)
+    assert "مرحبا" in item1.document.entries[0].text
+    assert "{\\b1}" in item1.document.entries[0].text
+    assert item1.document.entries[1].text.startswith("مرحبا Batch1-B")
+    assert item1.document.entries[2].text == "Batch2-C"
+    assert item1.document.entries[3].text == "Batch2-D"
+    assert item1.document.styles[0].encoding == -1
+    assert item2.document.entries[0].text == "Second file"
+
+    # Fix auth and click Retry Failed (2): ep01 translates ONLY remaining cues [2, 3], plus ep02!
+    batch_calls.clear()
+    auth_fail_on_second_batch["active"] = False
+    dlg.translate_button.emit("clicked")
+    assert _pump_until(lambda: len(completed) == 2)
+
+    assert batch_calls == [[2, 3], [0]]
+    cmd2, _st2, summary2 = completed[1]
+    assert cmd2.changed is True
+    assert cmd2.changed_count == 2
+    assert cmd2.applied_count == 3
+    assert summary2["failed_files"] == 0
+
+    manager.execute(cmd2)
+    assert "مرحبا" in item1.document.entries[0].text
+    assert item1.document.entries[2].text.startswith("مرحبا Batch2-C")
+    assert item1.document.entries[3].text.startswith("مرحبا Batch2-D")
+    assert item2.document.entries[0].text.startswith("مرحبا Second file")
+
+    assert dlg.close_button.get_label() == "Done"
+    assert dlg.close_button.has_css_class("suggested-action")
+    assert dlg.translate_button.get_sensitive() is False
+
+
+# --- cancel_and_invalidate() blocks all late callbacks (#1) -----------------
+
+
+def test_cancel_and_invalidate_ignores_all_late_callbacks(monkeypatch, tmp_path):
+    from gsub.widgets.batch_translate_dialog import BatchTranslateDialog
+
+    _clear_provider_env(monkeypatch)
+    store = _make_store(tmp_path)
+    item1 = _make_item(["Hello"], "/tmp/ep01.srt")
+
+    completed = []
+    dlg = BatchTranslateDialog(
+        [item1],
+        TranslationSettings(provider="google_free", target_language="es"),
+        secret_store=store,
+        on_complete=lambda cmd, st, summary: completed.append((cmd, st, summary)),
+    )
+
+    cancel_ev = threading.Event()
+    dlg._running = True
+    dlg._cancel_event = cancel_ev
+    old_run_id = dlg._run_id
+    initial_status = dlg.status_label.get_text()
+    initial_row_sub = dlg.get_file_status_rows()[0].get_subtitle()
+
+    dlg.cancel_and_invalidate()
+
+    assert dlg._invalidated is True
+    assert dlg._run_id == old_run_id + 1
+    assert cancel_ev.is_set() is True
+    assert dlg.is_running() is False
+    assert dlg.start_translation() is False
+
+    # Late callbacks with BOTH old_run_id and current _run_id must be ignored.
+    for rid in (old_run_id, dlg._run_id):
+        assert dlg._on_overall_progress(rid, 0.75, "Late progress") == GLib.SOURCE_REMOVE
+        assert (
+            dlg._on_file_status_update(rid, 0, "translated", "Late row status")
+            == GLib.SOURCE_REMOVE
+        )
+        assert (
+            dlg._on_worker_finished(
+                rid,
+                [(item1, {0: "Hola"}, [])],
+                TranslationSettings(provider="google_free", target_language="es"),
+                {
+                    "total_files": 1,
+                    "succeeded_files": 1,
+                    "failed_files": 0,
+                    "cancelled_files": 0,
+                    "skipped_files": 0,
+                    "translated_files": 1,
+                    "translated_cues": 1,
+                    "failed_cues": 0,
+                    "skipped_cues": 0,
+                    "cancelled": False,
+                    "errors": {},
+                    "provider": "google_free",
+                    "source_language": "auto",
+                    "target_language": "es",
+                },
+                {0: "translated"},
+                {0: {0}},
+            )
+            == GLib.SOURCE_REMOVE
+        )
+
+    assert dlg.status_label.get_text() == initial_status
+    assert dlg.get_file_status_rows()[0].get_subtitle() == initial_row_sub
+    assert completed == []
+    assert item1.document.entries[0].text == "Hello"
 
