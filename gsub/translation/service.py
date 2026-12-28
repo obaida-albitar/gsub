@@ -23,6 +23,7 @@ from gsub.translation.models import (
     CueInput,
     CueStatus,
     LANGUAGES,
+    RateLimitError,
     TranslationCancelledError,
     TranslationError,
     TranslationProgress,
@@ -479,9 +480,8 @@ class TranslationService:
                 )
             return result
 
-        rtl_target = settings.apply_rtl_polish and is_rtl_language(
-            settings.target_language
-        )
+        is_rtl_target = is_rtl_language(settings.target_language)
+        apply_rtl = settings.apply_rtl_polish and is_rtl_target
 
         for batch_num, batch in enumerate(batches, start=1):
             if cancel_event is not None and cancel_event.is_set():
@@ -517,7 +517,33 @@ class TranslationService:
                 break
             except AuthError:
                 raise
+            except RateLimitError as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    result.cancelled = True
+                    break
+                err_msg = str(exc).strip() or "Provider rate limit exceeded."
+                for idx, _cue_input, _protected in batch:
+                    batch_errors[idx] = err_msg
+                result.errors.update(batch_errors)
+                if on_batch_done is not None:
+                    on_batch_done({}, batch_errors)
+                if on_progress is not None:
+                    on_progress(
+                        TranslationProgress(
+                            completed=len(result.translations),
+                            total=total,
+                            failed=len(result.errors),
+                            skipped=len(result.skipped),
+                            current_batch=batch_num,
+                            total_batches=total_batches,
+                            message=f"Stopped due to rate limit: {err_msg}",
+                        )
+                    )
+                break
             except TranslationError as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    result.cancelled = True
+                    break
                 err_msg = str(exc)
                 for idx, _cue_input, _protected in batch:
                     batch_errors[idx] = err_msg
@@ -525,6 +551,9 @@ class TranslationService:
                 if on_batch_done is not None:
                     on_batch_done({}, batch_errors)
             else:
+                if cancel_event is not None and cancel_event.is_set():
+                    result.cancelled = True
+                    break
                 for idx, _cue_input, protected in batch:
                     if idx not in raw_translations:
                         batch_errors[idx] = (
@@ -532,7 +561,7 @@ class TranslationService:
                         )
                         continue
                     restored = restore_markup(raw_translations[idx], protected)
-                    if rtl_target:
+                    if apply_rtl:
                         restored = post_process_rtl(
                             restored, fmt, settings.target_language
                         )
@@ -556,7 +585,7 @@ class TranslationService:
                     )
                 )
 
-        if fmt in _ASS_FORMATS and rtl_target and result.translations:
+        if fmt in _ASS_FORMATS and is_rtl_target and result.translations:
             seen_styles: set[str] = set()
             rtl_styles: list[str] = []
             for idx in sorted(result.translations):

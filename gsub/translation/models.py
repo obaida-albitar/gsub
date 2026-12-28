@@ -192,8 +192,8 @@ class TranslationSettings:
     source_language: str = "auto"
     target_language: str = "en"
     openai_preset: str = "openai"
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-4o-mini"
+    openai_base_url: str = None  # type: ignore[assignment]
+    openai_model: str = None  # type: ignore[assignment]
     gemini_model: str = "gemini-2.5-flash"
     deepl_use_free_api: bool = True
     deepl_formality: str = "default"

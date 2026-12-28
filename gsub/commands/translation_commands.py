@@ -24,7 +24,6 @@ class TranslateEntriesCommand(Command):
         description: Optional[str] = None,
     ) -> None:
         self.document = document
-        self._before_doc_modified: bool = document.modified
         self._text_changes: dict[int, tuple[str, str]] = {}
         self._style_encoding_changes: dict[str, tuple[int, int]] = {}
 
@@ -37,9 +36,13 @@ class TranslateEntriesCommand(Command):
                     self._text_changes[idx] = (old_text, new_text)
 
         if rtl_style_names and document.format in _ASS_FORMATS:
-            target_names = set(rtl_style_names)
-            for style in document.styles:
-                if style.name in target_names and style.encoding != -1:
+            seen_names: set[str] = set()
+            for style_name in rtl_style_names:
+                if style_name in seen_names:
+                    continue
+                seen_names.add(style_name)
+                style = document.get_style_by_name(style_name)
+                if style is not None and style.encoding != -1:
                     self._style_encoding_changes[style.name] = (style.encoding, -1)
 
         if description:
@@ -95,7 +98,7 @@ class TranslateEntriesCommand(Command):
             style = self.document.get_style_by_name(style_name)
             if style is not None:
                 style.encoding = old_enc
-        self.document.modified = self._before_doc_modified
+        self.document.modified = True
 
     def description(self) -> str:
         return self._description
@@ -223,10 +226,18 @@ class BatchTranslateCommand(Command):
 
     def undo(self) -> None:
         for change in reversed(self._changes):
+            was_saved = not change.item.document.modified or (
+                hasattr(change.item, "modified") and not change.item.modified
+            )
             change.command.undo()
-            change.item.document.modified = change.before_doc_modified
-            if hasattr(change.item, "modified"):
-                change.item.modified = change.before_item_modified
+            if was_saved:
+                change.item.document.modified = True
+                if hasattr(change.item, "modified"):
+                    change.item.modified = True
+            else:
+                change.item.document.modified = change.before_doc_modified
+                if hasattr(change.item, "modified"):
+                    change.item.modified = change.before_item_modified
 
     def description(self) -> str:
         if self._custom_description:

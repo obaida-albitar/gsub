@@ -221,6 +221,50 @@ def test_translation_settings_coercion_and_roundtrip():
     assert TranslationSettings(timeout_seconds=999).timeout_seconds == 300
 
 
+@pytest.mark.unit
+def test_translation_settings_preset_defaults_when_url_or_model_omitted():
+    for preset_id, preset in OPENAI_COMPAT_PRESETS.items():
+        direct = TranslationSettings(openai_preset=preset_id)
+        assert direct.openai_preset == preset_id
+        assert direct.openai_base_url == preset.base_url
+        assert direct.openai_model == preset.default_model
+
+        loaded = TranslationSettings.from_dict({"openai_preset": preset_id})
+        assert loaded.openai_preset == preset_id
+        assert loaded.openai_base_url == preset.base_url
+        assert loaded.openai_model == preset.default_model
+
+    # Explicit None values in from_dict also resolve to preset defaults
+    from_none = TranslationSettings.from_dict(
+        {
+            "openai_preset": "ollama",
+            "openai_base_url": None,
+            "openai_model": None,
+        }
+    )
+    assert from_none.openai_base_url == "http://localhost:11434/v1"
+    assert from_none.openai_model == "llama3.2"
+
+    # Explicit overrides (including empty strings) are preserved verbatim
+    custom_ollama = TranslationSettings(
+        openai_preset="ollama",
+        openai_base_url="http://192.168.1.10:11434/v1/",
+        openai_model="qwen2.5",
+    )
+    assert custom_ollama.openai_base_url == "http://192.168.1.10:11434/v1"
+    assert custom_ollama.openai_model == "qwen2.5"
+    assert TranslationSettings.from_dict(custom_ollama.to_dict()) == custom_ollama
+
+    explicit_blank = TranslationSettings(
+        openai_preset="openai",
+        openai_base_url="",
+        openai_model="",
+    )
+    assert explicit_blank.openai_base_url == ""
+    assert explicit_blank.openai_model == ""
+    assert TranslationSettings.from_dict(explicit_blank.to_dict()) == explicit_blank
+
+
 # ---------------------------------------------------------------------------
 # Markup protection, cue filtering, and RTL polish
 # ---------------------------------------------------------------------------
@@ -1450,6 +1494,222 @@ def test_translation_service_partial_batch_error_preserves_succeeded(monkeypatch
     assert callbacks[1][0] == {} and 1 in callbacks[1][1]
 
 
+@pytest.mark.unit
+def test_translation_service_cancel_during_final_or_only_batch(monkeypatch):
+    # 1. Single/only batch cancelled while provider.translate_batch is running
+    doc_single = SubtitleDocument(format=SubtitleFormat.SRT)
+    doc_single.entries = [_make_entry(1, 0, 1000, "Only line")]
+
+    class _CancelMidCallProvider:
+        id = "fake"
+        display_name = "Fake"
+
+        def requires_api_key(self, settings):
+            return False
+
+        def translate_batch(self, cues, settings, api_key="", *, cancel_event=None):
+            assert cancel_event is not None
+            cancel_event.set()
+            return {c.index: f"es:{c.text}" for c in cues}
+
+    monkeypatch.setattr(
+        "gsub.translation.service.get_provider",
+        lambda pid: _CancelMidCallProvider(),
+    )
+    service = TranslationService()
+    batch_callbacks: list[tuple[dict[int, str], dict[int, str]]] = []
+    res_single = service.translate_document(
+        doc_single,
+        TranslationSettings(provider="google_free", target_language="es", batch_size=20),
+        cancel_event=threading.Event(),
+        on_batch_done=lambda tr, err: batch_callbacks.append((dict(tr), dict(err))),
+    )
+    assert res_single.cancelled is True
+    assert res_single.translations == {}
+    assert res_single.errors == {}
+    assert batch_callbacks == []
+
+    # 2. Multi-batch: batch 1 completes, batch 2 (final) is cancelled during call
+    doc_multi = SubtitleDocument(format=SubtitleFormat.SRT)
+    doc_multi.entries = [
+        _make_entry(1, 0, 1000, "First"),
+        _make_entry(2, 1000, 2000, "Second"),
+    ]
+    call_num = {"n": 0}
+
+    class _CancelOnFinalBatchProvider:
+        id = "fake"
+        display_name = "Fake"
+
+        def requires_api_key(self, settings):
+            return False
+
+        def translate_batch(self, cues, settings, api_key="", *, cancel_event=None):
+            call_num["n"] += 1
+            if call_num["n"] == 2 and cancel_event is not None:
+                cancel_event.set()
+            return {c.index: f"es:{c.text}" for c in cues}
+
+    monkeypatch.setattr(
+        "gsub.translation.service.get_provider",
+        lambda pid: _CancelOnFinalBatchProvider(),
+    )
+    multi_callbacks: list[tuple[dict[int, str], dict[int, str]]] = []
+    res_multi = service.translate_document(
+        doc_multi,
+        TranslationSettings(provider="google_free", target_language="es", batch_size=1),
+        cancel_event=threading.Event(),
+        on_batch_done=lambda tr, err: multi_callbacks.append((dict(tr), dict(err))),
+    )
+    assert res_multi.cancelled is True
+    assert res_multi.translations == {0: "es:First"}
+    assert 1 not in res_multi.translations
+    assert res_multi.errors == {}
+    assert multi_callbacks == [({0: "es:First"}, {})]
+
+    # 3. Cancelled while provider raises a non-cancel TranslationError
+    class _CancelThenErrorProvider:
+        id = "fake"
+        display_name = "Fake"
+
+        def requires_api_key(self, settings):
+            return False
+
+        def translate_batch(self, cues, settings, api_key="", *, cancel_event=None):
+            if cancel_event is not None:
+                cancel_event.set()
+            raise NetworkError("Interrupted")
+
+    monkeypatch.setattr(
+        "gsub.translation.service.get_provider",
+        lambda pid: _CancelThenErrorProvider(),
+    )
+    err_callbacks: list[tuple[dict[int, str], dict[int, str]]] = []
+    res_err = service.translate_document(
+        doc_single,
+        TranslationSettings(provider="google_free", target_language="es"),
+        cancel_event=threading.Event(),
+        on_batch_done=lambda tr, err: err_callbacks.append((dict(tr), dict(err))),
+    )
+    assert res_err.cancelled is True
+    assert res_err.translations == {}
+    assert res_err.errors == {}
+    assert err_callbacks == []
+
+
+@pytest.mark.unit
+def test_translation_service_rate_limit_stops_remaining_batches(monkeypatch):
+    doc = SubtitleDocument(format=SubtitleFormat.ASS)
+    doc.styles = [ASSStyle(name="Default", encoding=1)]
+    doc.entries = [
+        _make_entry(1, 0, 1000, r"Hello {\i1}world{\i0}", style="Default"),
+        _make_entry(2, 1000, 2000, "Line 2", style="Default"),
+        _make_entry(3, 2000, 3000, "Line 3", style="Default"),
+        _make_entry(4, 3000, 4000, "Line 4", style="Default"),
+        _make_entry(5, 4000, 5000, "Line 5", style="Default"),
+        _make_entry(6, 5000, 6000, "Line 6", style="Default"),
+    ]
+
+    seen_batches: list[list[int]] = []
+
+    class _RateLimitingProvider:
+        id = "fake"
+        display_name = "Fake"
+
+        def requires_api_key(self, settings):
+            return False
+
+        def translate_batch(self, cues, settings, api_key="", *, cancel_event=None):
+            seen_batches.append([c.index for c in cues])
+            if len(seen_batches) == 1:
+                return {
+                    0: "مرحبا <t0/>بالعالم<t1/>",
+                    1: "سطر 2",
+                }
+            raise RateLimitError("Rate limit exceeded (HTTP 429)", retry_after=30.0)
+
+    monkeypatch.setattr(
+        "gsub.translation.service.get_provider",
+        lambda pid: _RateLimitingProvider(),
+    )
+
+    service = TranslationService()
+    batch_callbacks: list[tuple[dict[int, str], dict[int, str]]] = []
+    progress_events = []
+
+    res = service.translate_document(
+        doc,
+        TranslationSettings(provider="google_free", target_language="ar", batch_size=2),
+        on_batch_done=lambda tr, err: batch_callbacks.append((dict(tr), dict(err))),
+        on_progress=progress_events.append,
+    )
+
+    # Stopped immediately after batch 2; batch 3 ([4, 5]) was NEVER requested!
+    assert seen_batches == [[0, 1], [2, 3]]
+    assert res.cancelled is False
+    assert set(res.translations.keys()) == {0, 1}
+    assert set(res.errors.keys()) == {2, 3}
+    assert all("Rate limit" in msg for msg in res.errors.values())
+    assert 4 not in res.errors and 5 not in res.errors
+    assert len(batch_callbacks) == 2
+    assert set(batch_callbacks[0][0].keys()) == {0, 1}
+    assert batch_callbacks[1][0] == {} and set(batch_callbacks[1][1].keys()) == {2, 3}
+    assert any("rate limit" in p.message.lower() for p in progress_events)
+    # ASS RTL style detection still ran for the preserved batch 1 translations!
+    assert res.rtl_style_names == ["Default"]
+
+
+@pytest.mark.unit
+def test_translation_service_rtl_style_detection_independent_of_apply_rtl_polish(monkeypatch):
+    doc = SubtitleDocument(format=SubtitleFormat.ASS)
+    doc.styles = [ASSStyle(name="Default", encoding=1)]
+    doc.entries = [
+        _make_entry(1, 0, 2000, r"Hello {\i1}world{\i0}!", style="Default"),
+    ]
+
+    class _InlineTagProvider:
+        id = "fake"
+        display_name = "Fake"
+
+        def requires_api_key(self, settings):
+            return False
+
+        def translate_batch(self, cues, settings, api_key="", *, cancel_event=None):
+            if is_rtl_language(settings.target_language):
+                return {0: "!مرحبا <t0/>بالعالم<t1/>"}
+            return {0: "!Bonjour <t0/>le monde<t1/>"}
+
+    monkeypatch.setattr(
+        "gsub.translation.service.get_provider",
+        lambda pid: _InlineTagProvider(),
+    )
+
+    service = TranslationService()
+
+    # apply_rtl_polish=False skips post_process_rtl but STILL detects ASS Encoding=-1!
+    res_no_polish = service.translate_document(
+        doc,
+        TranslationSettings(
+            provider="google_free",
+            target_language="ar",
+            apply_rtl_polish=False,
+        ),
+    )
+    assert res_no_polish.translations[0] == r"!مرحبا {\i1}بالعالم{\i0}"
+    assert res_no_polish.rtl_style_names == ["Default"]
+
+    # Non-RTL target does not flag RTL styles even with inline tags
+    res_ltr = service.translate_document(
+        doc,
+        TranslationSettings(
+            provider="google_free",
+            target_language="fr",
+            apply_rtl_polish=True,
+        ),
+    )
+    assert res_ltr.rtl_style_names == []
+
+
 # ---------------------------------------------------------------------------
 # Commands (Single & Batch)
 # ---------------------------------------------------------------------------
@@ -1489,7 +1749,7 @@ def test_translate_entries_command_undo_redo_and_rtl_style():
     assert cm.undo() is True
     assert doc.entries[0].text == "Hello"
     assert doc.get_style_by_name("Default").encoding == 1
-    assert doc.modified is False
+    assert doc.modified is True
 
     assert cm.redo() is True
     assert doc.entries[0].text == "مرحبا"
@@ -1499,6 +1759,99 @@ def test_translate_entries_command_undo_redo_and_rtl_style():
     noop = TranslateEntriesCommand(doc, {0: "مرحبا"})
     assert noop.changed is False
     assert noop.applied_count == 0
+
+
+@pytest.mark.unit
+@pytest.mark.command
+def test_translate_entries_command_undo_after_save_keeps_document_modified():
+    doc = SubtitleDocument(format=SubtitleFormat.SRT)
+    doc.entries = [_make_entry(1, 0, 1000, "Hello")]
+    doc.modified = False  # Opened clean
+
+    cm = CommandManager()
+    cm.execute(TranslateEntriesCommand(doc, {0: "Bonjour"}))
+    assert doc.entries[0].text == "Bonjour"
+    assert doc.modified is True
+
+    # Simulate saving translated document to disk
+    doc.modified = False
+
+    # Undoing reverts in-memory text away from the saved file -> MUST be modified!
+    assert cm.undo() is True
+    assert doc.entries[0].text == "Hello"
+    assert doc.modified is True
+
+
+@pytest.mark.unit
+@pytest.mark.command
+def test_translate_entries_command_duplicate_ass_style_names_undo():
+    # First duplicate style has encoding=1, second has encoding=178.
+    # get_style_by_name("Default") always operates on styles[0].
+    doc = SubtitleDocument(format=SubtitleFormat.ASS)
+    doc.styles = [
+        ASSStyle(name="Default", encoding=1),
+        ASSStyle(name="Default", encoding=178),
+    ]
+    doc.entries = [_make_entry(1, 0, 1000, r"Hello {\i1}world{\i0}", style="Default")]
+
+    cm = CommandManager()
+    cmd = TranslateEntriesCommand(
+        doc,
+        {0: r"مرحبا {\i1}بالعالم{\i0}"},
+        rtl_style_names=["Default", "Default"],
+    )
+    cm.execute(cmd)
+    assert doc.styles[0].encoding == -1
+    assert doc.styles[1].encoding == 178
+
+    assert cm.undo() is True
+    assert doc.styles[0].encoding == 1
+    assert doc.styles[1].encoding == 178
+
+    # When the first duplicate style ALREADY has encoding=-1, do not record the
+    # second duplicate's encoding and corrupt styles[0] on undo.
+    doc2 = SubtitleDocument(format=SubtitleFormat.ASS)
+    doc2.styles = [
+        ASSStyle(name="Default", encoding=-1),
+        ASSStyle(name="Default", encoding=178),
+    ]
+    doc2.entries = [_make_entry(1, 0, 1000, "Hello", style="Default")]
+    noop_style_cmd = TranslateEntriesCommand(doc2, {}, rtl_style_names=["Default"])
+    assert noop_style_cmd.changed is False
+    assert doc2.styles[0].encoding == -1
+    assert doc2.styles[1].encoding == 178
+
+
+@pytest.mark.unit
+@pytest.mark.command
+def test_batch_translate_command_undo_after_save_keeps_modified():
+    doc1 = SubtitleDocument(format=SubtitleFormat.SRT)
+    doc1.entries = [_make_entry(1, 0, 1000, "One")]
+    item1 = _DummyBatchItem(document=doc1, modified=False, file_path="/tmp/ep1.srt")
+
+    doc2 = SubtitleDocument(format=SubtitleFormat.SRT)
+    doc2.entries = [_make_entry(1, 0, 1000, "Two")]
+    item2 = _DummyBatchItem(document=doc2, modified=False, file_path="/tmp/ep2.srt")
+
+    cm = CommandManager()
+    cmd = BatchTranslateCommand([(item1, {0: "Un"}), (item2, {0: "Deux"})])
+    cm.execute(cmd)
+    assert item1.modified is True and doc1.modified is True
+    assert item2.modified is True and doc2.modified is True
+
+    # Simulate saving item1 (both flags cleared), while item2 stays unsaved
+    item1.modified = False
+    doc1.modified = False
+
+    assert cm.undo() is True
+    assert doc1.entries[0].text == "One"
+    assert doc2.entries[0].text == "Two"
+    # Saved item MUST be marked modified after undo (in-memory differs from disk!)
+    assert item1.modified is True
+    assert doc1.modified is True
+    # Unsaved item cleanly returns to its pre-command unmodified state
+    assert item2.modified is False
+    assert doc2.modified is False
 
 
 @pytest.mark.unit
