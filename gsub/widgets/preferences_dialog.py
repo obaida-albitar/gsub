@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import weakref
 from typing import Callable, Optional
 
 import gi
@@ -92,6 +93,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
         "preferences-changed": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
     }
 
+    API_KEY_DEBOUNCE_MS = 350
+
     # General
     color_scheme_row = Gtk.Template.Child()
     default_new_format_row = Gtk.Template.Child()
@@ -166,6 +169,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         on_change: Optional[Callable[[AppPreferences], None]] = None,
         secret_store: Optional[SecretStore] = None,
         initial_page: Optional[str] = None,
+        initial_translation_provider: Optional[str] = None,
     ):
         super().__init__()
         self.parent_window = parent_window
@@ -180,6 +184,12 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._loading_api_key = False
         self._loaded_key_source: str = "none"
         self._loaded_key_text: str = ""
+        self._provider_preview_only: bool = False
+        self._api_key_debounce_id: int = 0
+        self._pending_api_key_provider: Optional[str] = None
+        self._pending_api_key_text: Optional[str] = None
+        self._closed: bool = False
+        self._parent_destroy_handler_id: Optional[int] = None
         self._testing_connection = False
         self._test_request_id = 0
         self._reset_dialog = None
@@ -219,6 +229,9 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
         self.set_preferences(self.preferences)
         self._connect_signals()
+
+        if initial_translation_provider:
+            self.select_translation_provider(initial_translation_provider, emit=False)
 
         if initial_page and initial_page in PREFERENCES_PAGE_NAMES:
             self.set_visible_page_name(initial_page)
@@ -343,7 +356,9 @@ class PreferencesDialog(Adw.PreferencesDialog):
             return _("Stored in local config file (0600 permissions)")
 
         active_settings = (
-            settings if settings is not None else self._build_translation_settings()
+            settings
+            if settings is not None
+            else self._build_translation_settings(use_visible_provider=True)
         )
         provider = get_provider(provider_id)
         if not provider.requires_api_key(active_settings):
@@ -392,8 +407,100 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self.test_connection_button.set_sensitive(True)
         self.test_connection_row.set_subtitle(_(_DEFAULT_TEST_SUBTITLE))
 
+    def select_translation_provider(
+        self,
+        provider_id: str,
+        *,
+        emit: bool = False,
+    ) -> bool:
+        """Select a translation provider in the UI.
+
+        When ``emit`` is ``False``, the dialog displays ``provider_id``'s
+        configuration rows and API key without firing ``_on_changed()`` or
+        overwriting the saved default provider in ``config.json``. Editing the
+        API key while previewing still saves that key for the visible provider
+        and notifies listeners without changing ``preferences.translation_settings.provider``.
+        """
+        if provider_id not in PROVIDER_ORDER:
+            return False
+
+        self.flush_pending_api_key()
+        idx = PROVIDER_ORDER.index(provider_id)
+        prev_loading = self._loading
+        self._loading = True
+        try:
+            if emit:
+                self._provider_preview_only = False
+            else:
+                self._provider_preview_only = (
+                    provider_id != self.preferences.translation_settings.provider
+                )
+            if int(self.translation_provider_row.get_selected()) != idx:
+                self.translation_provider_row.set_selected(idx)
+            self._update_translation_provider_ui(provider_id)
+            self._load_api_key_for_provider(
+                provider_id,
+                settings=self._build_translation_settings(use_visible_provider=True),
+            )
+            self._reset_test_connection_ui()
+        finally:
+            self._loading = prev_loading
+
+        if emit:
+            self._on_changed()
+        return True
+
+    def _cancel_pending_api_key(self) -> None:
+        if self._api_key_debounce_id:
+            GLib.source_remove(self._api_key_debounce_id)
+            self._api_key_debounce_id = 0
+        self._pending_api_key_provider = None
+        self._pending_api_key_text = None
+
+    def flush_pending_api_key(self, *, notify: bool = True) -> bool:
+        """Persist any debounced API key edit immediately.
+
+        Returns ``True`` if a pending edit was written to ``SecretStore``,
+        or ``False`` if no debounced edit was pending.
+        """
+        if self._api_key_debounce_id:
+            GLib.source_remove(self._api_key_debounce_id)
+            self._api_key_debounce_id = 0
+        provider_id = self._pending_api_key_provider
+        pending_text = self._pending_api_key_text
+        self._pending_api_key_provider = None
+        self._pending_api_key_text = None
+        if not provider_id or provider_id == "google_free" or pending_text is None:
+            return False
+
+        result = self.secret_store.set_api_key(provider_id, pending_text)
+        if provider_id == self._selected_provider_id():
+            self._loaded_key_text = pending_text
+            self._loaded_key_source = "none" if result == "cleared" else result
+            self.api_key_clear_button.set_sensitive(bool(pending_text))
+            self._update_api_key_status(
+                provider_id,
+                settings=self._build_translation_settings(use_visible_provider=True),
+            )
+        if notify:
+            if callable(self._on_change):
+                self._on_change(self.preferences)
+            self.emit("preferences-changed", self.preferences)
+        return True
+
+    def _on_api_key_debounce_timeout(self) -> bool:
+        self._api_key_debounce_id = 0
+        if self._closed:
+            self._pending_api_key_provider = None
+            self._pending_api_key_text = None
+            return GLib.SOURCE_REMOVE
+        self.flush_pending_api_key()
+        return GLib.SOURCE_REMOVE
+
     def set_preferences(self, prefs: AppPreferences) -> None:
         """Populate every widget from ``prefs`` without firing change callbacks."""
+        self._cancel_pending_api_key()
+        self._provider_preview_only = False
         self._loading = True
         try:
             self.preferences = prefs
@@ -551,30 +658,65 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self.check_overlaps_row.connect("notify::active", self._on_changed)
 
         self.connect("closed", self._on_dialog_closed)
+        self.connect("unrealize", self._on_dialog_unrealize)
+        self.connect("destroy", self._on_dialog_destroy)
+        if self.parent_window is not None and hasattr(self.parent_window, "connect"):
+            self_ref = weakref.ref(self)
+
+            def _on_parent_destroy(*_args) -> None:
+                dlg = self_ref()
+                if dlg is not None:
+                    dlg._parent_destroy_handler_id = None
+                    dlg._closed = True
+                    dlg._cancel_pending_api_key()
+                    dlg._test_request_id += 1
+                    dlg._testing_connection = False
+
+            self._parent_destroy_handler_id = self.parent_window.connect(
+                "destroy", _on_parent_destroy
+            )
+
         self.translation_provider_row.connect(
             "notify::selected", self._on_translation_provider_changed
         )
         self.openai_preset_row.connect(
             "notify::selected", self._on_openai_preset_changed
         )
-        self.openai_base_url_row.connect("notify::text", self._on_changed)
-        self.openai_model_row.connect("notify::text", self._on_changed)
-        self.gemini_model_row.connect("notify::text", self._on_changed)
-        self.deepl_free_api_row.connect("notify::active", self._on_changed)
+        self.openai_base_url_row.connect(
+            "notify::text", self._on_connection_setting_changed
+        )
+        self.openai_model_row.connect(
+            "notify::text", self._on_connection_setting_changed
+        )
+        self.gemini_model_row.connect(
+            "notify::text", self._on_connection_setting_changed
+        )
+        self.deepl_free_api_row.connect(
+            "notify::active", self._on_connection_setting_changed
+        )
         self.deepl_formality_row.connect("notify::selected", self._on_changed)
-        self.libretranslate_url_row.connect("notify::text", self._on_changed)
+        self.libretranslate_url_row.connect(
+            "notify::text", self._on_connection_setting_changed
+        )
         self.api_key_row.connect("notify::text", self._on_api_key_changed)
         self.api_key_clear_button.connect("clicked", self._on_clear_api_key_clicked)
         self.test_connection_button.connect("clicked", self._on_test_connection_clicked)
         self.default_source_lang_row.connect("notify::selected", self._on_changed)
         self.default_target_lang_row.connect("notify::selected", self._on_changed)
         self.batch_size_row.connect("notify::value", self._on_changed)
-        self.timeout_seconds_row.connect("notify::value", self._on_changed)
+        self.timeout_seconds_row.connect(
+            "notify::value", self._on_connection_setting_changed
+        )
         self.skip_comments_row.connect("notify::active", self._on_changed)
         self.rtl_polish_row.connect("notify::active", self._on_changed)
 
-    def _build_translation_settings(self) -> TranslationSettings:
-        provider_id = self._selected_provider_id()
+    def _build_translation_settings(
+        self, *, use_visible_provider: bool = False
+    ) -> TranslationSettings:
+        if use_visible_provider or not self._provider_preview_only:
+            provider_id = self._selected_provider_id()
+        else:
+            provider_id = self.preferences.translation_settings.provider
         preset_id = self._selected_openai_preset_id()
 
         formality_idx = int(self.deepl_formality_row.get_selected())
@@ -686,9 +828,20 @@ class PreferencesDialog(Adw.PreferencesDialog):
     def _on_translation_provider_changed(self, *_args) -> None:
         if self._loading:
             return
+        self.flush_pending_api_key(notify=False)
+        self._provider_preview_only = False
         provider_id = self._selected_provider_id()
         self._update_translation_provider_ui(provider_id)
-        self._load_api_key_for_provider(provider_id)
+        self._load_api_key_for_provider(
+            provider_id,
+            settings=self._build_translation_settings(use_visible_provider=True),
+        )
+        self._reset_test_connection_ui()
+        self._on_changed()
+
+    def _on_connection_setting_changed(self, *_args) -> None:
+        if self._loading:
+            return
         self._reset_test_connection_ui()
         self._on_changed()
 
@@ -715,22 +868,25 @@ class PreferencesDialog(Adw.PreferencesDialog):
             return
         text = self.api_key_row.get_text()
         cleaned = text.strip()
-        if cleaned == self._loaded_key_text:
-            return
-        result = self.secret_store.set_api_key(provider_id, cleaned)
-        self._loaded_key_text = cleaned
-        self._loaded_key_source = "none" if result == "cleared" else result
         self.api_key_clear_button.set_sensitive(bool(cleaned))
-        self._update_api_key_status(provider_id)
+        if cleaned == self._loaded_key_text:
+            self._cancel_pending_api_key()
+            return
         self._reset_test_connection_ui()
-        if callable(self._on_change):
-            self._on_change(self.preferences)
-        self.emit("preferences-changed", self.preferences)
+        self._pending_api_key_provider = provider_id
+        self._pending_api_key_text = cleaned
+        if self._api_key_debounce_id:
+            GLib.source_remove(self._api_key_debounce_id)
+        self._api_key_debounce_id = GLib.timeout_add(
+            self.API_KEY_DEBOUNCE_MS,
+            self._on_api_key_debounce_timeout,
+        )
 
     def _on_clear_api_key_clicked(self, *_args) -> None:
         provider_id = self._selected_provider_id()
         if provider_id == "google_free":
             return
+        self._cancel_pending_api_key()
         self.secret_store.delete_api_key(provider_id)
         self._loading_api_key = True
         try:
@@ -740,19 +896,52 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._loaded_key_text = ""
         self._loaded_key_source = "none"
         self.api_key_clear_button.set_sensitive(False)
-        self._update_api_key_status(provider_id)
+        self._update_api_key_status(
+            provider_id,
+            settings=self._build_translation_settings(use_visible_provider=True),
+        )
         self._reset_test_connection_ui()
         if callable(self._on_change):
             self._on_change(self.preferences)
         self.emit("preferences-changed", self.preferences)
 
+    def _disconnect_parent_destroy_guard(self) -> None:
+        handler_id = self._parent_destroy_handler_id
+        self._parent_destroy_handler_id = None
+        if (
+            handler_id is not None
+            and self.parent_window is not None
+            and hasattr(self.parent_window, "disconnect")
+        ):
+            try:
+                self.parent_window.disconnect(handler_id)
+            except Exception:
+                pass
+
     def _on_dialog_closed(self, *_args) -> None:
+        self._closed = True
+        self.flush_pending_api_key()
         self._test_request_id += 1
         self._testing_connection = False
+        self._disconnect_parent_destroy_guard()
+
+    def _on_dialog_unrealize(self, *_args) -> None:
+        self._closed = True
+        self.flush_pending_api_key(notify=False)
+        self._test_request_id += 1
+        self._testing_connection = False
+
+    def _on_dialog_destroy(self, *_args) -> None:
+        self._closed = True
+        self._cancel_pending_api_key()
+        self._test_request_id += 1
+        self._testing_connection = False
+        self._disconnect_parent_destroy_guard()
 
     def _on_test_connection_clicked(self, *_args) -> None:
         if self._testing_connection:
             return
+        self.flush_pending_api_key()
         self._test_request_id += 1
         request_id = self._test_request_id
         self._testing_connection = True
@@ -763,7 +952,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self.test_connection_spinner.set_visible(True)
         self.test_connection_row.set_subtitle(_("Testing connection…"))
 
-        settings = self._build_translation_settings()
+        settings = self._build_translation_settings(use_visible_provider=True)
         provider = get_provider(settings.provider)
         resolved_key = ""
         if settings.provider != "google_free":
@@ -821,9 +1010,10 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
         self.quality_error_label.set_visible(False)
         self.preferences = prefs
+        visible_provider = self._selected_provider_id()
         self._update_api_key_status(
-            prefs.translation_settings.provider,
-            settings=prefs.translation_settings,
+            visible_provider,
+            settings=self._build_translation_settings(use_visible_provider=True),
         )
         save_preferences(prefs, config_dir=self._config_dir)
         if callable(self._on_change):
@@ -874,6 +1064,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         dialog.present(parent)
 
     def _apply_reset_to_defaults(self) -> None:
+        self.flush_pending_api_key(notify=False)
         defaults = AppPreferences()
         self.set_preferences(defaults)
         save_preferences(defaults, config_dir=self._config_dir)
@@ -883,4 +1074,5 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self.add_toast(Adw.Toast.new(_("Preferences reset to defaults")))
 
     def present(self, parent=None) -> None:
+        self._closed = False
         super().present(parent or self.parent_window)

@@ -75,6 +75,7 @@ def _make_dialog(
     on_change=None,
     secret_store=None,
     initial_page=None,
+    initial_translation_provider=None,
 ):
     from gsub.widgets.preferences_dialog import PreferencesDialog
 
@@ -91,6 +92,7 @@ def _make_dialog(
         on_change=on_change,
         secret_store=store,
         initial_page=initial_page,
+        initial_translation_provider=initial_translation_provider,
     )
     return window, dlg, store
 
@@ -334,6 +336,7 @@ def test_save_and_load_translation_settings_never_leaks_api_key(tmp_path, monkey
         dlg.deepl_free_api_row.set_active(False)
         dlg.deepl_formality_row.set_selected(1)  # "more"
         dlg.api_key_row.set_text("deepl-secret-token-999")
+        assert dlg.flush_pending_api_key() is True
 
         # Select Japanese as source and Arabic as target.
         src_codes = [c for c, _ in dlg._source_lang_choices]
@@ -396,8 +399,11 @@ def test_secret_store_save_clear_switch_keyring_and_env_status(tmp_path, monkeyp
         assert dlg.api_key_clear_button.get_sensitive() is False
         assert dlg.translation_credentials_group.get_description() == "No API key saved"
 
-        # Save OpenAI key -> persisted to local fallback file with 0600 note.
+        # Save OpenAI key -> debounced until flushed, then persisted to local fallback file with 0600 note.
         dlg.api_key_row.set_text("sk-openai-abc")
+        assert dlg.api_key_clear_button.get_sensitive() is True
+        assert store.get_stored_key("openai_compat") == ("", "none")
+        assert dlg.flush_pending_api_key() is True
         assert store.get_stored_key("openai_compat") == ("sk-openai-abc", "file")
         assert dlg.api_key_clear_button.get_sensitive() is True
         assert (
@@ -410,6 +416,7 @@ def test_secret_store_save_clear_switch_keyring_and_env_status(tmp_path, monkeyp
         assert dlg.api_key_row.get_text() == ""
         assert store.get_stored_key("openai_compat") == ("sk-openai-abc", "file")
         dlg.api_key_row.set_text("gem-key-123")
+        assert dlg.flush_pending_api_key() is True
         assert store.get_stored_key("gemini") == ("gem-key-123", "file")
 
         # Switch to LibreTranslate -> optional for local servers when empty.
@@ -608,3 +615,397 @@ def test_reset_to_defaults_resets_translation_settings_but_keeps_keys(
         assert dlg.api_key_row.get_text() == "gem-keep-me"
     finally:
         win.destroy()
+
+
+@pytestmark_gtk
+def test_initial_translation_provider_previews_without_overwriting_saved_provider(
+    tmp_path, monkeypatch
+):
+    from gsub.preferences import save_preferences
+
+    monkeypatch.delenv("DEEPL_API_KEY", raising=False)
+    initial = AppPreferences(
+        translation_settings=TranslationSettings(provider="google_free")
+    )
+    save_preferences(initial, config_dir=str(tmp_path))
+
+    received: list[AppPreferences] = []
+    emitted: list[AppPreferences] = []
+    win, dlg, store = _make_dialog(
+        tmp_path,
+        prefs=initial,
+        on_change=received.append,
+        initial_page="translation",
+        initial_translation_provider="deepl",
+    )
+    dlg.connect("preferences-changed", lambda _d, p: emitted.append(p))
+    try:
+        # DeepL UI is displayed, but saved default provider is untouched and no change fired.
+        assert dlg.translation_provider_row.get_selected() == PROVIDER_ORDER.index("deepl")
+        assert dlg.deepl_free_api_row.get_visible() is True
+        assert dlg.deepl_formality_row.get_visible() is True
+        assert dlg.api_key_row.get_visible() is True
+        assert received == []
+        assert emitted == []
+        assert dlg.get_preferences().translation_settings.provider == "google_free"
+        assert (
+            load_preferences(config_dir=str(tmp_path)).translation_settings.provider
+            == "google_free"
+        )
+
+        # Typing & flushing a DeepL API key stores under "deepl" and notifies listeners
+        # without overwriting the saved default provider.
+        dlg.api_key_row.set_text("deepl-preview-key")
+        assert dlg.flush_pending_api_key() is True
+        assert store.get_stored_key("deepl") == ("deepl-preview-key", "file")
+        assert len(received) == 1
+        assert len(emitted) == 1
+        assert received[-1].translation_settings.provider == "google_free"
+        assert (
+            load_preferences(config_dir=str(tmp_path)).translation_settings.provider
+            == "google_free"
+        )
+
+        # Editing a DeepL-specific option while previewing persists that option
+        # without corrupting the saved default provider or credentials description.
+        dlg.deepl_free_api_row.set_active(False)
+        reloaded = load_preferences(config_dir=str(tmp_path)).translation_settings
+        assert reloaded.deepl_use_free_api is False
+        assert reloaded.provider == "google_free"
+        assert (
+            dlg.translation_credentials_group.get_description()
+            == "Stored in local config file (0600 permissions)"
+        )
+
+        # Test Connection tests the currently visible provider (DeepL) with its key.
+        test_calls: list[tuple[TranslationSettings, str]] = []
+
+        def fake_deepl_test(settings: TranslationSettings, api_key: str = ""):
+            test_calls.append((settings, api_key))
+            return True, "DeepL OK"
+
+        monkeypatch.setattr(PROVIDERS["deepl"], "test_connection", fake_deepl_test)
+        dlg.test_connection_button.emit("clicked")
+        _wait_until(lambda: not dlg._testing_connection)
+        assert len(test_calls) == 1
+        assert test_calls[0][0].provider == "deepl"
+        assert test_calls[0][0].deepl_use_free_api is False
+        assert test_calls[0][1] == "deepl-preview-key"
+
+        # Explicitly choosing another provider in the dropdown exits preview-only mode.
+        dlg.translation_provider_row.set_selected(PROVIDER_ORDER.index("openai_compat"))
+        assert dlg.get_preferences().translation_settings.provider == "openai_compat"
+        assert (
+            load_preferences(config_dir=str(tmp_path)).translation_settings.provider
+            == "openai_compat"
+        )
+    finally:
+        win.destroy()
+        _pump(10)
+
+
+@pytestmark_gtk
+def test_select_translation_provider_emit_false_and_true(tmp_path, monkeypatch):
+    from gsub.preferences import save_preferences
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    initial = AppPreferences(
+        translation_settings=TranslationSettings(provider="google_free")
+    )
+    save_preferences(initial, config_dir=str(tmp_path))
+
+    store = SecretStore(config_dir=str(tmp_path), enable_keyring=False)
+    store.set_api_key("openai_compat", "sk-existing-oai")
+
+    received: list[AppPreferences] = []
+    emitted: list[AppPreferences] = []
+    win, dlg, _store = _make_dialog(
+        tmp_path,
+        prefs=initial,
+        on_change=received.append,
+        secret_store=store,
+        initial_page="translation",
+    )
+    dlg.connect("preferences-changed", lambda _d, p: emitted.append(p))
+    try:
+        assert dlg.select_translation_provider("not-a-provider", emit=False) is False
+        assert received == []
+        assert emitted == []
+
+        assert dlg.select_translation_provider("openai_compat", emit=False) is True
+        assert dlg.translation_provider_row.get_selected() == PROVIDER_ORDER.index(
+            "openai_compat"
+        )
+        assert dlg.openai_base_url_row.get_visible() is True
+        assert dlg.api_key_row.get_text() == "sk-existing-oai"
+        assert received == []
+        assert emitted == []
+        assert dlg.get_preferences().translation_settings.provider == "google_free"
+        assert (
+            load_preferences(config_dir=str(tmp_path)).translation_settings.provider
+            == "google_free"
+        )
+
+        # Calling with emit=True clears preview-only mode and persists the selection.
+        assert dlg.select_translation_provider("openai_compat", emit=True) is True
+        assert len(received) == 1
+        assert len(emitted) == 1
+        assert received[-1].translation_settings.provider == "openai_compat"
+        assert (
+            load_preferences(config_dir=str(tmp_path)).translation_settings.provider
+            == "openai_compat"
+        )
+    finally:
+        win.destroy()
+
+
+@pytestmark_gtk
+@pytest.mark.parametrize(
+    ("provider_id", "mutate_row"),
+    [
+        ("openai_compat", lambda d: d.openai_base_url_row.set_text("https://example.invalid/v1")),
+        ("openai_compat", lambda d: d.openai_model_row.set_text("gpt-4.1-mini")),
+        ("gemini", lambda d: d.gemini_model_row.set_text("gemini-2.5-pro")),
+        ("deepl", lambda d: d.deepl_free_api_row.set_active(False)),
+        ("libretranslate", lambda d: d.libretranslate_url_row.set_text("http://localhost:5050")),
+        ("openai_compat", lambda d: d.timeout_seconds_row.set_value(95)),
+    ],
+)
+def test_editing_connection_settings_mid_test_invalidates_and_reenables_button(
+    tmp_path, monkeypatch, provider_id, mutate_row
+):
+    gate = threading.Event()
+    started = threading.Event()
+
+    def slow_test(_settings: TranslationSettings, _api_key: str = ""):
+        started.set()
+        gate.wait(timeout=2.0)
+        return True, "Stale success that must be ignored"
+
+    monkeypatch.setattr(PROVIDERS[provider_id], "test_connection", slow_test)
+
+    win, dlg, _store = _make_dialog(
+        tmp_path,
+        prefs=AppPreferences(
+            translation_settings=TranslationSettings(provider=provider_id)
+        ),
+        initial_page="translation",
+    )
+    try:
+        dlg.test_connection_button.emit("clicked")
+        assert started.wait(timeout=1.0)
+        assert dlg._testing_connection is True
+        assert dlg.test_connection_button.get_sensitive() is False
+        assert dlg.test_connection_spinner.get_visible() is True
+
+        # Editing the connection-affecting control immediately invalidates the test
+        # and re-enables the Test button without waiting for the worker.
+        mutate_row(dlg)
+        assert dlg._testing_connection is False
+        assert dlg.test_connection_button.get_sensitive() is True
+        assert dlg.test_connection_spinner.get_visible() is False
+        assert dlg.test_connection_icon.get_visible() is False
+        assert (
+            dlg.test_connection_row.get_subtitle()
+            == "Verify provider reachability and credentials"
+        )
+
+        # Let the stale worker finish and drain GLib idle callbacks; UI stays reset.
+        gate.set()
+        time.sleep(0.05)
+        _pump(40)
+        assert dlg.test_connection_button.get_sensitive() is True
+        assert dlg.test_connection_icon.get_visible() is False
+        assert (
+            dlg.test_connection_row.get_subtitle()
+            == "Verify provider reachability and credentials"
+        )
+    finally:
+        gate.set()
+        win.destroy()
+        _pump(10)
+
+
+@pytestmark_gtk
+def test_api_key_typing_is_debounced_and_flushes_on_timer(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    writes: list[tuple[str, str]] = []
+    received: list[AppPreferences] = []
+    emitted: list[AppPreferences] = []
+
+    store = SecretStore(config_dir=str(tmp_path), enable_keyring=False)
+    real_set = store.set_api_key
+
+    def spy_set(provider_id: str, key: str) -> str:
+        writes.append((provider_id, key))
+        return real_set(provider_id, key)
+
+    monkeypatch.setattr(store, "set_api_key", spy_set)
+
+    win, dlg, _store = _make_dialog(
+        tmp_path,
+        prefs=AppPreferences(
+            translation_settings=TranslationSettings(provider="openai_compat")
+        ),
+        on_change=received.append,
+        secret_store=store,
+        initial_page="translation",
+    )
+    dlg.connect("preferences-changed", lambda _d, p: emitted.append(p))
+    try:
+        # Rapid typing triggers zero synchronous SecretStore writes or change callbacks.
+        for partial in ("s", "sk", "sk-1", "sk-12", "sk-final-key"):
+            dlg.api_key_row.set_text(partial)
+
+        assert writes == []
+        assert received == []
+        assert emitted == []
+        assert dlg.api_key_clear_button.get_sensitive() is True
+        assert dlg._api_key_debounce_id != 0
+
+        # Waiting for the debounce window commits exactly one write with the final text.
+        _wait_until(lambda: len(writes) == 1, timeout=2.0)
+        assert writes == [("openai_compat", "sk-final-key")]
+        assert len(received) == 1
+        assert len(emitted) == 1
+        assert store.get_stored_key("openai_compat") == ("sk-final-key", "file")
+        assert dlg._api_key_debounce_id == 0
+    finally:
+        win.destroy()
+        _pump(10)
+
+
+@pytestmark_gtk
+def test_api_key_flushes_on_provider_switch_test_click_close_and_cancels_on_clear(
+    tmp_path, monkeypatch
+):
+    for var in ("OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPL_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    writes: list[tuple[str, str]] = []
+    deletes: list[str] = []
+    received: list[AppPreferences] = []
+
+    store = SecretStore(config_dir=str(tmp_path), enable_keyring=False)
+    real_set = store.set_api_key
+    real_delete = store.delete_api_key
+
+    def spy_set(provider_id: str, key: str) -> str:
+        writes.append((provider_id, key))
+        return real_set(provider_id, key)
+
+    def spy_delete(provider_id: str) -> None:
+        deletes.append(provider_id)
+        return real_delete(provider_id)
+
+    monkeypatch.setattr(store, "set_api_key", spy_set)
+    monkeypatch.setattr(store, "delete_api_key", spy_delete)
+
+    win, dlg, _store = _make_dialog(
+        tmp_path,
+        prefs=AppPreferences(
+            translation_settings=TranslationSettings(provider="openai_compat")
+        ),
+        on_change=received.append,
+        secret_store=store,
+        initial_page="translation",
+    )
+    try:
+        # 1. Switching provider flushes pending key to the PREVIOUS provider first.
+        dlg.api_key_row.set_text("sk-oai-pending")
+        assert writes == []
+        dlg.translation_provider_row.set_selected(PROVIDER_ORDER.index("gemini"))
+        assert writes == [("openai_compat", "sk-oai-pending")]
+        assert store.get_stored_key("openai_compat") == ("sk-oai-pending", "file")
+        assert store.get_stored_key("gemini") == ("", "none")
+        assert dlg.api_key_row.get_text() == ""
+        assert dlg._api_key_debounce_id == 0
+
+        # 2. Clicking Test Connection flushes pending key BEFORE running the test.
+        seen_keys: list[str] = []
+
+        def fake_gemini_test(_settings: TranslationSettings, api_key: str = ""):
+            seen_keys.append(api_key)
+            return True, "Gemini OK"
+
+        monkeypatch.setattr(PROVIDERS["gemini"], "test_connection", fake_gemini_test)
+        dlg.api_key_row.set_text("gem-test-flush")
+        assert len(writes) == 1
+        dlg.test_connection_button.emit("clicked")
+        assert writes[-1] == ("gemini", "gem-test-flush")
+        assert dlg._api_key_debounce_id == 0
+        _wait_until(lambda: not dlg._testing_connection)
+        assert seen_keys == ["gem-test-flush"]
+
+        # 3. Clicking Clear cancels pending debounce without writing the unsaved text.
+        writes_before_clear = len(writes)
+        dlg.api_key_row.set_text("gem-never-write-me")
+        assert dlg._api_key_debounce_id != 0
+        dlg.api_key_clear_button.emit("clicked")
+        assert len(writes) == writes_before_clear
+        assert deletes == ["gemini"]
+        assert dlg._api_key_debounce_id == 0
+        assert store.get_stored_key("gemini") == ("", "none")
+
+        # 4. Closing dialog flushes pending key immediately and cancels the timer.
+        dlg.translation_provider_row.set_selected(PROVIDER_ORDER.index("deepl"))
+        received_before_close = len(received)
+        dlg.api_key_row.set_text("deepl-flush-on-close")
+        assert dlg._api_key_debounce_id != 0
+        dlg.emit("closed")
+        assert writes[-1] == ("deepl", "deepl-flush-on-close")
+        assert store.get_stored_key("deepl") == ("deepl-flush-on-close", "file")
+        assert len(received) == received_before_close + 1
+        assert dlg._api_key_debounce_id == 0
+
+        # Waiting past the debounce window must not fire any stray callbacks.
+        writes_after_close = len(writes)
+        time.sleep(0.42)
+        _pump(30)
+        assert len(writes) == writes_after_close
+    finally:
+        win.destroy()
+        _pump(10)
+
+    # 5. Presenting & tearing down parent window flushes safely without leaving a timer.
+    win2, dlg2, _store2 = _make_dialog(
+        tmp_path,
+        prefs=AppPreferences(
+            translation_settings=TranslationSettings(provider="openai_compat")
+        ),
+        secret_store=store,
+        initial_page="translation",
+    )
+    win2.set_content(Gtk.Box())
+    win2.present()
+    _pump(15)
+    dlg2.present(win2)
+    _pump(15)
+    dlg2.api_key_row.set_text("sk-flushed-on-unrealize")
+    assert dlg2._api_key_debounce_id != 0
+    win2.destroy()
+    _pump(15)
+    assert dlg2._api_key_debounce_id == 0
+    assert store.get_stored_key("openai_compat") == ("sk-flushed-on-unrealize", "file")
+
+    # 6. Direct dialog destroy cancels any lingering timer cleanly without firing later.
+    writes_before_destroy = len(writes)
+    win3, dlg3, _store3 = _make_dialog(
+        tmp_path,
+        prefs=AppPreferences(
+            translation_settings=TranslationSettings(provider="openai_compat")
+        ),
+        secret_store=store,
+        initial_page="translation",
+    )
+    try:
+        dlg3.api_key_row.set_text("sk-cancelled-on-destroy")
+        assert dlg3._api_key_debounce_id != 0
+        dlg3.emit("destroy")
+        assert dlg3._api_key_debounce_id == 0
+        time.sleep(0.42)
+        _pump(30)
+        assert len(writes) == writes_before_destroy
+    finally:
+        win3.destroy()
+        _pump(10)
