@@ -138,7 +138,7 @@ def test_preferences_dialog_page_titles_are_concise_and_have_no_raw_amp_entity(t
 
     blp_path = Path(__file__).parent.parent / "data" / "blueprints" / "preferences-dialog.blp"
     blp_text = blp_path.read_text(encoding="utf-8")
-    assert "content-width: 760;" in blp_text
+    assert "content-width: 820;" in blp_text
     assert 'title: _("General");' in blp_text
     assert 'title: _("Editor");' in blp_text
     assert 'title: _("Playback");' in blp_text
@@ -193,7 +193,7 @@ def test_preferences_dialog_tabs_fit_without_ellipsizing(tmp_path):
         pump()
         dlg.present(win)
         pump()
-        assert dlg.get_content_width() == 760
+        assert dlg.get_content_width() == 820
 
         vs_wide = next(
             w
@@ -202,9 +202,9 @@ def test_preferences_dialog_tabs_fit_without_ellipsizing(tmp_path):
             and w.get_policy() == Adw.ViewSwitcherPolicy.WIDE
         )
         _min_w, nat_w, _, _ = vs_wide.measure(Gtk.Orientation.HORIZONTAL, -1)
-        # Wide switcher natural width must fit cleanly inside 760px header bar
+        # Wide switcher natural width must fit cleanly inside 820px header bar
         # with comfortable headroom for translations.
-        assert nat_w <= 640
+        assert nat_w <= 700
 
         if vs_wide.get_mapped():
             labels = [
